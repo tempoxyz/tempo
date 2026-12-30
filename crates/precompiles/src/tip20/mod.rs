@@ -2,15 +2,18 @@
 //!
 //! Provides ERC-20-like balances, allowances, and transfers with Tempo extensions:
 //! role-based access control, pausability, supply caps, transfer policies ([TIP-403]), opt-in
-//! staking rewards, EIP-2612 permits (T2+), quote-token graphs, and virtual addresses ([TIP-1022]).
+//! staking rewards, EIP-2612 permits (T2+), quote-token graphs, virtual addresses ([TIP-1022]), and
+//! the TIP-1126 asset token extensions (T17+).
 //!
 //! [TIP-20]: <https://docs.tempo.xyz/protocol/tip20>
 //! [TIP-403]: <https://docs.tempo.xyz/protocol/tip403>
 //! [TIP-1022]: <https://docs.tempo.xyz/protocol/tip1022>
 
+mod asset;
 pub mod dispatch;
 pub mod rewards;
 pub mod roles;
+mod zone;
 
 pub use tempo_contracts::precompiles::{
     IRolesAuth, ITIP20, RolesAuthError, RolesAuthEvent, TIP20Error, TIP20Event, USD_CURRENCY,
@@ -111,6 +114,19 @@ pub struct TIP20Token {
     global_reward_per_token: U256,
     opted_in_supply: u128,
     user_reward_info: Mapping<Address, UserRewardInfo>,
+
+    // TIP-1126. New fields go to the end: a small field next to an older one would share its slot
+    // and change how that slot is read and written at every hardfork.
+    // Zero reads as 6 decimals.
+    decimals: u8,
+    // Part of an account's tokens that it cannot move. `balances` holds only the rest.
+    frozen: Mapping<Address, U256>,
+    // Zero reads as 1e18 in both multipliers.
+    ui_multiplier: U256,
+    new_ui_multiplier: U256,
+    effective_at: u64,
+    contract_uri: String,
+    extra_metadata: Mapping<String, String>,
 }
 
 /// EIP-712 Permit typehash: keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)")
@@ -145,9 +161,18 @@ pub const BURN_BLOCKED_ROLE: B256 =
     B256::new(Keccak256::new().update(b"BURN_BLOCKED_ROLE").finalize());
 /// Role hash that authorizes burning tokens from any unprotected account.
 pub const BURN_AT_ROLE: B256 = B256::new(Keccak256::new().update(b"BURN_AT_ROLE").finalize());
+/// Role hash that authorizes freezing part of any unprotected account's tokens (TIP-1126).
+pub const FREEZE_ROLE: B256 = B256::new(Keccak256::new().update(b"FREEZE_ROLE").finalize());
+/// Role hash that authorizes moving tokens without the holder's approval (TIP-1126).
+pub const FORCED_TRANSFER_ROLE: B256 =
+    B256::new(Keccak256::new().update(b"FORCED_TRANSFER_ROLE").finalize());
+/// Role hash that authorizes UI multiplier updates and zone distributions (TIP-1126).
+pub const CORPORATE_ACTION_ROLE: B256 =
+    B256::new(Keccak256::new().update(b"CORPORATE_ACTION_ROLE").finalize());
 
 #[rustfmt::skip]
-/// System custody addresses protected from both privileged burn functions at each hardfork.
+/// System custody addresses protected from privileged burns, freezes and forced transfers at each
+/// hardfork.
 pub const PROTECTED: &[(TempoHardfork, &[Address])] = &[
     (TempoHardfork::Genesis, &[TIP_FEE_MANAGER_ADDRESS, STABLECOIN_DEX_ADDRESS]),
     (TempoHardfork::T5, &[TIP20_CHANNEL_RESERVE_ADDRESS]),
@@ -165,9 +190,16 @@ impl TIP20Token {
         self.symbol.read()
     }
 
-    /// Returns the token decimals (always 6 for TIP-20).
+    /// Returns the token decimals: 6, or from T17 what the token was created with (TIP-1126).
     pub fn decimals(&self) -> Result<u8> {
-        Ok(TIP20_DECIMALS)
+        if !self.storage.spec().is_t17() {
+            return Ok(TIP20_DECIMALS);
+        }
+
+        Ok(match self.decimals.read()? {
+            0 => TIP20_DECIMALS,
+            decimals => decimals,
+        })
     }
 
     /// Returns the token's currency denomination (e.g. `"USD"`).
@@ -266,9 +298,15 @@ impl TIP20Token {
         BURN_AT_ROLE
     }
 
-    /// Returns the token balance of `account`.
+    /// Returns the token balance of `account`, from T17 including its frozen tokens (TIP-1126).
     pub fn balance_of(&self, call: ITIP20::balanceOfCall) -> Result<U256> {
-        self.balances[call.account].read()
+        let unfrozen = self.get_balance(call.account)?;
+        if !self.storage.spec().is_t17() {
+            return Ok(unfrozen);
+        }
+
+        // Both parts together never exceed the total supply.
+        Ok(unfrozen + self.frozen[call.account].read()?)
     }
 
     /// Returns the remaining allowance that `spender` can transfer on behalf of `owner`.
@@ -354,13 +392,14 @@ impl TIP20Token {
         if uri.len() > Self::MAX_LOGO_URI_BYTES {
             return Err(TIP20Error::logo_uri_too_long().into());
         }
-        if !uri.is_empty() && !Self::is_allowed_logo_uri(uri) {
+        if !uri.is_empty() && !Self::has_allowed_uri_scheme(uri) {
             return Err(TIP20Error::invalid_logo_uri().into());
         }
         Ok(())
     }
 
-    fn is_allowed_logo_uri(uri: &str) -> bool {
+    /// Whether `uri` starts with a well-formed scheme in [`Self::ALLOWED_LOGO_URI_SCHEMES`].
+    fn has_allowed_uri_scheme(uri: &str) -> bool {
         let Some((scheme, _rest)) = uri.split_once(':') else {
             return false;
         };
@@ -638,7 +677,7 @@ impl TIP20Token {
         self.check_role(msg_sender, BURN_BLOCKED_ROLE)?;
 
         if check_protected {
-            self.check_burn_address(owner)?;
+            self.check_not_protected(owner)?;
         }
 
         // Check if the address is blocked from transferring (sender authorization)
@@ -653,7 +692,7 @@ impl TIP20Token {
         } else {
             RECEIVE_POLICY_GUARD_ADDRESS
         };
-        self._transfer(burn_from, &Recipient::direct(Address::ZERO), amount)?;
+        self.move_tokens(burn_from, &Recipient::direct(Address::ZERO), amount, true)?;
 
         let total_supply = self.total_supply()?;
         let new_supply =
@@ -676,10 +715,15 @@ impl TIP20Token {
     pub fn burn_at(&mut self, msg_sender: Address, call: ITIP20::burnAtCall) -> Result<()> {
         self.check_not_paused()?;
         self.check_role(msg_sender, BURN_AT_ROLE)?;
-        self.check_burn_address(call.from)?;
+        self.check_not_protected(call.from)?;
         self.check_and_update_spending_limit(call.from, call.amount)?;
 
-        self._transfer(call.from, &Recipient::direct(Address::ZERO), call.amount)?;
+        self.move_tokens(
+            call.from,
+            &Recipient::direct(Address::ZERO),
+            call.amount,
+            true,
+        )?;
         let total_supply = self.total_supply()?;
         let new_supply =
             total_supply
@@ -694,14 +738,15 @@ impl TIP20Token {
         self.emit_event(TIP20Event::burn_at(msg_sender, call.from, call.amount))
     }
 
-    /// Rejects pooled custody balances whose destruction would leave outstanding claims unbacked.
-    fn check_burn_address(&self, from: Address) -> Result<()> {
+    /// Rejects pooled custody balances: destroying, freezing or moving them would leave outstanding
+    /// claims unbacked.
+    fn check_not_protected(&self, account: Address) -> Result<()> {
         let hardfork = self.storage.spec();
         if PROTECTED
             .iter()
-            .any(|(hf, addresses)| hardfork >= *hf && addresses.contains(&from))
-            || (hardfork.is_t5() && from == self.address)
-            || (hardfork.is_t12() && from.as_slice().starts_with(&Address::ZONE_PORTAL_PREFIX))
+            .any(|(hf, addresses)| hardfork >= *hf && addresses.contains(&account))
+            || (hardfork.is_t5() && account == self.address)
+            || (hardfork.is_t12() && account.as_slice().starts_with(&Address::ZONE_PORTAL_PREFIX))
         {
             return Err(TIP20Error::protected_address().into());
         }
@@ -1166,16 +1211,17 @@ impl TIP20Token {
         self.grant_default_admin(msg_sender, admin)
     }
 
-    /// Returns the token's name, symbol and currency.
+    /// Returns the token's name, symbol, currency and decimals.
     pub fn metadata(&self) -> Result<Tip20TokenMetadata> {
         Ok(Tip20TokenMetadata {
             name: self.name()?,
             symbol: self.symbol()?,
             currency: self.currency()?,
+            decimals: self.decimals()?,
         })
     }
 
-    fn get_balance(&self, account: Address) -> Result<U256> {
+    pub(crate) fn get_balance(&self, account: Address) -> Result<U256> {
         self.balances[account].read()
     }
 
@@ -1184,6 +1230,7 @@ impl TIP20Token {
     }
 
     pub fn increment_balance(&mut self, account: Address, amount: U256) -> Result<()> {
+        self.settle_zone_distributions(account)?;
         self.balances[account].sinc(amount).map_err(|err| {
             if err == TempoPrecompileError::under_overflow() {
                 TIP20Error::supply_cap_exceeded().into()
@@ -1193,15 +1240,46 @@ impl TIP20Token {
         })
     }
 
+    /// Debits `amount` from the unfrozen balance of `account`.
+    ///
+    /// # Errors
+    /// - `ERC7943InsufficientUnfrozenBalance` — (+T17) `account` holds `amount`, but too much of it
+    ///   is frozen
+    /// - `InsufficientBalance` — `account` holds less than `amount`
     pub fn decrement_balance(&mut self, account: Address, amount: U256) -> Result<()> {
-        self.balances[account]
-            .sdec(amount)
-            .map_err(|err| match err {
-                TempoPrecompileError::StorageDeltaUnderflow(current) => {
-                    TIP20Error::insufficient_balance(current, amount, self.address).into()
-                }
-                err => err,
-            })
+        self.debit(account, amount, false)
+    }
+
+    /// Debits `amount` from `account`. With `take_frozen`, its frozen tokens cover what the unfrozen
+    /// balance lacks (TIP-1126).
+    fn debit(&mut self, account: Address, amount: U256, take_frozen: bool) -> Result<()> {
+        self.settle_zone_distributions(account)?;
+        let unfrozen = match self.balances[account].sdec(amount) {
+            Err(TempoPrecompileError::StorageDeltaUnderflow(unfrozen)) => unfrozen,
+            result => return result,
+        };
+
+        // Not read earlier: a debit that the unfrozen balance covers must not pay for this feature.
+        let frozen = if self.storage.spec().is_t17() {
+            self.frozen[account].read()?
+        } else {
+            U256::ZERO
+        };
+        let Some(still_frozen) = frozen.checked_sub(amount - unfrozen) else {
+            return Err(
+                TIP20Error::insufficient_balance(unfrozen + frozen, amount, self.address).into(),
+            );
+        };
+        if !take_frozen {
+            return Err(TIP20Error::erc_7943_insufficient_unfrozen_balance(
+                account, amount, unfrozen,
+            )
+            .into());
+        }
+
+        self.frozen[account].write(still_frozen)?;
+        self.emit_event(TIP20Event::frozen(account, still_frozen))?;
+        self.set_balance(account, U256::ZERO)
     }
 
     fn get_allowance(&self, owner: Address, spender: Address) -> Result<U256> {
@@ -1212,7 +1290,7 @@ impl TIP20Token {
         self.allowances[owner][spender].write(amount)
     }
 
-    fn set_total_supply(&mut self, amount: U256) -> Result<()> {
+    pub(crate) fn set_total_supply(&mut self, amount: U256) -> Result<()> {
         self.total_supply.write(amount)
     }
 
@@ -1259,8 +1337,9 @@ impl TIP20Token {
     }
 
     /// Resolves `to`, checks the issuer role, and ensures TIP-403 mint-recipient authorization, or
-    /// (+T13) recipient authorization on zones. Additionally (+T3) checks pause state and validates
-    /// the effective recipient; also (+T6) applies TIP-1028 address-level receive policies.
+    /// (+T13) recipient authorization on zones. Additionally (+T3) checks pause state, except (+T17)
+    /// on zones, and validates the effective recipient; also (+T6) applies TIP-1028 address-level
+    /// receive policies.
     ///
     /// Returns `Some(to)` when the caller should proceed with the regular mint.
     /// Returns `None` when funds were minted and blocked, and the caller should return immediately.
@@ -1278,7 +1357,11 @@ impl TIP20Token {
         let total_supply = self.total_supply()?;
 
         if self.storage.spec().is_t3() {
-            self.check_not_paused()?;
+            // (+T17) A zone credits what its portal already holds. If a pause turned that into a
+            // refund, it would miss the payout that the issuer paused the token for.
+            if self.storage.kind() != TempoEvmKind::Zone || !self.storage.spec().is_t17() {
+                self.check_not_paused()?;
+            }
             to.validate()?;
         }
 
@@ -1373,11 +1456,24 @@ impl TIP20Token {
         AccountKeychain::new().authorize_transfer(from, self.address, amount)
     }
 
-    /// Core transfer: debits `from`, credits `to.target`, emits `Transfer(from, event_addr, amount)`.
+    /// Core transfer: debits the unfrozen balance of `from`, credits `to.target`, emits
+    /// `Transfer(from, event_addr, amount)`.
     ///
     /// For virtual recipients the event address is the virtual alias; the balance update always
     /// targets `to.target` (the resolved master).
     pub fn _transfer(&mut self, from: Address, to: &Recipient, amount: U256) -> Result<()> {
+        self.move_tokens(from, to, amount, false)
+    }
+
+    /// [`Self::_transfer`] that takes frozen tokens as well if `take_frozen` is set. Only for issuer
+    /// actions that need no approval of the holder (TIP-1126).
+    fn move_tokens(
+        &mut self,
+        from: Address,
+        to: &Recipient,
+        amount: U256,
+        take_frozen: bool,
+    ) -> Result<()> {
         let from_balance = if !self.storage.spec().is_t8() {
             let from_balance = self.get_balance(from)?;
             if amount > from_balance {
@@ -1394,7 +1490,7 @@ impl TIP20Token {
 
         // Adjust balances
         //
-        // We can't just use `decrement_balance` in both pre- and post-T8 codepaths, because `decrement_balance`
+        // We can't just use `debit` in both pre- and post-T8 codepaths, because `debit`
         // charges gas for balance SLOAD that we already do above for pre-T8.
         if let Some(from_balance) = from_balance {
             // pre-T8 path
@@ -1405,7 +1501,7 @@ impl TIP20Token {
             self.set_balance(from, new_from_balance)?;
         } else {
             // post-T8 path
-            self.decrement_balance(from, amount)?;
+            self.debit(from, amount, take_frozen)?;
         }
 
         if !to.target.is_zero() {
@@ -1589,9 +1685,10 @@ impl TIP20Token {
     }
 }
 
-/// Descriptive TIP-20 token metadata, written once when the token is initialized.
+/// Descriptive TIP-20 token metadata.
 ///
-/// `decimals` is omitted because all TIP-20 tokens use a fixed decimal count.
+/// `currency` and `decimals` are written once, when the token is created. From T17 the token's admin
+/// can change `name` and `symbol`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
@@ -1599,6 +1696,8 @@ pub struct Tip20TokenMetadata {
     pub name: String,
     pub symbol: String,
     pub currency: String,
+    /// Decimals of raw token amounts: 6 or 18.
+    pub decimals: u8,
 }
 
 /// Resolved transfer recipient for [TIP-1022] virtual address support.
@@ -4558,6 +4657,54 @@ pub(crate) mod tests {
                     compute_domain_separator("Test", token.address)
                 );
 
+                Ok(())
+            })
+        }
+
+        /// The signed domain contains the name. A rename (T17+) voids the permits signed before, until
+        /// the token has its old name again.
+        #[test]
+        fn test_permit_depends_on_the_current_name() -> eyre::Result<()> {
+            let PermitFixture {
+                mut storage,
+                admin,
+                ref signer,
+                spender,
+            } = PermitFixture::new();
+            storage.set_spec(TempoHardfork::T17);
+            let owner = signer.address();
+            let value = U256::from(1000);
+
+            StorageCtx::enter(&mut storage, || {
+                let mut token = TIP20Setup::create("Test", "TST", admin).apply()?;
+                let permit =
+                    make_permit_call(signer, spender, token.address, value, U256::ZERO, U256::MAX);
+                let rename = |token: &mut TIP20Token, name: &str| {
+                    token.set_name(
+                        admin,
+                        ITIP20::setNameCall {
+                            newName: name.to_string(),
+                        },
+                    )
+                };
+
+                rename(&mut token, "Renamed")?;
+                assert_eq!(
+                    token.domain_separator()?,
+                    compute_domain_separator("Renamed", token.address)
+                );
+                assert_eq!(
+                    token.permit(permit.clone()),
+                    Err(TIP20Error::invalid_signature().into())
+                );
+                assert_eq!(token.nonces(ITIP20::noncesCall { owner })?, U256::ZERO);
+
+                rename(&mut token, "Test")?;
+                token.permit(permit)?;
+                assert_eq!(
+                    token.allowance(ITIP20::allowanceCall { owner, spender })?,
+                    value
+                );
                 Ok(())
             })
         }

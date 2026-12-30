@@ -8,16 +8,26 @@
 //!
 //! Accepted calldata and callers are forwarded unchanged to Tempo. Ordinary token state remains
 //! Zone-local while the EVM context's database adapter exposes selected policy values and, from
-//! T15, the token's pause flag from the finalized Tempo L1 state.
+//! T15, the token's pause flag from the finalized Tempo L1 state. From T17 (TIP-1126) it also exposes
+//! the token's metadata, and `TIP20Rules` answers the few views that the forwarded token would get
+//! wrong.
+
+use alloc::{string::String, vec::Vec};
 
 use alloy_primitives::{Address, U256};
-use alloy_sol_types::{SolCall, SolError, SolInterface};
+use alloy_sol_types::{SolCall, SolError, SolInterface, SolValue};
+use evm2::precompiles::PrecompileResult;
 pub use tempo_contracts::zones::InsufficientBalance;
-use tempo_contracts::zones::{Unauthorized, ZoneDepositAddress, ZoneIdentityError};
+use tempo_contracts::zones::{
+    Unauthorized, ZoneDepositAddress, ZoneIdentityError, ZoneIssuerActionsError,
+};
 use tempo_precompiles::{
+    charge_input_cost,
     dispatch::abi_decoder_config_for_spec,
     error::Result,
-    tip20::{IRolesAuth, ITIP20, TIP20Token},
+    storage::{ContractStorage, Slot, StorageKey},
+    tip20::{IRolesAuth, ITIP20, TIP20Token, tip20_slots},
+    zone_issuer_actions::ZoneIssuerActions,
 };
 
 use crate::{
@@ -43,6 +53,17 @@ pub(crate) const TIP20_FIXED_GAS_SELECTORS: &[[u8; 4]] = &[
     ITIP20::permitCall::SELECTOR,
 ];
 
+/// Token slots that a zone reads from Tempo from T17 (TIP-1126), so that what an issuer changes
+/// there applies in the zone too. The zone must never persist a change to them.
+pub const MIRRORED_METADATA_SLOTS: [U256; 6] = [
+    tip20_slots::NAME,
+    tip20_slots::SYMBOL,
+    tip20_slots::DECIMALS,
+    tip20_slots::UI_MULTIPLIER,
+    tip20_slots::NEW_UI_MULTIPLIER,
+    tip20_slots::EFFECTIVE_AT,
+];
+
 /// Zone-specific rules applied before forwarding to upstream `TIP20Token`.
 #[derive(Clone)]
 pub(crate) struct TIP20Rules<P> {
@@ -62,12 +83,24 @@ impl<P: L1StorageReader> TIP20Rules<P> {
     /// transfer the recipient's receive policy blocks on a zone.
     /// For `transferFrom` the edge is checked only when the spender's allowance covers a nonzero
     /// amount, so a spender without one can't learn `from`'s edges; TIP-20 rejects the rest.
+    ///
+    /// From T17, a token that its issuer cancelled in this zone is refused before all of this, so
+    /// that a holder learns why it can't be moved.
     fn admit_transfer(
         &self,
         from: Address,
         to: Address,
         spent: Option<(Address, U256)>,
     ) -> Result<CallCheck> {
+        if StorageCtx::default().spec().is_t17()
+            && ZoneIssuerActions::new().is_asset_cancelled(self.token)?
+        {
+            return Ok(CallCheck::Revert(
+                ZoneIssuerActionsError::asset_cancelled()
+                    .abi_encode()
+                    .into(),
+            ));
+        }
         // Before T15, and on a zone that doesn't enforce ZoneIdentity, private asset movement is
         // limited to the protocol-managed inbox and outbox paths. `enforced` is false before T15.
         if !ZoneIdentity::enforced(&self.l1)? {
@@ -97,6 +130,59 @@ impl<P: L1StorageReader> TIP20Rules<P> {
                 .abi_encode()
                 .into(),
         ))
+    }
+
+    /// +T17 (TIP-1126): Answers an admitted view that the token would get wrong from its state in the
+    /// zone. Returns `None` for every other call, which goes on to the token.
+    pub(crate) fn answer(&self, data: &[u8]) -> Option<PrecompileResult> {
+        let mut storage = StorageCtx::default();
+        if !storage.spec().is_t17() {
+            return None;
+        }
+
+        let config = abi_decoder_config_for_spec(storage.spec());
+        let call = ITIP20::ITIP20Calls::abi_decode_with_config(data, config).ok()?;
+        match self.view(call) {
+            Ok(answer) => {
+                let answer = answer?;
+                Some(
+                    charge_input_cost(&mut storage, data)
+                        .unwrap_or_else(|| Ok(storage.success_output(answer.into()))),
+                )
+            }
+            Err(error) => Some(storage.error_result(error)),
+        }
+    }
+
+    /// Returns the ABI-encoded answer to `call`, if it is not the token's to give.
+    fn view(&self, call: ITIP20::ITIP20Calls) -> Result<Option<Vec<u8>>> {
+        // The token itself reports that the zone does not have it.
+        let initialized = || TIP20Token::from_address_unchecked(self.token).is_initialized();
+        // Texts can be longer than their slot, so the database adapter can't mirror them.
+        let on_tempo = |slot| {
+            let text = self.l1.read_l1(&Slot::<String>::new(slot, self.token))?;
+            Ok(Some(text.abi_encode()))
+        };
+        match call {
+            // The token keeps the balances of a cancelled asset: what they earned is paid later.
+            ITIP20::ITIP20Calls::balanceOf(_) | ITIP20::ITIP20Calls::balanceOfUI(_) => {
+                Ok(ZoneIssuerActions::new()
+                    .is_asset_cancelled(self.token)?
+                    .then(|| U256::ZERO.abi_encode()))
+            }
+            ITIP20::ITIP20Calls::canTransfer(call) if initialized()? => {
+                let check = self.admit_transfer(call.from, call.to, None)?;
+                Ok(matches!(check, CallCheck::Revert(_)).then(|| false.abi_encode()))
+            }
+            ITIP20::ITIP20Calls::logoURI(_) if initialized()? => on_tempo(tip20_slots::LOGO_URI),
+            ITIP20::ITIP20Calls::contractURI(_) if initialized()? => {
+                on_tempo(tip20_slots::CONTRACT_URI)
+            }
+            ITIP20::ITIP20Calls::extraMetadata(call) if initialized()? => {
+                on_tempo(call.key.mapping_slot(tip20_slots::EXTRA_METADATA))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -172,6 +258,25 @@ impl<P: L1StorageReader> CallRules for TIP20Rules<P> {
                         CallCheck::Continue
                     }
                 }
+                ITIP20::ITIP20Calls::balanceOfUI(ITIP20::balanceOfUICall { account })
+                | ITIP20::ITIP20Calls::getFrozenTokens(ITIP20::getFrozenTokensCall { account })
+                | ITIP20::ITIP20Calls::canSend(ITIP20::canSendCall { account })
+                | ITIP20::ITIP20Calls::canReceive(ITIP20::canReceiveCall { account })
+                // The answer depends on the balance of `from`, so `to` may not ask.
+                | ITIP20::ITIP20Calls::canTransfer(ITIP20::canTransferCall {
+                    from: account, ..
+                }) => since_t17(|| check_caller(caller, &[account])),
+                // Issuers change a token on Tempo, and move zone balances through the portal.
+                ITIP20::ITIP20Calls::forcedTransfer(_)
+                | ITIP20::ITIP20Calls::setFrozenTokens(_)
+                | ITIP20::ITIP20Calls::setUIMultiplier(_)
+                | ITIP20::ITIP20Calls::cancelUIMultiplierUpdate(_)
+                | ITIP20::ITIP20Calls::setName(_)
+                | ITIP20::ITIP20Calls::setSymbol(_)
+                | ITIP20::ITIP20Calls::setContractURI(_)
+                | ITIP20::ITIP20Calls::setExtraMetadata(_) => {
+                    since_t17(|| CallCheck::Revert(Unauthorized {}.abi_encode().into()))
+                }
                 ITIP20::ITIP20Calls::name(_)
                 | ITIP20::ITIP20Calls::symbol(_)
                 | ITIP20::ITIP20Calls::decimals(_)
@@ -190,7 +295,19 @@ impl<P: L1StorageReader> CallRules for TIP20Rules<P> {
                 | ITIP20::ITIP20Calls::BURN_AT_ROLE(_)
                 | ITIP20::ITIP20Calls::approve(_)
                 | ITIP20::ITIP20Calls::permit(_)
-                | ITIP20::ITIP20Calls::DOMAIN_SEPARATOR(_) => CallCheck::Continue,
+                | ITIP20::ITIP20Calls::DOMAIN_SEPARATOR(_)
+                | ITIP20::ITIP20Calls::uiMultiplier(_)
+                | ITIP20::ITIP20Calls::newUIMultiplier(_)
+                | ITIP20::ITIP20Calls::effectiveAt(_)
+                | ITIP20::ITIP20Calls::toUIAmount(_)
+                | ITIP20::ITIP20Calls::fromUIAmount(_)
+                | ITIP20::ITIP20Calls::totalSupplyUI(_)
+                | ITIP20::ITIP20Calls::contractURI(_)
+                | ITIP20::ITIP20Calls::extraMetadata(_)
+                | ITIP20::ITIP20Calls::supportsInterface(_)
+                | ITIP20::ITIP20Calls::FREEZE_ROLE(_)
+                | ITIP20::ITIP20Calls::FORCED_TRANSFER_ROLE(_)
+                | ITIP20::ITIP20Calls::CORPORATE_ACTION_ROLE(_) => CallCheck::Continue,
             };
         }
 
@@ -214,6 +331,16 @@ impl<P: L1StorageReader> CallRules for TIP20Rules<P> {
     }
 }
 
+/// Applies `check` to a TIP-1126 function from T17. Earlier forks go on to upstream's
+/// `UnknownFunctionSelector`.
+fn since_t17(check: impl FnOnce() -> CallCheck) -> CallCheck {
+    if StorageCtx::default().spec().is_t17() {
+        check()
+    } else {
+        CallCheck::Continue
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +350,7 @@ mod tests {
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::{
         precompiles::{ITIP403Registry, TIP20Error, UnknownFunctionSelector},
-        zones::Unauthorized,
+        zones::{Distribution, Unauthorized},
     };
     use tempo_precompiles::{
         PATH_USD_ADDRESS, Precompile, RECEIVE_POLICY_GUARD_ADDRESS,
@@ -440,6 +567,23 @@ mod tests {
                     },
                 )
             })?)
+        }
+
+        /// Cancels the token in the zone, as a distribution of its issuer does.
+        fn cancel_token(&mut self) -> eyre::Result<()> {
+            let asset = self.token;
+            let mut storage = test_storage_provider(&mut self.ctx, u64::MAX, false);
+            StorageCtx::enter(&mut storage, || {
+                ZoneIssuerActions::new().apply_distribution(&Distribution {
+                    asset,
+                    payoutToken: Address::ZERO,
+                    rate: U256::ZERO,
+                    funding: U256::ZERO,
+                    cancelAsset: true,
+                    refundRecipient: Address::ZERO,
+                })
+            })?;
+            Ok(())
         }
 
         /// Asserts no transfer-family call moved funds or spent the spender's allowance.
@@ -1296,6 +1440,303 @@ mod tests {
             assert!(result.is_revert());
             assert_eq!(result.bytes, expected);
         }
+        Ok(())
+    }
+
+    /// Before T17 every caller must get upstream's `UnknownFunctionSelector`, whatever the function.
+    #[test]
+    fn asset_token_functions_are_classified_from_t17() {
+        let rules = rules();
+        let (holder, other) = (Address::with_last_byte(1), Address::with_last_byte(2));
+        let text = String::from("x");
+        let assert_rule = |call: Vec<u8>, caller: Address, allowed: bool| {
+            assert!(matches!(
+                admit_at(&rules, &call, caller, TempoHardfork::T16),
+                CallCheck::Continue
+            ));
+            match admit_at(&rules, &call, caller, TempoHardfork::T17) {
+                CallCheck::Continue => assert!(allowed, "{call:02x?}"),
+                CallCheck::Revert(data) => {
+                    assert!(!allowed, "{call:02x?}");
+                    assert_eq!(data, Unauthorized {}.abi_encode());
+                }
+                _ => panic!("unexpected result for {call:02x?}"),
+            }
+        };
+
+        for call in [
+            ITIP20::forcedTransferCall {
+                from: holder,
+                to: other,
+                amount: U256::ONE,
+            }
+            .abi_encode(),
+            ITIP20::setFrozenTokensCall {
+                account: holder,
+                amount: U256::ONE,
+            }
+            .abi_encode(),
+            ITIP20::setUIMultiplierCall {
+                newMultiplier: U256::ONE,
+                effectiveAtTimestamp: U256::ONE,
+            }
+            .abi_encode(),
+            ITIP20::cancelUIMultiplierUpdateCall {}.abi_encode(),
+            ITIP20::setNameCall {
+                newName: text.clone(),
+            }
+            .abi_encode(),
+            ITIP20::setSymbolCall {
+                newSymbol: text.clone(),
+            }
+            .abi_encode(),
+            ITIP20::setContractURICall {
+                newContractURI: text.clone(),
+            }
+            .abi_encode(),
+            ITIP20::setExtraMetadataCall {
+                key: text.clone(),
+                newValue: text.clone(),
+            }
+            .abi_encode(),
+        ] {
+            assert_rule(call, holder, false);
+        }
+
+        for call in [
+            ITIP20::balanceOfUICall { account: holder }.abi_encode(),
+            ITIP20::getFrozenTokensCall { account: holder }.abi_encode(),
+            ITIP20::canSendCall { account: holder }.abi_encode(),
+            ITIP20::canReceiveCall { account: holder }.abi_encode(),
+            // Says whether `from` holds the amount, so the recipient may not ask either.
+            ITIP20::canTransferCall {
+                from: holder,
+                to: other,
+                amount: U256::ONE,
+            }
+            .abi_encode(),
+        ] {
+            assert_rule(call.clone(), holder, true);
+            assert_rule(call, other, false);
+        }
+
+        for call in [
+            ITIP20::uiMultiplierCall {}.abi_encode(),
+            ITIP20::newUIMultiplierCall {}.abi_encode(),
+            ITIP20::effectiveAtCall {}.abi_encode(),
+            ITIP20::toUIAmountCall {
+                rawAmount: U256::ONE,
+            }
+            .abi_encode(),
+            ITIP20::fromUIAmountCall {
+                uiAmount: U256::ONE,
+            }
+            .abi_encode(),
+            ITIP20::totalSupplyUICall {}.abi_encode(),
+            ITIP20::contractURICall {}.abi_encode(),
+            ITIP20::extraMetadataCall { key: text }.abi_encode(),
+            ITIP20::supportsInterfaceCall {
+                interfaceId: fixed_bytes!("01ffc9a7"),
+            }
+            .abi_encode(),
+            ITIP20::FREEZE_ROLECall {}.abi_encode(),
+            ITIP20::FORCED_TRANSFER_ROLECall {}.abi_encode(),
+            ITIP20::CORPORATE_ACTION_ROLECall {}.abi_encode(),
+        ] {
+            assert_rule(call, other, true);
+        }
+    }
+
+    /// The rules of the zone would refuse these transfers too, but a holder must learn that the token
+    /// is gone.
+    #[test_case(TempoHardfork::T16, false; "before t17")]
+    #[test_case(TempoHardfork::T17, true; "from t17")]
+    fn a_cancelled_token_shows_no_balances_and_does_not_move(
+        spec: TempoHardfork,
+        active: bool,
+    ) -> eyre::Result<()> {
+        let mut harness = PrecompileHarness::new_at(spec)?;
+        harness.cancel_token()?;
+
+        let account = harness.alice;
+        let balance = ITIP20::balanceOfCall { account }.abi_encode();
+        let ui_balance = ITIP20::balanceOfUICall { account }.abi_encode();
+        let output = harness.call(account, balance.into(), 100_000, true)?;
+        let ui_output = harness.call(account, ui_balance.into(), 100_000, true)?;
+        if active {
+            assert_eq!(output.bytes, Bytes::from(U256::ZERO.abi_encode()));
+            assert_eq!(ui_output.bytes, Bytes::from(U256::ZERO.abi_encode()));
+        } else {
+            assert_eq!(
+                output.bytes,
+                Bytes::from(U256::from(1_000_000).abi_encode())
+            );
+            assert_eq!(
+                ui_output.bytes,
+                Bytes::from(
+                    UnknownFunctionSelector {
+                        selector: ITIP20::balanceOfUICall::SELECTOR.into(),
+                    }
+                    .abi_encode()
+                )
+            );
+        }
+
+        for (caller, calldata) in harness.transfer_calls(harness.bob) {
+            let gas = harness.fixed_gas(&calldata)?;
+            let result = harness.call(caller, calldata, gas, false)?;
+            assert!(result.is_revert());
+            assert_eq!(result.gas_used, gas);
+            let expected = if active {
+                ZoneIssuerActionsError::asset_cancelled().abi_encode()
+            } else {
+                Unauthorized {}.abi_encode()
+            };
+            assert_eq!(result.bytes, Bytes::from(expected));
+        }
+        harness.assert_no_funds_moved(harness.bob)
+    }
+
+    #[test]
+    fn can_transfer_follows_the_rules_of_the_zone() -> eyre::Result<()> {
+        let mut harness = PrecompileHarness::new_at(TempoHardfork::T17)?;
+        let (alice, bob) = (harness.alice, harness.bob);
+        let can_transfer = |harness: &mut PrecompileHarness, to, amount| -> eyre::Result<bool> {
+            let amount = U256::from(amount);
+            let call = ITIP20::canTransferCall {
+                from: alice,
+                to,
+                amount,
+            };
+            let output = harness.call(alice, call.abi_encode().into(), 100_000, true)?;
+            assert!(output.is_success(), "{output:?}");
+            Ok(bool::abi_decode(&output.bytes)?)
+        };
+
+        // Without the enforcement of ZoneIdentity nobody can transfer.
+        assert!(!can_transfer(&mut harness, bob, 1)?);
+        harness.open_transfers()?;
+        let deposit_address = ZoneDepositAddress {
+            zone_id: 1,
+            version: 1,
+            ciphertext: fixed_bytes!("010203040506"),
+        };
+        let outsider = Address::with_last_byte(0xee);
+        for to in [deposit_address.encode(), outsider] {
+            assert!(!can_transfer(&mut harness, to, 1)?);
+        }
+        // Everything else is up to the token.
+        assert!(can_transfer(&mut harness, bob, 1_000_000)?);
+        assert!(!can_transfer(&mut harness, bob, 1_000_001)?);
+
+        harness.cancel_token()?;
+        assert!(!can_transfer(&mut harness, bob, 1)?);
+
+        let mut harness = PrecompileHarness::new_at(TempoHardfork::T16)?;
+        let call = ITIP20::canTransferCall {
+            from: alice,
+            to: outsider,
+            amount: U256::ONE,
+        };
+        let output = harness.call(alice, call.abi_encode().into(), 100_000, true)?;
+        assert_eq!(
+            output.bytes,
+            Bytes::from(
+                UnknownFunctionSelector {
+                    selector: ITIP20::canTransferCall::SELECTOR.into(),
+                }
+                .abi_encode()
+            )
+        );
+        Ok(())
+    }
+
+    /// A text that does not fit into its slot can't be mirrored by the database adapter.
+    #[test]
+    fn texts_of_the_issuer_are_read_from_tempo_from_t17() -> eyre::Result<()> {
+        let mut harness = PrecompileHarness::new_at(TempoHardfork::T17)?;
+        let token = harness.token;
+        let long = "https://tempo.xyz/".repeat(10);
+        let key = String::from("isin");
+        let texts = [
+            (tip20_slots::LOGO_URI, "https://tempo.xyz/logo.png"),
+            (tip20_slots::CONTRACT_URI, long.as_str()),
+            (
+                key.mapping_slot(tip20_slots::EXTRA_METADATA),
+                "US0378331005",
+            ),
+        ];
+        harness.l1_reader.with_storage(TEMPO_BLOCK_NUMBER, || {
+            for (slot, text) in texts {
+                Slot::<String>::new(slot, token).write(text.into())?;
+            }
+            Ok(())
+        })?;
+        let calls = [
+            ITIP20::logoURICall {}.abi_encode(),
+            ITIP20::contractURICall {}.abi_encode(),
+            ITIP20::extraMetadataCall { key }.abi_encode(),
+        ];
+
+        for (call, (_, text)) in calls.iter().zip(texts) {
+            let output = harness.call(harness.bob, call.clone().into(), 100_000, true)?;
+            assert!(output.is_success());
+            assert_eq!(output.bytes, Bytes::from(text.abi_encode()));
+        }
+
+        // A token that is not in the zone is reported by the token, without asking Tempo.
+        let requests = harness.l1_reader.storage_requests().len();
+        harness.token = address!("20C0000000000000000000000000000000000999");
+        for call in &calls {
+            let output = harness.call(harness.bob, call.clone().into(), 100_000, true)?;
+            assert!(output.is_revert());
+            assert_eq!(
+                output.bytes,
+                Bytes::from(TIP20Error::uninitialized().abi_encode())
+            );
+        }
+        assert_eq!(harness.l1_reader.storage_requests().len(), requests);
+
+        // Before T17 the zone shows its own logo, which nobody can set.
+        let mut harness = PrecompileHarness::new_at(TempoHardfork::T16)?;
+        let output = harness.call(harness.bob, calls[0].clone().into(), 100_000, true)?;
+        assert_eq!(output.bytes, Bytes::from("".abi_encode()));
+        assert!(harness.l1_reader.storage_requests().is_empty());
+        Ok(())
+    }
+
+    /// The zone answers instead of the token, but a call costs what every call to the token costs.
+    #[test]
+    fn answered_views_pay_for_their_calldata() -> eyre::Result<()> {
+        let cost_above_input = |key: String| -> eyre::Result<u64> {
+            let mut harness = PrecompileHarness::new_at(TempoHardfork::T17)?;
+            let call = ITIP20::extraMetadataCall { key }.abi_encode();
+            let input = tempo_precompiles::input_cost(TempoHardfork::T17, call.len())?;
+            let output = harness.call(harness.bob, call.into(), 100_000, true)?;
+            assert_eq!(output.bytes, Bytes::from("".abi_encode()));
+            Ok(output.gas_used - input)
+        };
+        assert_eq!(
+            cost_above_input("isin".into())?,
+            cost_above_input("isin".repeat(1_000))?
+        );
+        Ok(())
+    }
+
+    /// The zone holds no frozen tokens, so an account can always withdraw what it sees.
+    #[test]
+    fn frozen_tokens_of_an_account_on_tempo_do_not_matter() -> eyre::Result<()> {
+        let mut harness = PrecompileHarness::new_at(TempoHardfork::T17)?;
+        let account = harness.alice;
+        let requests = harness.l1_reader.storage_requests().len();
+        let output = harness.call(
+            account,
+            ITIP20::getFrozenTokensCall { account }.abi_encode().into(),
+            100_000,
+            true,
+        )?;
+        assert_eq!(output.bytes, Bytes::from(U256::ZERO.abi_encode()));
+        assert_eq!(harness.l1_reader.storage_requests().len(), requests);
         Ok(())
     }
 

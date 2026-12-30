@@ -4,9 +4,10 @@ use alloy_consensus::{TxReceipt, transaction::TxHashRef};
 use alloy_primitives::{Address, B256, Log, U256};
 use alloy_sol_types::SolEvent;
 use tempo_contracts::zones::{
-    IZoneInbox, IZoneOutbox, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZonePortal,
+    IZoneInbox, IZoneIssuerActions, IZoneOutbox, ZONE_INBOX_ADDRESS, ZONE_ISSUER_ACTIONS_ADDRESS,
+    ZONE_OUTBOX_ADDRESS, ZonePortal,
 };
-use tempo_precompiles::tip20::{ITIP20, TIP20Token};
+use tempo_precompiles::tip20::{ITIP20, TIP20Token, rewards::ACC_PRECISION};
 
 use crate::decode_event;
 
@@ -83,6 +84,37 @@ pub(crate) enum L2BridgeAction {
         principal: U256,
         fee: U256,
     },
+    /// Refund of a cancelled asset. The Zone cannot mint it, so it goes to its owner on Tempo.
+    RefundWithdrawn { token: Address, amount: U256 },
+    /// Distribution that the Zone applied. The funding it did not keep goes back to Tempo.
+    DistributionApplied {
+        asset: Address,
+        payout_token: Address,
+        /// Payout minted for the holders of `asset`.
+        kept: U256,
+        /// Whole supply of `asset`, which goes back to Tempo if the distribution cancelled it, or
+        /// zero.
+        returned: U256,
+    },
+    /// Forced withdrawal that the Zone applied.
+    ForcedWithdrawalApplied {
+        asset: Address,
+        /// Amount that goes to Tempo.
+        debited: U256,
+        /// Part of `debited` that the account had no balance for, because it was a parked refund.
+        parked: U256,
+    },
+}
+
+/// Withdrawal without a sender, which the Zone enqueued itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SystemWithdrawal {
+    withdrawal_index: u64,
+    token: Address,
+    to: Address,
+    amount: U256,
+    /// ID of the issuer action that caused it, or zero.
+    memo: B256,
 }
 
 /// Decoded receipt event retained until receipt authentication completes.
@@ -96,6 +128,10 @@ enum ReceiptEvent {
         from: Address,
         amount: U256,
     },
+    /// Returns a failed deposit, unless the outcome that follows it takes it.
+    SystemWithdrawal(SystemWithdrawal),
+    /// Mint or burn that the outcome of an issuer action explains.
+    IssuerTransfer(TokenTransfer),
 }
 
 impl ReceiptEvent {
@@ -104,7 +140,10 @@ impl ReceiptEvent {
         match self {
             Self::TokenBurn { .. } => true,
             Self::Transfer(transfer) => transfer.to.is_zero(),
-            Self::Anchor(_) | Self::Action(_) => false,
+            Self::Anchor(_)
+            | Self::Action(_)
+            | Self::SystemWithdrawal(_)
+            | Self::IssuerTransfer(_) => false,
         }
     }
 }
@@ -277,7 +316,7 @@ fn authenticate_receipt_withdrawals(
         );
     }
 
-    // Outbox withdrawals are the only Zone path that burns tokens.
+    // Outbox withdrawals are the only Zone path that burns tokens, apart from forced withdrawals.
     let in_withdrawal = |index: usize| {
         burns
             .iter()
@@ -408,8 +447,9 @@ impl EventCollector {
         for log in receipt.logs() {
             let event = if successful {
                 match log.address {
-                    ZONE_INBOX_ADDRESS => decode_inbox(log, block)?,
+                    ZONE_INBOX_ADDRESS => decode_inbox(log, block, &mut events)?,
                     ZONE_OUTBOX_ADDRESS => decode_outbox(log, block, transaction_hash)?,
+                    ZONE_ISSUER_ACTIONS_ADDRESS => decode_issuer_actions(log, block, &mut events)?,
                     _ => decode_token_event(log, block)?,
                 }
             } else {
@@ -448,8 +488,25 @@ impl EventCollector {
                     self.anchor = Some(anchor);
                 }
                 ReceiptEvent::Action(action) => self.actions.push(action),
-                ReceiptEvent::Transfer(transfer) => self.transfers.push(transfer),
+                ReceiptEvent::Transfer(transfer) | ReceiptEvent::IssuerTransfer(transfer) => {
+                    self.transfers.push(transfer)
+                }
                 ReceiptEvent::TokenBurn { .. } => {}
+                ReceiptEvent::SystemWithdrawal(withdrawal) => {
+                    eyre::ensure!(
+                        withdrawal.memo.is_zero(),
+                        "transaction {transaction_hash} has an unexplained issuer payout of {} {}",
+                        withdrawal.amount,
+                        withdrawal.token
+                    );
+                    self.actions.push(L2BridgeAction::WithdrawalRequested {
+                        withdrawal_index: withdrawal.withdrawal_index,
+                        origin: WithdrawalOrigin::DepositBounceBack,
+                        token: withdrawal.token,
+                        principal: withdrawal.amount,
+                        fee: U256::ZERO,
+                    });
+                }
             }
         }
         Ok(())
@@ -469,7 +526,13 @@ impl EventCollector {
 }
 
 /// Decode one recognized Zone Inbox log.
-fn decode_inbox(log: &Log, block: u64) -> eyre::Result<Option<ReceiptEvent>> {
+///
+/// `receipt` holds the events decoded before it in the same receipt.
+fn decode_inbox(
+    log: &Log,
+    block: u64,
+    receipt: &mut Vec<ReceiptEvent>,
+) -> eyre::Result<Option<ReceiptEvent>> {
     let topic = log
         .topics()
         .first()
@@ -583,10 +646,25 @@ fn decode_inbox(log: &Log, block: u64) -> eyre::Result<Option<ReceiptEvent>> {
         }
         IZoneInbox::RefundClaimed::SIGNATURE_HASH => {
             let event = decode_event::<IZoneInbox::RefundClaimed>(log, "RefundClaimed", block)?;
-            ReceiptEvent::Action(L2BridgeAction::RefundClaimed {
-                recipient: event.recipient,
-                token: event.token,
-                amount: U256::from(event.amount),
+            let (token, amount) = (event.token, U256::from(event.amount));
+            let withdrawal = receipt.pop_if(|preceding| {
+                matches!(
+                    preceding,
+                    ReceiptEvent::SystemWithdrawal(withdrawal)
+                        if withdrawal.memo.is_zero()
+                            && withdrawal.to == event.recipient
+                            && withdrawal.token == token
+                            && withdrawal.amount == amount
+                )
+            });
+            ReceiptEvent::Action(if withdrawal.is_some() {
+                L2BridgeAction::RefundWithdrawn { token, amount }
+            } else {
+                L2BridgeAction::RefundClaimed {
+                    recipient: event.recipient,
+                    token,
+                    amount,
+                }
             })
         }
         IZoneInbox::TokenEnabled::SIGNATURE_HASH => {
@@ -647,7 +725,15 @@ fn decode_outbox(
                 block,
             )?;
             let origin = match (event.sender.is_zero(), event.fallbackNonce == 0) {
-                (true, true) => WithdrawalOrigin::DepositBounceBack,
+                (true, true) => {
+                    return Ok(Some(ReceiptEvent::SystemWithdrawal(SystemWithdrawal {
+                        withdrawal_index: event.withdrawalIndex,
+                        token: event.token,
+                        to: event.to,
+                        amount: U256::from(event.amount),
+                        memo: event.memo,
+                    })));
+                }
                 (false, false) => WithdrawalOrigin::User {
                     sender: event.sender,
                     sender_tag: ZonePortal::Withdrawal::sender_tag(
@@ -698,12 +784,149 @@ fn decode_outbox(
     }))
 }
 
+/// Decode one recognized log of the Zone's issuer action ledger.
+///
+/// An outcome directly follows everything its action did: a mint or burn, and then the withdrawals
+/// that carry its payouts to Tempo. They are taken from `receipt`, which holds the events decoded
+/// before the log in the same receipt.
+fn decode_issuer_actions(
+    log: &Log,
+    block: u64,
+    receipt: &mut Vec<ReceiptEvent>,
+) -> eyre::Result<Option<ReceiptEvent>> {
+    let topic = log
+        .topics()
+        .first()
+        .ok_or_else(|| eyre::eyre!("topicless ZoneIssuerActions log in block {block}"))?;
+    Ok(Some(ReceiptEvent::Action(match *topic {
+        IZoneIssuerActions::DistributionApplied::SIGNATURE_HASH => {
+            let event = decode_event::<IZoneIssuerActions::DistributionApplied>(
+                log,
+                "DistributionApplied",
+                block,
+            )?;
+            let (id, asset, payout_token) = (event.id, event.asset, event.payoutToken);
+            // Only a cancelled asset gives its supply back, and it is never paid out in itself.
+            let cancelled = asset != payout_token
+                && take_issuer_payout(receipt, id, asset, event.supplyAtRecord);
+            eyre::ensure!(
+                event.refund.is_zero()
+                    || take_issuer_payout(receipt, id, payout_token, event.refund),
+                "distribution {id} in block {block} has no withdrawal of its refund"
+            );
+
+            let kept = event
+                .rate
+                .checked_mul(event.supplyAtRecord)
+                .ok_or_else(|| eyre::eyre!("distribution {id} in block {block} overflows"))?
+                .div_ceil(ACC_PRECISION);
+            if !kept.is_zero() {
+                let mint = TokenTransfer {
+                    token: payout_token,
+                    from: Address::ZERO,
+                    to: ZONE_ISSUER_ACTIONS_ADDRESS,
+                    amount: kept,
+                };
+                eyre::ensure!(
+                    receipt
+                        .pop_if(|event| matches!(event, ReceiptEvent::Transfer(transfer) if *transfer == mint))
+                        .is_some(),
+                    "distribution {id} in block {block} has no mint of {kept} {payout_token}"
+                );
+                receipt.push(ReceiptEvent::IssuerTransfer(mint));
+            }
+            L2BridgeAction::DistributionApplied {
+                asset,
+                payout_token,
+                kept,
+                returned: if cancelled {
+                    event.supplyAtRecord
+                } else {
+                    U256::ZERO
+                },
+            }
+        }
+        IZoneIssuerActions::ForcedWithdrawalApplied::SIGNATURE_HASH => {
+            let event = decode_event::<IZoneIssuerActions::ForcedWithdrawalApplied>(
+                log,
+                "ForcedWithdrawalApplied",
+                block,
+            )?;
+            let (id, asset, debited) = (event.id, event.asset, event.debited);
+            eyre::ensure!(
+                debited.is_zero() || take_issuer_payout(receipt, id, asset, debited),
+                "forced withdrawal {id} in block {block} has no withdrawal of {debited} {asset}"
+            );
+
+            let mut burned = U256::ZERO;
+            if let [
+                ..,
+                ReceiptEvent::Transfer(transfer),
+                ReceiptEvent::TokenBurn {
+                    token,
+                    from,
+                    amount,
+                },
+            ] = receipt[..]
+                && (transfer.token, transfer.from, transfer.to, transfer.amount)
+                    == (asset, event.account, Address::ZERO, amount)
+                && (token, from) == (asset, event.account)
+            {
+                burned = amount;
+                receipt.truncate(receipt.len() - 2);
+                receipt.push(ReceiptEvent::IssuerTransfer(transfer));
+            }
+            L2BridgeAction::ForcedWithdrawalApplied {
+                asset,
+                debited,
+                parked: debited.checked_sub(burned).ok_or_else(|| {
+                    eyre::eyre!(
+                        "forced withdrawal {id} in block {block} debits {debited} but burns {burned}"
+                    )
+                })?,
+            }
+        }
+        // A claim is an ordinary transfer from the ledger.
+        IZoneIssuerActions::DistributionClaimed::SIGNATURE_HASH => {
+            decode_event::<IZoneIssuerActions::DistributionClaimed>(
+                log,
+                "DistributionClaimed",
+                block,
+            )?;
+            return Ok(None);
+        }
+        _ => {
+            eyre::bail!("unsupported ZoneIssuerActions event {topic} in block {block}");
+        }
+    })))
+}
+
+/// Remove the last event of `receipt` if it pays `amount` for the issuer action `id`.
+fn take_issuer_payout(
+    receipt: &mut Vec<ReceiptEvent>,
+    id: U256,
+    token: Address,
+    amount: U256,
+) -> bool {
+    receipt
+        .pop_if(|event| {
+            matches!(
+                event,
+                ReceiptEvent::SystemWithdrawal(withdrawal)
+                    if withdrawal.memo == B256::from(id)
+                        && withdrawal.token == token
+                        && withdrawal.amount == amount
+            )
+        })
+        .is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy_consensus::{SignableTransaction as _, TxLegacy, TxType};
     use alloy_eips::BlockNumHash;
-    use alloy_primitives::{Bytes, LogData, Signature, TxKind, U256, address};
+    use alloy_primitives::{Bytes, LogData, Signature, TxKind, U256, address, uint};
     use alloy_sol_types::{SolCall, SolEvent};
     use reth_ethereum_primitives::Receipt;
     use tempo_contracts::zones::{TEMPO_STATE_ADDRESS, TempoState};
@@ -1153,6 +1376,10 @@ mod tests {
                 address: ZONE_OUTBOX_ADDRESS,
                 data: LogData::new_unchecked(vec![], Bytes::new()),
             },
+            Log {
+                address: ZONE_ISSUER_ACTIONS_ADDRESS,
+                data: LogData::new_unchecked(vec![B256::repeat_byte(0x99)], Bytes::new()),
+            },
         ] {
             assert!(
                 collect(
@@ -1375,23 +1602,23 @@ mod tests {
         );
 
         assert!(matches!(
-            decode_inbox(&processed, 1).unwrap(),
+            decode_inbox(&processed, 1, &mut vec![]).unwrap(),
             Some(ReceiptEvent::Action(L2BridgeAction::Deposit {
                 result: DepositResult::Processed { recipient: r },
                 ..
             })) if r == recipient
         ));
         assert!(matches!(
-            decode_inbox(&failed, 1).unwrap(),
+            decode_inbox(&failed, 1, &mut vec![]).unwrap(),
             Some(ReceiptEvent::Action(L2BridgeAction::Deposit {
                 result: DepositResult::Failed,
                 ..
             }))
         ));
-        assert!(decode_inbox(&key, 1).unwrap().is_none());
+        assert!(decode_inbox(&key, 1, &mut vec![]).unwrap().is_none());
 
         let mint = transfer(token, Address::ZERO, recipient, U256::from(500));
-        let outcome = decode_inbox(&processed, 1).unwrap().unwrap();
+        let outcome = decode_inbox(&processed, 1, &mut vec![]).unwrap().unwrap();
         authenticate_mints(vec![mint, outcome]).unwrap();
     }
 
@@ -1678,5 +1905,314 @@ mod tests {
     fn deposit_bounce_back_does_not_require_a_burn() {
         let event = withdrawal(Address::repeat_byte(1), Address::ZERO, 100, 0);
         authenticate_withdrawals(vec![event]).unwrap();
+    }
+
+    const ASSET: Address = address!("20c0000000000000000000000000000000000001");
+    const PAYOUT: Address = address!("20c0000000000000000000000000000000000002");
+    const HOLDER: Address = Address::repeat_byte(0x44);
+    const STRANGER: Address = Address::repeat_byte(0x66);
+    const ID: u64 = 7;
+    const HALF: U256 = uint!(500000000000000000_U256);
+
+    fn transfer_log(token: Address, from: Address, to: Address, amount: u64) -> Log {
+        let amount = U256::from(amount);
+        event_log(token, ITIP20::Transfer { from, to, amount })
+    }
+
+    /// Mint of a payout to the ledger.
+    fn mint_log(amount: u64) -> Log {
+        transfer_log(PAYOUT, Address::ZERO, ZONE_ISSUER_ACTIONS_ADDRESS, amount)
+    }
+
+    /// Withdrawal that the Zone enqueued itself, for an issuer action unless `id` is zero.
+    fn system_withdrawal_log(id: u64, token: Address, to: Address, amount: u128) -> Log {
+        event_log(
+            ZONE_OUTBOX_ADDRESS,
+            IZoneOutbox::WithdrawalRequested {
+                withdrawalIndex: 1,
+                sender: Address::ZERO,
+                token,
+                to,
+                amount,
+                fee: 0,
+                memo: B256::from(U256::from(id)),
+                gasLimit: 0,
+                fallbackNonce: 0,
+                data: Default::default(),
+                revealTo: Default::default(),
+            },
+        )
+    }
+
+    fn distribution_log(payout_token: Address, rate: U256, supply: u64, refund: u64) -> Log {
+        event_log(
+            ZONE_ISSUER_ACTIONS_ADDRESS,
+            IZoneIssuerActions::DistributionApplied {
+                id: U256::from(ID),
+                asset: ASSET,
+                payoutToken: payout_token,
+                rate,
+                supplyAtRecord: U256::from(supply),
+                refund: U256::from(refund),
+            },
+        )
+    }
+
+    fn forced_withdrawal_log(debited: u64) -> Log {
+        event_log(
+            ZONE_ISSUER_ACTIONS_ADDRESS,
+            IZoneIssuerActions::ForcedWithdrawalApplied {
+                account: HOLDER,
+                asset: ASSET,
+                id: U256::from(ID),
+                debited: U256::from(debited),
+            },
+        )
+    }
+
+    fn token_burn_log(from: Address, amount: u64) -> [Log; 2] {
+        [
+            transfer_log(ASSET, from, Address::ZERO, amount),
+            event_log(
+                ASSET,
+                ITIP20::Burn {
+                    from,
+                    amount: U256::from(amount),
+                },
+            ),
+        ]
+    }
+
+    /// Collects a block whose only transaction emits `logs` and then `TempoAdvanced`.
+    fn collect_logs(mut logs: Vec<Log>) -> eyre::Result<super::super::L2BlockEvidence> {
+        logs.push(anchor_log(7));
+        collect(
+            &[transaction()],
+            &[receipt(logs)],
+            BlockNumHash::new(4, B256::ZERO),
+        )
+    }
+
+    fn payout_log(token: Address, amount: u128) -> Log {
+        system_withdrawal_log(ID, token, Address::repeat_byte(0x55), amount)
+    }
+
+    fn applied(payout_token: Address, kept: u64, returned: u64) -> L2BridgeAction {
+        L2BridgeAction::DistributionApplied {
+            asset: ASSET,
+            payout_token,
+            kept: U256::from(kept),
+            returned: U256::from(returned),
+        }
+    }
+
+    // The mint is rounded up: 7 units at half a payout token each.
+    #[test_case(
+        vec![mint_log(4), payout_log(PAYOUT, 6), distribution_log(PAYOUT, HALF, 7, 6)],
+        applied(PAYOUT, 4, 0); "refund of unused funding"
+    )]
+    #[test_case(
+        vec![mint_log(4), distribution_log(PAYOUT, HALF, 7, 0)],
+        applied(PAYOUT, 4, 0); "whole funding used"
+    )]
+    #[test_case(
+        vec![payout_log(PAYOUT, 10), distribution_log(PAYOUT, HALF, 0, 10)],
+        applied(PAYOUT, 0, 0); "not applied"
+    )]
+    #[test_case(
+        vec![
+            mint_log(4),
+            payout_log(PAYOUT, 6),
+            payout_log(ASSET, 7),
+            distribution_log(PAYOUT, HALF, 7, 6),
+        ],
+        applied(PAYOUT, 4, 7); "merger"
+    )]
+    #[test_case(
+        vec![payout_log(ASSET, 7), distribution_log(Address::ZERO, U256::ZERO, 7, 0)],
+        applied(Address::ZERO, 0, 7); "delisting without a payout"
+    )]
+    fn attributes_movements_to_their_distribution(logs: Vec<Log>, expected: L2BridgeAction) {
+        let mints = usize::from(logs[0] == mint_log(4));
+        let events = collect_logs(logs).unwrap();
+        assert_eq!(events.actions, vec![expected]);
+        assert_eq!(events.transfers.len(), mints);
+    }
+
+    #[test]
+    fn distribution_in_its_own_asset_does_not_cancel_it() {
+        // The refund equals the entitled supply by chance.
+        let events = collect_logs(vec![
+            transfer_log(ASSET, Address::ZERO, ZONE_ISSUER_ACTIONS_ADDRESS, 4),
+            payout_log(ASSET, 7),
+            distribution_log(ASSET, HALF, 7, 7),
+        ])
+        .unwrap();
+        assert_eq!(events.actions, vec![applied(ASSET, 4, 0)]);
+    }
+
+    #[test_case(
+        vec![payout_log(PAYOUT, 6), distribution_log(PAYOUT, HALF, 7, 6)],
+        "has no mint of 4"; "missing mint"
+    )]
+    #[test_case(
+        vec![mint_log(3), distribution_log(PAYOUT, HALF, 7, 0)],
+        "has no mint of 4"; "mint of another amount"
+    )]
+    #[test_case(
+        vec![
+            transfer_log(PAYOUT, Address::ZERO, HOLDER, 4),
+            distribution_log(PAYOUT, HALF, 7, 0),
+        ],
+        "has no mint of 4"; "mint to somebody else"
+    )]
+    #[test_case(
+        vec![mint_log(4), distribution_log(PAYOUT, HALF, 7, 6)],
+        "has no withdrawal of its refund"; "missing refund"
+    )]
+    #[test_case(
+        vec![
+            mint_log(4),
+            system_withdrawal_log(ID + 1, PAYOUT, HOLDER, 6),
+            distribution_log(PAYOUT, HALF, 7, 6),
+        ],
+        "has no withdrawal of its refund"; "refund of another entry"
+    )]
+    #[test_case(
+        vec![mint_log(4), payout_log(PAYOUT, 7), distribution_log(PAYOUT, HALF, 7, 6)],
+        "has no withdrawal of its refund"; "refund above the unused funding"
+    )]
+    #[test_case(
+        vec![payout_log(PAYOUT, 6)],
+        "has an unexplained issuer payout of 6"; "payout without an outcome"
+    )]
+    #[test_case(vec![mint_log(4)], "has an unexplained mint of 4"; "mint without an outcome")]
+    #[test_case(
+        vec![distribution_log(PAYOUT, U256::MAX, 7, 0)],
+        "overflows"; "impossible rate"
+    )]
+    fn rejects_unexplained_distribution_movements(logs: Vec<Log>, expected: &str) {
+        let error = collect_logs(logs).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    #[test_case(5, 5, 0; "balance only")]
+    #[test_case(5, 8, 3; "balance and parked refund")]
+    #[test_case(0, 3, 3; "parked refund only")]
+    #[test_case(0, 0, 0; "nothing to take")]
+    fn attributes_burns_to_their_forced_withdrawal(burned: u64, debited: u64, parked: u64) {
+        // The account is first paid what the ledger owes it.
+        let mut logs = vec![
+            transfer_log(PAYOUT, ZONE_ISSUER_ACTIONS_ADDRESS, HOLDER, 2),
+            event_log(
+                ZONE_ISSUER_ACTIONS_ADDRESS,
+                IZoneIssuerActions::DistributionClaimed {
+                    account: HOLDER,
+                    asset: ASSET,
+                    payoutToken: PAYOUT,
+                    amount: U256::from(2),
+                },
+            ),
+        ];
+        if burned != 0 {
+            logs.extend(token_burn_log(HOLDER, burned));
+        }
+        if debited != 0 {
+            logs.push(payout_log(ASSET, debited.into()));
+        }
+        logs.push(forced_withdrawal_log(debited));
+
+        let events = collect_logs(logs).unwrap();
+        assert_eq!(
+            events.actions,
+            vec![L2BridgeAction::ForcedWithdrawalApplied {
+                asset: ASSET,
+                debited: U256::from(debited),
+                parked: U256::from(parked),
+            }]
+        );
+        assert_eq!(events.transfers.len(), 1 + usize::from(burned != 0));
+    }
+
+    #[test_case(HOLDER, HOLDER, 5, false, "has no withdrawal of 5"; "missing payout")]
+    #[test_case(HOLDER, HOLDER, 4, true, "debits 4 but burns 5"; "burn above the debit")]
+    #[test_case(
+        STRANGER, STRANGER, 5, true,
+        "has a token burn outside a withdrawal"; "burn of another account"
+    )]
+    #[test_case(
+        HOLDER, STRANGER, 5, true,
+        "has a token burn outside a withdrawal"; "burn event of another account"
+    )]
+    fn rejects_unexplained_forced_burns(
+        debited_account: Address,
+        burned_account: Address,
+        debited: u64,
+        payout: bool,
+        expected: &str,
+    ) {
+        let [debit, _] = token_burn_log(debited_account, 5);
+        let [_, burn] = token_burn_log(burned_account, 5);
+        let mut logs = vec![debit, burn];
+        if payout {
+            logs.push(payout_log(ASSET, debited.into()));
+        }
+        logs.push(forced_withdrawal_log(debited));
+        let error = collect_logs(logs).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    #[test]
+    fn refund_of_a_cancelled_asset_leaves_the_zone() {
+        let claimed = |recipient, token, amount| {
+            event_log(
+                ZONE_INBOX_ADDRESS,
+                IZoneInbox::RefundClaimed {
+                    recipient,
+                    token,
+                    amount,
+                },
+            )
+        };
+        let withdrawal = system_withdrawal_log(0, ASSET, HOLDER, 9);
+
+        let events = collect_logs(vec![withdrawal.clone(), claimed(HOLDER, ASSET, 9)]).unwrap();
+        assert_eq!(
+            events.actions,
+            vec![L2BridgeAction::RefundWithdrawn {
+                token: ASSET,
+                amount: U256::from(9),
+            }]
+        );
+
+        // Without the claim right behind it, the withdrawal returns a failed deposit. Some deposits
+        // fail without an event of their own.
+        let events = collect_logs(vec![withdrawal.clone()]).unwrap();
+        assert_eq!(
+            events.actions,
+            vec![L2BridgeAction::WithdrawalRequested {
+                withdrawal_index: 1,
+                origin: WithdrawalOrigin::DepositBounceBack,
+                token: ASSET,
+                principal: U256::from(9),
+                fee: U256::ZERO,
+            }]
+        );
+
+        for (withdrawal, claim) in [
+            (withdrawal.clone(), claimed(STRANGER, ASSET, 9)),
+            (withdrawal.clone(), claimed(HOLDER, PAYOUT, 9)),
+            (withdrawal, claimed(HOLDER, ASSET, 8)),
+            // Only issuer payouts carry an ID.
+            (
+                system_withdrawal_log(ID, ASSET, HOLDER, 9),
+                claimed(HOLDER, ASSET, 9),
+            ),
+        ] {
+            let error = collect_logs(vec![withdrawal, claim])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("without its mint"), "{error}");
+        }
     }
 }

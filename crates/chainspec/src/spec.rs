@@ -499,10 +499,10 @@ mod tests {
     use reth_cli::chainspec::ChainSpecParser as _;
     use tempo_primitives::Header;
 
-    /// `dev.json` and the node test genesis activate T15 at genesis, which skips the T15 runtime
-    /// upgrade, so their portal implementation must already be the current T15 runtime.
+    /// `dev.json` and the node test genesis activate T17 at genesis, which skips the T17 runtime
+    /// upgrade, so their portal implementation must already be the current T17 runtime.
     #[test]
-    fn genesis_portal_runtime_matches_t15_runtime() {
+    fn genesis_portal_runtime_matches_t17_runtime() {
         let impl_address = tempo_contracts::precompiles::ZONE_PORTAL_IMPL_ADDRESS;
         for (name, json) in [
             ("dev.json", include_str!("./genesis/dev.json")),
@@ -515,8 +515,8 @@ mod tests {
             let code = genesis.alloc[&impl_address].code.clone().unwrap();
             assert_eq!(
                 code,
-                tempo_contracts::zones::T15_ZONE_PORTAL_RUNTIME,
-                "{name} holds a stale T15 portal runtime"
+                tempo_contracts::zones::T17_ZONE_PORTAL_RUNTIME,
+                "{name} holds a stale T17 portal runtime"
             );
         }
     }
@@ -552,13 +552,13 @@ mod tests {
         assert_eq!(history.code.as_ref(), Some(&HISTORY_STORAGE_CODE));
     }
 
-    /// `tempo node --dev` must ship the same T15 ZonePortal runtime that T15 activation installs,
+    /// `tempo node --dev` must ship the same T17 ZonePortal runtime that T17 activation installs,
     /// so zone sequencers against it encode withdrawals for the portal it actually runs.
     #[test]
     #[cfg(feature = "cli")]
-    fn dev_genesis_installs_current_t15_zone_portal() {
+    fn dev_genesis_installs_current_t17_zone_portal() {
         use tempo_contracts::{
-            precompiles::ZONE_PORTAL_IMPL_ADDRESS, zones::T15_ZONE_PORTAL_RUNTIME,
+            precompiles::ZONE_PORTAL_IMPL_ADDRESS, zones::T17_ZONE_PORTAL_RUNTIME,
         };
 
         let chainspec = super::TempoChainSpecParser::parse("dev")
@@ -571,8 +571,8 @@ mod tests {
 
         assert_eq!(
             portal.code.as_ref(),
-            Some(&T15_ZONE_PORTAL_RUNTIME),
-            "regenerate dev.json after changing the T15 ZonePortal runtime"
+            Some(&T17_ZONE_PORTAL_RUNTIME),
+            "regenerate dev.json after changing the T17 ZonePortal runtime"
         );
     }
 
@@ -996,6 +996,7 @@ mod tests {
             assert_eq!(cs.tempo_hardfork_at(1799766000), TempoHardfork::T15);
             assert_eq!(cs.tempo_hardfork_at(1799766001), TempoHardfork::T15);
             assert!(!cs.is_t16_active_at_timestamp(u64::MAX));
+            assert!(!cs.is_t17_active_at_timestamp(u64::MAX));
             assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T15);
         }
 
@@ -1142,6 +1143,7 @@ mod tests {
             assert_eq!(cs.tempo_hardfork_at(1799334000), TempoHardfork::T15);
             assert_eq!(cs.tempo_hardfork_at(1799334001), TempoHardfork::T15);
             assert!(!cs.is_t16_active_at_timestamp(u64::MAX));
+            assert!(!cs.is_t17_active_at_timestamp(u64::MAX));
             assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T15);
         }
 

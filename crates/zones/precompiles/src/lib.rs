@@ -27,6 +27,8 @@
 //! - **TIP-403 Registry** ([`tip403_proxy`]) — upstream registry over finalized L1 state.
 //! - **Zone TIP-20** ([`ztip20`]) — upstream TIP-20 with zone call rules.
 //! - **ZoneIdentity** ([`zone_identity`]) — orgs, members, per-token edges and Tempo targets on shared zones.
+//! - **ZoneIssuerActions** (`zone_issuer_actions`) — payouts that holders of a token can claim
+//!   (TIP-1126).
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(clippy::too_many_arguments)]
@@ -84,6 +86,7 @@ pub mod tip403_proxy;
 pub mod tx_context;
 pub mod zone_fee_manager;
 pub mod zone_identity;
+mod zone_issuer_actions;
 pub mod zone_state;
 pub mod ztip20;
 
@@ -114,6 +117,7 @@ use evm2::{
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::{
     TEMPO_STATE_ADDRESS, ZONE_ADDRESS_REGISTRY_ADDRESS, ZONE_INBOX_ADDRESS,
+    ZONE_ISSUER_ACTIONS_ADDRESS,
 };
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, NONCE_PRECOMPILE_ADDRESS,
@@ -211,16 +215,20 @@ where
         }
 
         let result = if is_tip20_prefix(address) {
+            let rules = ztip20::TIP20Rules {
+                l1: self.l1.clone(),
+                token: address,
+            };
             execution::execute_precompile(
                 evm,
                 message,
                 gas,
                 &self.env,
-                ztip20::TIP20Rules {
-                    l1: self.l1.clone(),
-                    token: address,
-                },
+                rules.clone(),
                 |data, caller| {
+                    if let Some(answer) = rules.answer(data) {
+                        return answer;
+                    }
                     TIP20Token::from_address_unchecked(address)
                         .call(data, caller)
                         .map_err(|error| match error {
@@ -274,6 +282,15 @@ where
                 &self.env,
                 execution::NoCallRules,
                 |data, caller| ZoneIdentity::new().call(&self.l1, data, caller),
+            )
+        } else if address == ZONE_ISSUER_ACTIONS_ADDRESS && self.env.spec().is_t17() {
+            execution::execute_precompile(
+                evm,
+                message,
+                gas,
+                &self.env,
+                zone_issuer_actions::ZoneIssuerActionsRules,
+                zone_issuer_actions::call,
             )
         } else if address == TIP403_REGISTRY_ADDRESS {
             zone_precompile!(
@@ -384,6 +401,7 @@ pub fn is_zone_precompile(address: Address, spec: TempoHardfork) -> bool {
         // Zones gain these with TIP-1154 at T14, whatever fork activated them on Tempo.
         CONFIGURABLE_ACCOUNT_ADDRESS | SIGNATURE_VERIFIER_ADDRESS => spec.is_t14(),
         ZONE_IDENTITY_ADDRESS | ZONE_ADDRESS_REGISTRY_ADDRESS => spec.is_t15(),
+        ZONE_ISSUER_ACTIONS_ADDRESS => spec.is_t17(),
         _ => false,
     }
 }
@@ -407,5 +425,17 @@ mod tests {
             );
             assert!(is_zone_precompile(address, TempoHardfork::T14), "{address}");
         }
+    }
+
+    #[test]
+    fn issuer_actions_ledger_activates_at_t17() {
+        assert!(!is_zone_precompile(
+            ZONE_ISSUER_ACTIONS_ADDRESS,
+            TempoHardfork::T16
+        ));
+        assert!(is_zone_precompile(
+            ZONE_ISSUER_ACTIONS_ADDRESS,
+            TempoHardfork::T17
+        ));
     }
 }

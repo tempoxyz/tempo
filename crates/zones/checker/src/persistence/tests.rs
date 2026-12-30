@@ -125,6 +125,46 @@ fn rows_survive_restart_and_clear_on_reset() {
 }
 
 #[test]
+fn cancelled_asset_loses_its_account_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("checker");
+    let token = Address::repeat_byte(30);
+    let account = AccountKey::new(token, Address::repeat_byte(31));
+    let supply = U256::from(100);
+    let mut state = State::default();
+    state
+        .apply(&[
+            Effect::EnableToken(token),
+            Effect::Account {
+                key: account,
+                change: BalanceChange::Credit(supply),
+            },
+        ])
+        .unwrap();
+    let checkpoint = Checkpoint {
+        identity: identity(),
+        zone: block(0, 10),
+        tempo: block(20, 20),
+        state,
+    };
+    let (store, snapshot) = Store::open_or_create(&path, &checkpoint).unwrap();
+    let candidate = CandidateTransition::derive(
+        snapshot,
+        block(1, 11),
+        checkpoint.zone,
+        block(21, 21),
+        &[Effect::CancelAsset { token, supply }],
+    )
+    .unwrap();
+    store.apply(candidate).unwrap();
+    drop(store);
+
+    let (_, reopened) = Store::open(&path, identity()).unwrap();
+    assert_eq!(reopened.state.account(account), None);
+    assert_eq!(reopened.state.token(token), Some(TokenState::default()));
+}
+
+#[test]
 fn inspect_identity_validates_schema() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("checker");

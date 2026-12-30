@@ -118,8 +118,10 @@ base64 = { workspace = true, default-features = true }
 const-hex.workspace = true
 commonware-codec.workspace = true
 commonware-cryptography = { workspace = true, default-features = true }
+metrics-exporter-prometheus.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 reth-ethereum = { workspace = true, features = ["node", "test-utils"] }
+reth-exex.workspace = true
 reth-tracing.workspace = true
 reth-trie-common = { workspace = true, features = ["std"] }
 reqwest = { workspace = true, features = ["json", "rustls"] }
@@ -132,6 +134,7 @@ tempfile.workspace = true
 test-case.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 tokio-tungstenite.workspace = true
+zone-checker.workspace = true
 zone-spf.workspace = true
 url = "2"
 

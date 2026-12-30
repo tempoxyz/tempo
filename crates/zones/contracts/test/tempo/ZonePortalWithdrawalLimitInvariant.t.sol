@@ -5,6 +5,7 @@ import {
     BlockTransition,
     DepositQueueTransition,
     IZonePortal,
+    QueuedWithdrawal,
     Role,
     Withdrawal,
     ZONE_FACTORY_ADDRESS
@@ -58,20 +59,36 @@ contract WithdrawalLimitHandler {
         host.actSetLimit(token, change, maxAmount, period);
     }
 
+    function forceWithdraw(uint8 token, uint128 amount) external {
+        host.actForceWithdraw(token, amount);
+    }
+
+    function claimIssuerPayout(uint8 token) external {
+        host.actClaimIssuerPayout(token);
+    }
+
+    function togglePayeeAccepts() external {
+        host.actTogglePayeeAccepts();
+    }
+
 }
 
 /// @notice Stateful fuzzing of TIP-1150 limits on two tokens: main-queue payouts, queued partial
-///         payouts, failed deliveries, deposit bounce-back fees, refund claims, pauses, time and
-///         limit changes by the factory owner. Checks the outflow bound over every window with an
-///         unchanged limit (WL1), that refund claims pay nothing during a backlog (WL5), the
-///         installment pattern (WL7), capacity against maxAmount, and that every withdrawn unit
-///         is paid, bounced back, parked or still queued (WL6).
+///         payouts, failed deliveries, deposit bounce-back fees, refund claims, TIP-1126 issuer
+///         payouts, pauses, time and limit changes by the factory owner. Checks the outflow bound
+///         over every window with an unchanged limit (WL1), that claims pay nothing during a
+///         backlog (WL5), the installment pattern (WL7), capacity against maxAmount, that every
+///         withdrawn unit is paid, bounced back, parked or still queued (WL6), and that the parts
+///         of issuer payouts add up to what the zone sent.
 contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
 
     uint128 internal constant MAX = 1000e6;
     uint64 internal constant PERIOD = 1000;
     uint64 internal constant CALLBACK_GAS = 200_000;
     address internal constant OUTSIDER = address(0xD00D);
+    /// @dev Named by issuers and without a zone role.
+    address internal constant TREASURY = address(0x7EA5);
+    uint256 internal constant ISSUER_PAYEES_SLOT = 34;
     bytes32 internal constant TOKEN_CURSOR_SLOT = bytes32(uint256(28));
 
     /// @dev A token's outflow at one point in time, under its limit epoch.
@@ -94,6 +111,11 @@ contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
         uint256 bouncedToZone;
         uint256 shortInstallments;
         uint256 claimsPaidDuringBacklog;
+        // What issuer actions can still send, what the zone sent of it, and what of that the
+        // portal reported as sent or parked.
+        uint256 issuerExpected;
+        uint256 issuerSent;
+        uint256 issuerReported;
     }
 
     ZonePortal internal portal;
@@ -128,12 +150,16 @@ contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
         vm.startPrank(pathUSDAdmin);
         pathUSD.grantRole(_ISSUER_ROLE, pathUSDAdmin);
         pathUSD.mint(address(portal), 10_000_000e6);
+        pathUSD.grantRole(keccak256("FORCED_TRANSFER_ROLE"), address(this));
         vm.stopPrank();
+        token1.grantRole(keccak256("FORCED_TRANSFER_ROLE"), address(this));
         token1.grantRole(_ISSUER_ROLE, address(this));
         token1.mint(address(portal), 10_000_000e6);
 
         tokens = [address(pathUSD), address(token1)];
-        payees = [alice, bob, charlie, admin, address(receiver), portal.messenger(), OUTSIDER];
+        payees = [
+            alice, bob, charlie, admin, address(receiver), portal.messenger(), OUTSIDER, TREASURY
+        ];
         for (uint256 t; t < tokens.length; ++t) {
             address token = tokens[t];
             vm.prank(admin);
@@ -201,9 +227,38 @@ contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
         vm.recordLogs();
         portal.processWithdrawals(ws, bytes32(0));
         for (uint256 i; i < ws.length; ++i) {
-            ledgers[ws[i].token].withdrawn += ws[i].amount;
+            Ledger storage ledger = ledgers[ws[i].token];
+            ledger.withdrawn += ws[i].amount;
+            if (ws[i].to == TREASURY && ws[i].amount <= ledger.issuerExpected) {
+                ledger.issuerExpected -= ws[i].amount;
+                ledger.issuerSent += ws[i].amount;
+            }
         }
         _countLogs();
+    }
+
+    function actForceWithdraw(uint8 token, uint128 amount) external onlyHandler {
+        if (portal.paused() || !_payeeAccepts()) return;
+        address asset = tokens[token % tokens.length];
+        amount = uint128(bound(amount, 0, 5000e6));
+        portal.forceWithdraw(asset, alice, amount, TREASURY);
+        ledgers[asset].issuerExpected += amount;
+    }
+
+    function actClaimIssuerPayout(uint8 token) external onlyHandler {
+        if (portal.paused() || !_payeeAccepts()) return;
+        address claimed = tokens[token % tokens.length];
+        (uint64 head, uint64 tail) = portal.queuedWithdrawals(claimed);
+        vm.prank(anyone);
+        uint128 amount = portal.claimIssuerPayout(claimed, TREASURY);
+        if (head != tail && amount != 0) ++ledgers[claimed].claimsPaidDuringBacklog;
+    }
+
+    /// @dev Switches TREASURY's receive policy between every token and none.
+    function actTogglePayeeAccepts() external onlyHandler {
+        uint64 senders = _payeeAccepts() ? 0 : 1;
+        vm.prank(TREASURY);
+        registry.setReceivePolicy(senders, 1, address(0));
     }
 
     function actDrain(uint8 token, uint8 maxEntries) external onlyHandler {
@@ -342,7 +397,8 @@ contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
             for (uint256 i; i < head; ++i) {
                 assertEq(portal.queuedWithdrawalAt(token, i).to, address(0), "deleted");
             }
-            uint256 parked = portal.refunds(token, alice);
+            uint256 parked = portal.refunds(token, alice) + portal.refunds(token, TREASURY)
+                + portal.issuerPayouts(token, TREASURY);
             assertEq(
                 ledger.withdrawn,
                 outflow + ledger.bouncedToZone + parked + queued,
@@ -359,8 +415,29 @@ contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
         }
     }
 
-    /// @dev WL5: a refund claim pays nothing while its token has a backlog.
-    function invariant_noRefundPaidDuringBacklog() public view {
+    /// @dev What the zone sent for issuer actions is reported as sent or parked, or still queued,
+    ///      and only what they can send counts as such.
+    function invariant_issuerPayoutsAddUp() public view {
+        for (uint256 t; t < tokens.length; ++t) {
+            address token = tokens[t];
+            Ledger storage ledger = ledgers[token];
+            (uint64 head, uint64 tail) = portal.queuedWithdrawals(token);
+            uint256 queued;
+            for (uint256 i = head; i < tail; ++i) {
+                QueuedWithdrawal memory record = portal.queuedWithdrawalAt(token, i);
+                if (record.memo != 0) queued += record.remaining;
+            }
+            assertEq(ledger.issuerSent, ledger.issuerReported + queued, "issuer payouts");
+
+            bytes32 slot =
+                keccak256(abi.encode(TREASURY, keccak256(abi.encode(token, ISSUER_PAYEES_SLOT))));
+            uint128 expected = uint128(uint256(vm.load(address(portal), slot)));
+            assertEq(expected, ledger.issuerExpected, "expected issuer payouts");
+        }
+    }
+
+    /// @dev WL5: a refund or issuer payout claim pays nothing while its token has a backlog.
+    function invariant_noClaimPaidDuringBacklog() public view {
         for (uint256 t; t < tokens.length; ++t) {
             assertEq(ledgers[tokens[t]].claimsPaidDuringBacklog, 0, "claim during backlog");
         }
@@ -386,9 +463,13 @@ contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
         return ITIP20(token).balanceOf(account);
     }
 
+    function _payeeAccepts() internal view returns (bool accepts) {
+        (accepts,) = registry.validateReceivePolicy(address(token1), address(portal), TREASURY);
+    }
+
     function _withdrawal(uint8 kind, uint128 amount) internal view returns (Withdrawal memory w) {
         amount = uint128(bound(amount, 1, 2500e6));
-        address[5] memory recipients = [bob, charlie, OUTSIDER, alice, address(receiver)];
+        address[6] memory recipients = [bob, charlie, OUTSIDER, alice, address(receiver), TREASURY];
         uint256 k = kind % recipients.length;
         w = Withdrawal({
             token: tokens[(kind / recipients.length) % tokens.length],
@@ -402,8 +483,10 @@ contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
             encryptedSender: "",
             senderOrg: 0
         });
-        // alice receives deposit bounce-backs; the receiver takes callbacks.
-        if (k == 3) w.fallbackNonce = 0;
+        // alice receives deposit bounce-backs; the receiver takes callbacks; what the zone sends to
+        // TREASURY claims to be an issuer payout.
+        if (k == 3 || k == 5) w.fallbackNonce = 0;
+        if (k == 5) w.memo = bytes32(uint256(1));
         if (k == 4) {
             w.gasLimit = CALLBACK_GAS;
             w.callbackData = "cb";
@@ -424,6 +507,11 @@ contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
                 (uint128 paid, uint128 remaining) = abi.decode(logs[i].data, (uint128, uint128));
                 uint128 maxAmount = epochs[token][epochs[token].length - 1].maxAmount;
                 if (remaining != 0 && paid != maxAmount) ++ledgers[token].shortInstallments;
+            }
+            if (logs[i].topics[0] == IZonePortal.IssuerPayout.selector) {
+                address token = address(uint160(uint256(logs[i].topics[2])));
+                (uint128 amount,) = abi.decode(logs[i].data, (uint128, bool));
+                ledgers[token].issuerReported += amount;
             }
         }
     }

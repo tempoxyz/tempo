@@ -4,7 +4,7 @@ use alloy_primitives::{Bytes, address};
 use alloy_sol_types::{SolCall, SolInterface};
 use evm2::precompiles::PrecompileHalt;
 use tempo_chainspec::hardfork::TempoHardfork;
-use tempo_contracts::zones::IZoneOutbox as ZoneOutboxAbi;
+use tempo_contracts::zones::{Distribution, IZoneOutbox as ZoneOutboxAbi};
 use tempo_precompiles::{
     PATH_USD_ADDRESS,
     test_util::TIP20Setup,
@@ -240,6 +240,42 @@ fn request_withdrawal_rejects_disabled_token_and_active_pause_before_state_mutat
     assert_eq!(env.balance(PATH_USD_ADDRESS, ALICE), balance_before);
     assert!(env.pending_withdrawals().is_empty());
     assert_eq!(last_fallback_nonce(&mut env)?, 0);
+    Ok(())
+}
+
+/// A holder must learn that the token is gone, not that something may be tried again later.
+#[test_case(TempoHardfork::T16, ZonePortalError::portal_is_paused())]
+#[test_case(TempoHardfork::T17, ZoneIssuerActionsError::asset_cancelled())]
+fn request_withdrawal_rejects_a_cancelled_token_first(
+    hardfork: TempoHardfork,
+    error: impl SolInterface,
+) -> eyre::Result<()> {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply()?;
+    env.ctx.block.timestamp = U256::from(100);
+    env.write_portal(ANCHOR, |portal| portal.pause_expiry.write(200));
+    env.with_storage(|| {
+        ZoneIssuerActions::new().apply_distribution(&Distribution {
+            asset: PATH_USD_ADDRESS,
+            payoutToken: Address::ZERO,
+            rate: U256::ZERO,
+            funding: U256::ZERO,
+            cancelAsset: true,
+            refundRecipient: BOB,
+        })
+    })?;
+
+    assert_revert(
+        env.request_withdrawal(ALICE, withdrawal(500, BOB, 0)),
+        error,
+    );
+
+    // A token that does not exist is still named as such.
+    let mut unknown = withdrawal(500, BOB, 0);
+    unknown.token = address!("0x20c0000000000000000000000000000000001126");
+    assert_revert(
+        env.request_withdrawal(ALICE, unknown),
+        TIP20Error::uninitialized(),
+    );
     Ok(())
 }
 

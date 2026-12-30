@@ -7,7 +7,9 @@ use alloy::{
     sol_types::JsonAbiExt,
 };
 use eyre::{WrapErr, bail, ensure};
-use tempo_contracts::zones::{self, IZoneInbox, IZoneOutbox, TempoState, ZoneFactory, ZonePortal};
+use tempo_contracts::zones::{
+    self, IZoneInbox, IZoneIssuerActions, IZoneOutbox, TempoState, ZoneFactory, ZonePortal,
+};
 use tempo_precompiles::test_util::{
     abi_conformance::{AbiSurface, compare_abi},
     foundry_artifact_path,
@@ -176,6 +178,7 @@ const INTERFACES: &[InterfaceSpec] = &[
         rust: zone_portal_t13_surface,
         ignored_functions: &[],
     },
+    interface!(IZoneIssuerActions, "IZoneIssuerActions"),
 ];
 
 #[derive(Debug, clap::Args)]

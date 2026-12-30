@@ -56,18 +56,18 @@ impl ZoneIdentity {
         // Same cold reads for every outcome, so gas reveals nothing.
         self.storage.with_cold_pricing(|| match kind {
             TransferKind::InZone => {
-                let sender = self.members[from].read()?;
-                let recipient = self.members[to].read()?;
+                let sender = self.effective_org(from)?;
+                let recipient = self.effective_org(to)?;
                 let edge = self.orgs[sender].edges[recipient][token].read()?;
                 Ok(edge.allows_between(sender, recipient))
             }
             TransferKind::Deposit => {
-                let recipient = self.members[to].read()?;
+                let recipient = self.effective_org(to)?;
                 let (policy, target) = self.l1_rules(recipient, token, from)?;
                 Ok(recipient != 0 && (policy.open_deposit || target.deposit_from))
             }
             TransferKind::Withdrawal => {
-                let sender = self.members[from].read()?;
+                let sender = self.effective_org(from)?;
                 let (policy, target) = self.l1_rules(sender, token, to)?;
                 Ok(sender == 0 || policy.open_withdrawal || target.withdraw_to)
             }
@@ -77,7 +77,15 @@ impl ZoneIdentity {
     /// The org `account` is in, priced as cold.
     pub fn member_org(&self, account: Address) -> tempo_precompiles::Result<u64> {
         self.storage
-            .with_cold_pricing(|| self.members[account].read())
+            .with_cold_pricing(|| self.effective_org(account))
+    }
+
+    /// The org that applies to `account`: always org 0 for a zone precompile. `add_members` refuses
+    /// precompiles, but only from the fork that adds them.
+    fn effective_org(&self, account: Address) -> tempo_precompiles::Result<u64> {
+        let org = self.members[account].read()?;
+        let precompile = crate::is_zone_precompile(account, self.storage.spec());
+        Ok(if precompile { 0 } else { org })
     }
 
     /// Reverts with `OrgPolicyForbids` unless `token` may move from `from` to `to`.
@@ -300,7 +308,7 @@ impl ZoneIdentity {
     /// `account`'s org, and whether `reader` may read it; gas is the same whatever the answer.
     fn read_member(&self, reader: Address, account: Address) -> crate::Result<(u64, bool)> {
         self.storage.with_cold_pricing(|| {
-            let org = self.members[account].read()?;
+            let org = self.effective_org(account)?;
             Ok((org, self.can_read_org(reader, org)?))
         })
     }
@@ -544,7 +552,7 @@ mod tests {
     use alloy_primitives::{Address, map::HashSet};
     use alloy_sol_types::SolCall;
     use tempo_chainspec::hardfork::TempoHardfork;
-    use tempo_contracts::zones::ZoneIdentityError;
+    use tempo_contracts::zones::{ZONE_ISSUER_ACTIONS_ADDRESS, ZoneIdentityError};
     use tempo_precompiles::{
         address_registry::AddressRegistry,
         storage::{StorageCtx, hashmap::HashMapStorageProvider},
@@ -1454,6 +1462,56 @@ mod tests {
                     Err(evm2::precompiles::PrecompileError::Revert(output)) if output == unauthorized
                 ));
             }
+        });
+    }
+
+    /// An org admin can add the address of the issuer ledger until T17 puts the ledger there. From
+    /// then on every claim is a transfer from that address, which no org may read, and members
+    /// must not send tokens to it.
+    #[test]
+    fn the_issuer_ledger_is_in_no_org() {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
+        StorageCtx::enter(&mut storage, || {
+            let registrar = Address::repeat_byte(0xbb);
+            let mut identity = ZoneIdentity::new();
+            let (admin, org) = org_with_members(&mut identity, registrar, token(1));
+            identity
+                .add_members(admin, org, &[ZONE_ISSUER_ACTIONS_ADDRESS])
+                .unwrap();
+            assert!(
+                identity
+                    .can_read(admin, ZONE_ISSUER_ACTIONS_ADDRESS)
+                    .unwrap()
+            );
+            let member_sends = || {
+                allows(
+                    token(1),
+                    ALICE,
+                    ZONE_ISSUER_ACTIONS_ADDRESS,
+                    TransferKind::InZone,
+                )
+            };
+            assert!(member_sends());
+
+            StorageCtx.set_spec(TempoHardfork::T17);
+            assert!(!member_sends());
+            assert_eq!(identity.member_org(ZONE_ISSUER_ACTIONS_ADDRESS).unwrap(), 0);
+            assert!(
+                !identity
+                    .can_read(admin, ZONE_ISSUER_ACTIONS_ADDRESS)
+                    .unwrap()
+            );
+            assert!(identity.can_read(admin, ALICE).unwrap());
+
+            identity
+                .remove_member(admin, ZONE_ISSUER_ACTIONS_ADDRESS)
+                .unwrap();
+            assert_eq!(
+                identity.members[ZONE_ISSUER_ACTIONS_ADDRESS]
+                    .read()
+                    .unwrap(),
+                0
+            );
         });
     }
 }

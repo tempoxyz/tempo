@@ -72,7 +72,7 @@ async fn register_master(
 async fn test_transfer_to_zone_deposit_address() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let l1 = L1TestNode::start_at_t15().await?;
+    let l1 = L1TestNode::start().await?;
     let portal_address = l1.deploy_zone().await?;
     let zone = ZoneTestNode::launch(ZoneLaunch {
         virtual_address_keys: vec![KEY],
@@ -162,7 +162,7 @@ async fn test_transfer_to_zone_deposit_address_fits_recommended_gas_limit() -> e
     const GAS_LIMIT: u64 = 1_500_000;
     reth_tracing::init_test_tracing();
 
-    let l1 = L1TestNode::start_at_t15().await?;
+    let l1 = L1TestNode::start().await?;
     let portal_address = l1.deploy_zone().await?;
     let portal = ZonePortal::new(portal_address, l1.provider());
     let zone_id = portal.zoneId().call().await?;
@@ -320,7 +320,7 @@ async fn test_deposit_allowlist_rejects_virtual_deposits_to_unlisted_recipients(
 {
     reth_tracing::init_test_tracing();
 
-    let l1 = L1TestNode::start_at_t15().await?;
+    let l1 = L1TestNode::start().await?;
     let portal_address = l1.deploy_zone().await?;
     let receipt = ZonePortal::new(portal_address, l1.provider_with_signer(l1.admin_signer()))
         .setAccessMode(false)
@@ -417,7 +417,7 @@ async fn test_deposit_allowlist_rejects_virtual_deposits_to_unlisted_recipients(
 async fn test_recipient_derives_addresses_and_reads_results_over_rpc() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let l1 = L1TestNode::start_at_t15().await?;
+    let l1 = L1TestNode::start().await?;
     let portal_address = l1.deploy_zone().await?;
     let zone = ZoneTestNode::launch(ZoneLaunch {
         virtual_address_keys: vec![KEY],
@@ -575,7 +575,7 @@ async fn test_second_key_version_is_initialized_and_used() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     const KEY_V2: B256 = B256::repeat_byte(0x6b);
 
-    let l1 = L1TestNode::start_at_t15().await?;
+    let l1 = L1TestNode::start().await?;
     let portal_address = l1.deploy_zone().await?;
     let zone = ZoneTestNode::launch(ZoneLaunch {
         virtual_address_keys: vec![KEY, KEY_V2],
@@ -688,7 +688,7 @@ fn response_logs(response: &serde_json::Value) -> eyre::Result<Vec<alloy::rpc::t
 async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let l1 = L1TestNode::start_at_t15().await?;
+    let l1 = L1TestNode::start().await?;
     let portal_address = l1.deploy_zone().await?;
     let zone = ZoneTestNode::launch(ZoneLaunch {
         virtual_address_keys: vec![KEY],

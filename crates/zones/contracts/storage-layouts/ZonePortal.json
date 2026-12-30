@@ -1,7 +1,7 @@
 {
   "storage": [
     {
-      "astId": 6237,
+      "astId": 48095,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "admin",
       "offset": 0,
@@ -9,7 +9,7 @@
       "type": "t_address"
     },
     {
-      "astId": 6240,
+      "astId": 48098,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "zoneGasRate",
       "offset": 0,
@@ -17,7 +17,7 @@
       "type": "t_uint128"
     },
     {
-      "astId": 6242,
+      "astId": 48100,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "withdrawalBatchIndex",
       "offset": 16,
@@ -25,7 +25,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6244,
+      "astId": 48102,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "blockHash",
       "offset": 0,
@@ -33,7 +33,7 @@
       "type": "t_bytes32"
     },
     {
-      "astId": 6247,
+      "astId": 48105,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "currentDepositQueueHash",
       "offset": 0,
@@ -41,7 +41,7 @@
       "type": "t_bytes32"
     },
     {
-      "astId": 6250,
+      "astId": 48108,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "depositCount",
       "offset": 0,
@@ -49,7 +49,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6253,
+      "astId": 48111,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "lastProcessedDepositNumber",
       "offset": 8,
@@ -57,7 +57,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6256,
+      "astId": 48114,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "lastSyncedTempoBlockNumber",
       "offset": 16,
@@ -65,7 +65,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6259,
+      "astId": 48117,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "bouncebackGas",
       "offset": 24,
@@ -73,23 +73,23 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6264,
+      "astId": 48122,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_encryptionKeys",
       "offset": 0,
       "slot": "5",
-      "type": "t_array(t_struct(EncryptionKeyEntry)3152_storage)dyn_storage"
+      "type": "t_array(t_struct(EncryptionKeyEntry)44146_storage)dyn_storage"
     },
     {
-      "astId": 6270,
+      "astId": 48128,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_tokenConfigs",
       "offset": 0,
       "slot": "6",
-      "type": "t_mapping(t_address,t_struct(TokenConfig)3551_storage)"
+      "type": "t_mapping(t_address,t_struct(TokenConfig)44545_storage)"
     },
     {
-      "astId": 6274,
+      "astId": 48132,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_enabledTokens",
       "offset": 0,
@@ -97,7 +97,7 @@
       "type": "t_array(t_address)dyn_storage"
     },
     {
-      "astId": 6281,
+      "astId": 48139,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "refunds",
       "offset": 0,
@@ -105,15 +105,15 @@
       "type": "t_mapping(t_address,t_mapping(t_address,t_uint128))"
     },
     {
-      "astId": 6285,
+      "astId": 48143,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_withdrawalQueue",
       "offset": 0,
       "slot": "9",
-      "type": "t_struct(WithdrawalQueue)5878_storage"
+      "type": "t_struct(WithdrawalQueue)47225_storage"
     },
     {
-      "astId": 6288,
+      "astId": 48146,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "rpcUrl",
       "offset": 0,
@@ -121,7 +121,7 @@
       "type": "t_string_storage"
     },
     {
-      "astId": 6291,
+      "astId": 48149,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "pendingAdmin",
       "offset": 0,
@@ -129,7 +129,7 @@
       "type": "t_address"
     },
     {
-      "astId": 6294,
+      "astId": 48152,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_withdrawalReentrancyStatus",
       "offset": 0,
@@ -137,7 +137,7 @@
       "type": "t_uint256"
     },
     {
-      "astId": 6297,
+      "astId": 48155,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "zoneId",
       "offset": 0,
@@ -145,7 +145,7 @@
       "type": "t_uint32"
     },
     {
-      "astId": 6300,
+      "astId": 48158,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "messenger",
       "offset": 4,
@@ -153,7 +153,7 @@
       "type": "t_address"
     },
     {
-      "astId": 6302,
+      "astId": 48160,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "verifier",
       "offset": 0,
@@ -161,7 +161,7 @@
       "type": "t_address"
     },
     {
-      "astId": 6304,
+      "astId": 48162,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_initialized",
       "offset": 20,
@@ -169,7 +169,7 @@
       "type": "t_bool"
     },
     {
-      "astId": 6307,
+      "astId": 48165,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "sequencerSetVersion",
       "offset": 21,
@@ -177,7 +177,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6309,
+      "astId": 48167,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "sequencerThreshold",
       "offset": 29,
@@ -185,7 +185,7 @@
       "type": "t_uint8"
     },
     {
-      "astId": 6311,
+      "astId": 48169,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "zoneHeight",
       "offset": 0,
@@ -193,7 +193,7 @@
       "type": "t_uint256"
     },
     {
-      "astId": 6314,
+      "astId": 48172,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_sequencers",
       "offset": 0,
@@ -201,7 +201,7 @@
       "type": "t_array(t_address)dyn_storage"
     },
     {
-      "astId": 6317,
+      "astId": 48175,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_reservedSlot19",
       "offset": 0,
@@ -209,15 +209,15 @@
       "type": "t_uint256"
     },
     {
-      "astId": 6323,
+      "astId": 48181,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "role",
       "offset": 0,
       "slot": "20",
-      "type": "t_mapping(t_address,t_enum(Role)2971)"
+      "type": "t_mapping(t_address,t_enum(Role)43905)"
     },
     {
-      "astId": 6326,
+      "astId": 48184,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_isAccessEnforced",
       "offset": 0,
@@ -225,7 +225,7 @@
       "type": "t_bool"
     },
     {
-      "astId": 6328,
+      "astId": 48186,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_isGatewayEnforced",
       "offset": 1,
@@ -233,7 +233,7 @@
       "type": "t_bool"
     },
     {
-      "astId": 6331,
+      "astId": 48189,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_enforcementModesPadding",
       "offset": 2,
@@ -241,7 +241,7 @@
       "type": "t_uint240"
     },
     {
-      "astId": 6334,
+      "astId": 48192,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "maxTempoGasRate",
       "offset": 0,
@@ -249,7 +249,7 @@
       "type": "t_uint128"
     },
     {
-      "astId": 6337,
+      "astId": 48195,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "leader",
       "offset": 0,
@@ -257,7 +257,7 @@
       "type": "t_address"
     },
     {
-      "astId": 6340,
+      "astId": 48198,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "leaderEpoch",
       "offset": 20,
@@ -265,7 +265,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6343,
+      "astId": 48201,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "leaderActivationTempoBlock",
       "offset": 0,
@@ -273,7 +273,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6346,
+      "astId": 48204,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_depositCountBlock",
       "offset": 8,
@@ -281,7 +281,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6348,
+      "astId": 48206,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_depositsInCurrentBlock",
       "offset": 16,
@@ -289,7 +289,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6351,
+      "astId": 48209,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_tokenEnableCountBlock",
       "offset": 24,
@@ -297,7 +297,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6353,
+      "astId": 48211,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_tokensEnabledInCurrentBlock",
       "offset": 0,
@@ -305,7 +305,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6356,
+      "astId": 48214,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "pauseExpiry",
       "offset": 8,
@@ -313,7 +313,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6359,
+      "astId": 48217,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "tokenEnablementHash",
       "offset": 0,
@@ -321,15 +321,15 @@
       "type": "t_bytes32"
     },
     {
-      "astId": 6365,
+      "astId": 48223,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "abdicationEffectiveAt",
       "offset": 0,
       "slot": "27",
-      "type": "t_mapping(t_enum(Capability)2975,t_uint64)"
+      "type": "t_mapping(t_enum(Capability)43909,t_uint64)"
     },
     {
-      "astId": 6368,
+      "astId": 48226,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "lastProcessedEnabledTokenCount",
       "offset": 0,
@@ -337,7 +337,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6371,
+      "astId": 48229,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "tokenEnablementCursorInitialized",
       "offset": 8,
@@ -345,7 +345,7 @@
       "type": "t_bool"
     },
     {
-      "astId": 6374,
+      "astId": 48232,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_identityRegistrar",
       "offset": 9,
@@ -353,7 +353,7 @@
       "type": "t_address"
     },
     {
-      "astId": 6377,
+      "astId": 48235,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_identityEnforced",
       "offset": 29,
@@ -361,15 +361,15 @@
       "type": "t_bool"
     },
     {
-      "astId": 6385,
+      "astId": 48243,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "depositBuckets",
       "offset": 0,
       "slot": "29",
-      "type": "t_array(t_struct(DepositBucket)3091_storage)dyn_storage"
+      "type": "t_array(t_struct(DepositBucket)44025_storage)dyn_storage"
     },
     {
-      "astId": 6388,
+      "astId": 48246,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "depositBucketBase",
       "offset": 0,
@@ -377,7 +377,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6391,
+      "astId": 48249,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "nextDepositBucketToPrune",
       "offset": 8,
@@ -385,7 +385,7 @@
       "type": "t_uint64"
     },
     {
-      "astId": 6394,
+      "astId": 48252,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_minimumAddressVersion",
       "offset": 16,
@@ -393,20 +393,36 @@
       "type": "t_uint8"
     },
     {
-      "astId": 6400,
+      "astId": 48258,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_withdrawalLimits",
       "offset": 0,
       "slot": "31",
-      "type": "t_mapping(t_address,t_struct(WithdrawalLimit)3561_storage)"
+      "type": "t_mapping(t_address,t_struct(WithdrawalLimit)44555_storage)"
     },
     {
-      "astId": 6406,
+      "astId": 48264,
       "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
       "label": "_queuedWithdrawals",
       "offset": 0,
       "slot": "32",
-      "type": "t_mapping(t_address,t_struct(QueuedWithdrawals)3586_storage)"
+      "type": "t_mapping(t_address,t_struct(QueuedWithdrawals)44580_storage)"
+    },
+    {
+      "astId": 48270,
+      "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
+      "label": "_issuerActions",
+      "offset": 0,
+      "slot": "33",
+      "type": "t_mapping(t_address,t_struct(IssuerActions)44590_storage)"
+    },
+    {
+      "astId": 48278,
+      "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
+      "label": "_issuerPayees",
+      "offset": 0,
+      "slot": "34",
+      "type": "t_mapping(t_address,t_mapping(t_address,t_struct(IssuerPayee)44596_storage))"
     }
   ],
   "types": {
@@ -421,17 +437,17 @@
       "numberOfBytes": "32",
       "base": "t_address"
     },
-    "t_array(t_struct(DepositBucket)3091_storage)dyn_storage": {
+    "t_array(t_struct(DepositBucket)44025_storage)dyn_storage": {
       "encoding": "dynamic_array",
       "label": "struct DepositBucket[]",
       "numberOfBytes": "32",
-      "base": "t_struct(DepositBucket)3091_storage"
+      "base": "t_struct(DepositBucket)44025_storage"
     },
-    "t_array(t_struct(EncryptionKeyEntry)3152_storage)dyn_storage": {
+    "t_array(t_struct(EncryptionKeyEntry)44146_storage)dyn_storage": {
       "encoding": "dynamic_array",
       "label": "struct EncryptionKeyEntry[]",
       "numberOfBytes": "32",
-      "base": "t_struct(EncryptionKeyEntry)3152_storage"
+      "base": "t_struct(EncryptionKeyEntry)44146_storage"
     },
     "t_bool": {
       "encoding": "inplace",
@@ -443,22 +459,36 @@
       "label": "bytes32",
       "numberOfBytes": "32"
     },
-    "t_enum(Capability)2975": {
+    "t_enum(Capability)43909": {
       "encoding": "inplace",
       "label": "enum Capability",
       "numberOfBytes": "1"
     },
-    "t_enum(Role)2971": {
+    "t_enum(Role)43905": {
       "encoding": "inplace",
       "label": "enum Role",
       "numberOfBytes": "1"
     },
-    "t_mapping(t_address,t_enum(Role)2971)": {
+    "t_mapping(t_address,t_bool)": {
+      "encoding": "mapping",
+      "key": "t_address",
+      "label": "mapping(address => bool)",
+      "numberOfBytes": "32",
+      "value": "t_bool"
+    },
+    "t_mapping(t_address,t_enum(Role)43905)": {
       "encoding": "mapping",
       "key": "t_address",
       "label": "mapping(address => enum Role)",
       "numberOfBytes": "32",
-      "value": "t_enum(Role)2971"
+      "value": "t_enum(Role)43905"
+    },
+    "t_mapping(t_address,t_mapping(t_address,t_struct(IssuerPayee)44596_storage))": {
+      "encoding": "mapping",
+      "key": "t_address",
+      "label": "mapping(address => mapping(address => struct IssuerPayee))",
+      "numberOfBytes": "32",
+      "value": "t_mapping(t_address,t_struct(IssuerPayee)44596_storage)"
     },
     "t_mapping(t_address,t_mapping(t_address,t_uint128))": {
       "encoding": "mapping",
@@ -467,26 +497,40 @@
       "numberOfBytes": "32",
       "value": "t_mapping(t_address,t_uint128)"
     },
-    "t_mapping(t_address,t_struct(QueuedWithdrawals)3586_storage)": {
+    "t_mapping(t_address,t_struct(IssuerActions)44590_storage)": {
+      "encoding": "mapping",
+      "key": "t_address",
+      "label": "mapping(address => struct IssuerActions)",
+      "numberOfBytes": "32",
+      "value": "t_struct(IssuerActions)44590_storage"
+    },
+    "t_mapping(t_address,t_struct(IssuerPayee)44596_storage)": {
+      "encoding": "mapping",
+      "key": "t_address",
+      "label": "mapping(address => struct IssuerPayee)",
+      "numberOfBytes": "32",
+      "value": "t_struct(IssuerPayee)44596_storage"
+    },
+    "t_mapping(t_address,t_struct(QueuedWithdrawals)44580_storage)": {
       "encoding": "mapping",
       "key": "t_address",
       "label": "mapping(address => struct QueuedWithdrawals)",
       "numberOfBytes": "32",
-      "value": "t_struct(QueuedWithdrawals)3586_storage"
+      "value": "t_struct(QueuedWithdrawals)44580_storage"
     },
-    "t_mapping(t_address,t_struct(TokenConfig)3551_storage)": {
+    "t_mapping(t_address,t_struct(TokenConfig)44545_storage)": {
       "encoding": "mapping",
       "key": "t_address",
       "label": "mapping(address => struct TokenConfig)",
       "numberOfBytes": "32",
-      "value": "t_struct(TokenConfig)3551_storage"
+      "value": "t_struct(TokenConfig)44545_storage"
     },
-    "t_mapping(t_address,t_struct(WithdrawalLimit)3561_storage)": {
+    "t_mapping(t_address,t_struct(WithdrawalLimit)44555_storage)": {
       "encoding": "mapping",
       "key": "t_address",
       "label": "mapping(address => struct WithdrawalLimit)",
       "numberOfBytes": "32",
-      "value": "t_struct(WithdrawalLimit)3561_storage"
+      "value": "t_struct(WithdrawalLimit)44555_storage"
     },
     "t_mapping(t_address,t_uint128)": {
       "encoding": "mapping",
@@ -495,9 +539,9 @@
       "numberOfBytes": "32",
       "value": "t_uint128"
     },
-    "t_mapping(t_enum(Capability)2975,t_uint64)": {
+    "t_mapping(t_enum(Capability)43909,t_uint64)": {
       "encoding": "mapping",
-      "key": "t_enum(Capability)2975",
+      "key": "t_enum(Capability)43909",
       "label": "mapping(enum Capability => uint64)",
       "numberOfBytes": "32",
       "value": "t_uint64"
@@ -509,25 +553,25 @@
       "numberOfBytes": "32",
       "value": "t_bytes32"
     },
-    "t_mapping(t_uint256,t_struct(QueuedWithdrawal)3575_storage)": {
+    "t_mapping(t_uint256,t_struct(QueuedWithdrawal)44569_storage)": {
       "encoding": "mapping",
       "key": "t_uint256",
       "label": "mapping(uint256 => struct QueuedWithdrawal)",
       "numberOfBytes": "32",
-      "value": "t_struct(QueuedWithdrawal)3575_storage"
+      "value": "t_struct(QueuedWithdrawal)44569_storage"
     },
     "t_string_storage": {
       "encoding": "bytes",
       "label": "string",
       "numberOfBytes": "32"
     },
-    "t_struct(DepositBucket)3091_storage": {
+    "t_struct(DepositBucket)44025_storage": {
       "encoding": "inplace",
       "label": "struct DepositBucket",
       "numberOfBytes": "32",
       "members": [
         {
-          "astId": 3090,
+          "astId": 44024,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "hash",
           "offset": 0,
@@ -536,13 +580,13 @@
         }
       ]
     },
-    "t_struct(EncryptionKeyEntry)3152_storage": {
+    "t_struct(EncryptionKeyEntry)44146_storage": {
       "encoding": "inplace",
       "label": "struct EncryptionKeyEntry",
       "numberOfBytes": "64",
       "members": [
         {
-          "astId": 3147,
+          "astId": 44141,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "x",
           "offset": 0,
@@ -550,7 +594,7 @@
           "type": "t_bytes32"
         },
         {
-          "astId": 3149,
+          "astId": 44143,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "yParity",
           "offset": 0,
@@ -558,7 +602,7 @@
           "type": "t_uint8"
         },
         {
-          "astId": 3151,
+          "astId": 44145,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "activationBlock",
           "offset": 1,
@@ -567,13 +611,67 @@
         }
       ]
     },
-    "t_struct(QueuedWithdrawal)3575_storage": {
+    "t_struct(IssuerActions)44590_storage": {
+      "encoding": "inplace",
+      "label": "struct IssuerActions",
+      "numberOfBytes": "64",
+      "members": [
+        {
+          "astId": 44583,
+          "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
+          "label": "cancelled",
+          "offset": 0,
+          "slot": "0",
+          "type": "t_bool"
+        },
+        {
+          "astId": 44585,
+          "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
+          "label": "payoutTokenCount",
+          "offset": 1,
+          "slot": "0",
+          "type": "t_uint8"
+        },
+        {
+          "astId": 44589,
+          "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
+          "label": "isPayoutToken",
+          "offset": 0,
+          "slot": "1",
+          "type": "t_mapping(t_address,t_bool)"
+        }
+      ]
+    },
+    "t_struct(IssuerPayee)44596_storage": {
+      "encoding": "inplace",
+      "label": "struct IssuerPayee",
+      "numberOfBytes": "32",
+      "members": [
+        {
+          "astId": 44593,
+          "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
+          "label": "expected",
+          "offset": 0,
+          "slot": "0",
+          "type": "t_uint128"
+        },
+        {
+          "astId": 44595,
+          "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
+          "label": "owed",
+          "offset": 16,
+          "slot": "0",
+          "type": "t_uint128"
+        }
+      ]
+    },
+    "t_struct(QueuedWithdrawal)44569_storage": {
       "encoding": "inplace",
       "label": "struct QueuedWithdrawal",
       "numberOfBytes": "128",
       "members": [
         {
-          "astId": 3564,
+          "astId": 44558,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "to",
           "offset": 0,
@@ -581,7 +679,7 @@
           "type": "t_address"
         },
         {
-          "astId": 3566,
+          "astId": 44560,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "fallbackNonce",
           "offset": 20,
@@ -589,7 +687,7 @@
           "type": "t_uint64"
         },
         {
-          "astId": 3568,
+          "astId": 44562,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "partlyPaid",
           "offset": 28,
@@ -597,7 +695,7 @@
           "type": "t_bool"
         },
         {
-          "astId": 3570,
+          "astId": 44564,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "senderTag",
           "offset": 0,
@@ -605,7 +703,7 @@
           "type": "t_bytes32"
         },
         {
-          "astId": 3572,
+          "astId": 44566,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "remaining",
           "offset": 0,
@@ -613,7 +711,7 @@
           "type": "t_uint128"
         },
         {
-          "astId": 3574,
+          "astId": 44568,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "memo",
           "offset": 0,
@@ -622,13 +720,13 @@
         }
       ]
     },
-    "t_struct(QueuedWithdrawals)3586_storage": {
+    "t_struct(QueuedWithdrawals)44580_storage": {
       "encoding": "inplace",
       "label": "struct QueuedWithdrawals",
       "numberOfBytes": "64",
       "members": [
         {
-          "astId": 3578,
+          "astId": 44572,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "head",
           "offset": 0,
@@ -636,7 +734,7 @@
           "type": "t_uint64"
         },
         {
-          "astId": 3580,
+          "astId": 44574,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "tail",
           "offset": 8,
@@ -644,22 +742,22 @@
           "type": "t_uint64"
         },
         {
-          "astId": 3585,
+          "astId": 44579,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "entries",
           "offset": 0,
           "slot": "1",
-          "type": "t_mapping(t_uint256,t_struct(QueuedWithdrawal)3575_storage)"
+          "type": "t_mapping(t_uint256,t_struct(QueuedWithdrawal)44569_storage)"
         }
       ]
     },
-    "t_struct(TokenConfig)3551_storage": {
+    "t_struct(TokenConfig)44545_storage": {
       "encoding": "inplace",
       "label": "struct TokenConfig",
       "numberOfBytes": "32",
       "members": [
         {
-          "astId": 3548,
+          "astId": 44542,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "enabled",
           "offset": 0,
@@ -667,7 +765,7 @@
           "type": "t_bool"
         },
         {
-          "astId": 3550,
+          "astId": 44544,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "depositsActive",
           "offset": 1,
@@ -676,13 +774,13 @@
         }
       ]
     },
-    "t_struct(WithdrawalLimit)3561_storage": {
+    "t_struct(WithdrawalLimit)44555_storage": {
       "encoding": "inplace",
       "label": "struct WithdrawalLimit",
       "numberOfBytes": "64",
       "members": [
         {
-          "astId": 3554,
+          "astId": 44548,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "maxAmount",
           "offset": 0,
@@ -690,7 +788,7 @@
           "type": "t_uint128"
         },
         {
-          "astId": 3556,
+          "astId": 44550,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "period",
           "offset": 16,
@@ -698,7 +796,7 @@
           "type": "t_uint64"
         },
         {
-          "astId": 3558,
+          "astId": 44552,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "available",
           "offset": 0,
@@ -706,7 +804,7 @@
           "type": "t_uint128"
         },
         {
-          "astId": 3560,
+          "astId": 44554,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "updatedAt",
           "offset": 16,
@@ -715,13 +813,13 @@
         }
       ]
     },
-    "t_struct(WithdrawalQueue)5878_storage": {
+    "t_struct(WithdrawalQueue)47225_storage": {
       "encoding": "inplace",
       "label": "struct WithdrawalQueue",
       "numberOfBytes": "96",
       "members": [
         {
-          "astId": 5871,
+          "astId": 47218,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "head",
           "offset": 0,
@@ -729,7 +827,7 @@
           "type": "t_uint256"
         },
         {
-          "astId": 5873,
+          "astId": 47220,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "tail",
           "offset": 0,
@@ -737,7 +835,7 @@
           "type": "t_uint256"
         },
         {
-          "astId": 5877,
+          "astId": 47224,
           "contract": "src/runtime/tempo/ZonePortal.sol:ZonePortal",
           "label": "slots",
           "offset": 0,

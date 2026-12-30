@@ -345,21 +345,23 @@ impl<T: Packable> Storable for T {
 /// to determine the final storage location. This trait provides the
 /// byte representation used in that hash.
 ///
-/// # Sealed to single-word primitives
+/// # Sealed to single-word primitives and `String`
 ///
-/// Only types that implement `sealed::OnlyPrimitives` (single-word types ≤32 bytes)
-/// can be mapping keys. This prevents arrays, structs, and dynamic types from being
-/// used as keys — matching Solidity's restriction to value types.
+/// Only types that implement `sealed::OnlyPrimitives` (single-word types ≤32 bytes, and
+/// `String`) can be mapping keys. This prevents arrays, structs, and other dynamic types
+/// from being used as keys, as Solidity does.
 ///
 /// # Encoding
 ///
 /// Mapping slots are computed as `keccak256(bytes32(key) | bytes32(slot))`, where the
 /// key's raw bytes are left-padded to 32 bytes and the slot is appended in big-endian.
+/// `String` keys are not padded: `keccak256(bytes(key) | bytes32(slot))`.
 ///
 /// This differs from Solidity's `keccak256(abi.encode(key, slot))`, where signed integers
 /// are sign-extended and `bytesN` (N < 32) are right-padded. Per-type equivalence:
 ///
 /// - **Unsigned integers, `Address`, `bytes32`**: identical — both zero-left-pad.
+/// - **`String`**: identical — both hash the raw bytes.
 /// - **Signed integers**: diverges — Solidity sign-extends negative values to 32 bytes,
 ///   we zero-left-pad the two's complement representation.
 /// - **`bytesN` (N < 32)**: diverges — Solidity right-pads, we left-pad.

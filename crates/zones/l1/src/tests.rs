@@ -1,10 +1,10 @@
 use super::*;
 use crate::{abi::DepositType, subscriber::L1SubscriberError};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
-use alloy_primitives::{Bloom, Bytes, address};
+use alloy_primitives::{Bloom, Bytes, LogData, address, b256};
 use alloy_provider::ProviderBuilder;
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
-use alloy_sol_types::SolEvent;
+use alloy_sol_types::{SolEnum, SolEvent};
 use alloy_transport::mock::Asserter;
 use k256::{AffinePoint, ProjectivePoint, Scalar};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
@@ -121,6 +121,89 @@ fn make_withdrawal_bounce_back(amount: u128) -> L1Deposit {
         to: Address::with_last_byte(2),
         amount,
         fee: 0,
+    })
+}
+
+/// One log at L1 block 3 for every portal event that appends a deposit-queue entry, with deposit
+/// number `number`, in the order of [`DepositType`].
+pub(crate) fn queue_entry_logs(number: u64) -> [Log; <DepositType as SolEnum>::COUNT] {
+    [
+        WithdrawalBounceBack {
+            newCurrentDepositQueueHash: B256::ZERO,
+            fallbackNonce: 0,
+            token: Address::ZERO,
+            amount: 1,
+            depositNumber: number,
+        }
+        .encode_log_data(),
+        DepositMade {
+            newCurrentDepositQueueHash: B256::ZERO,
+            sender: Address::ZERO,
+            token: Address::ZERO,
+            netAmount: 1,
+            fee: 0,
+            keyIndex: U256::ZERO,
+            ephemeralPubkeyX: B256::ZERO,
+            ephemeralPubkeyYParity: 2,
+            ciphertext: Bytes::new(),
+            nonce: Default::default(),
+            tag: Default::default(),
+            tempoRefundRecipient: Address::ZERO,
+            depositNumber: number,
+        }
+        .encode_log_data(),
+        VirtualDepositMade {
+            newCurrentDepositQueueHash: B256::ZERO,
+            originator: Address::ZERO,
+            token: Address::ZERO,
+            destination: Address::ZERO,
+            netAmount: 1,
+            fee: 0,
+            depositNumber: number,
+            hasMemo: false,
+            memo: B256::ZERO,
+        }
+        .encode_log_data(),
+        SymmetricDepositMade {
+            newCurrentDepositQueueHash: B256::ZERO,
+            sender: Address::ZERO,
+            token: Address::ZERO,
+            netAmount: 1,
+            fee: 0,
+            c0: B256::ZERO,
+            c1: B256::ZERO,
+            tag: B256::ZERO,
+            tempoRefundRecipient: Address::ZERO,
+            depositNumber: number,
+        }
+        .encode_log_data(),
+        DistributionQueued {
+            id: U256::from(number),
+            asset: Address::ZERO,
+            payoutToken: Address::ZERO,
+            distributor: Address::ZERO,
+            rate: U256::ONE,
+            funding: U256::ONE,
+            cancelAsset: false,
+            refundRecipient: Address::ZERO,
+        }
+        .encode_log_data(),
+        ForcedWithdrawalQueued {
+            id: U256::from(number),
+            asset: Address::ZERO,
+            account: Address::ZERO,
+            amount: U256::ONE,
+            to: Address::ZERO,
+        }
+        .encode_log_data(),
+    ]
+    .map(|data| Log {
+        inner: alloy_primitives::Log {
+            address: Address::ZERO,
+            data,
+        },
+        block_number: Some(3),
+        ..Default::default()
     })
 }
 
@@ -448,16 +531,23 @@ fn subscriber_applies_state_and_records_observation() {
     );
 }
 
-#[test]
-fn token_pause_update_refreshes_cached_token_state() {
+#[test_case::test_case(ITIP20::PauseStateUpdate { updater: Address::ZERO, isPaused: true }.encode_log_data(); "pause")]
+#[test_case::test_case(ITIP20::NameUpdated { updater: Address::ZERO, newName: "B".to_owned() }.encode_log_data(); "name")]
+#[test_case::test_case(ITIP20::SymbolUpdated { updater: Address::ZERO, newSymbol: "B".to_owned() }.encode_log_data(); "symbol")]
+#[test_case::test_case(ITIP20::LogoURIUpdated { updater: Address::ZERO, newLogoURI: "b".to_owned() }.encode_log_data(); "logo uri")]
+#[test_case::test_case(ITIP20::ContractURIUpdated {}.encode_log_data(); "contract uri")]
+#[test_case::test_case(ITIP20::ExtraMetadataUpdated { updater: Address::ZERO, key: "isin".to_owned(), newValue: "b".to_owned() }.encode_log_data(); "extra metadata")]
+#[test_case::test_case(ITIP20::UIMultiplierUpdated { oldMultiplier: U256::ONE, newMultiplier: U256::from(2), effectiveAtTimestamp: U256::ONE }.encode_log_data(); "multiplier")]
+#[test_case::test_case(ITIP20::UIMultiplierUpdateCancelled { cancelledMultiplier: U256::from(2), cancelledEffectiveAt: U256::ONE }.encode_log_data(); "cancelled multiplier")]
+fn token_updates_refresh_cached_token_state(data: LogData) {
     let subscriber = test_subscriber(9);
     let token = address!("0x20C0000000000000000000000000000000000999");
-    // Invalidation is per account, so any token slot stands in for `paused`.
-    let paused_slot = B256::with_last_byte(1);
+    // Invalidation is per account, so any token slot stands in for the changed one.
+    let slot = B256::with_last_byte(1);
     {
         let mut cache = subscriber.l1_state_cache.lock();
         cache.invalidate_and_set_anchor(9, []);
-        cache.set(token, paused_slot, 9, B256::ZERO);
+        cache.set(token, slot, 9, B256::ZERO);
     }
 
     let block = NumHash::new(10, B256::with_last_byte(10));
@@ -477,11 +567,7 @@ fn token_pause_update_refreshes_cached_token_state() {
         .push(alloy_rpc_types_eth::Log {
             inner: alloy_primitives::Log {
                 address: token,
-                data: ITIP20::PauseStateUpdate {
-                    updater: Address::repeat_byte(0x11),
-                    isPaused: true,
-                }
-                .encode_log_data(),
+                data,
             },
             ..Default::default()
         });
@@ -493,7 +579,7 @@ fn token_pause_update_refreshes_cached_token_state() {
         subscriber
             .l1_state_cache
             .lock()
-            .get(token, paused_slot, block.number),
+            .get(token, slot, block.number),
         None
     );
 }
@@ -1024,6 +1110,103 @@ fn test_push_log_decodes_withdrawal_bounce_back() {
 }
 
 #[test]
+fn every_queue_entry_event_is_decoded() {
+    let mut events = L1PortalEvents::default();
+    for log in queue_entry_logs(1) {
+        events.push_log(&log, 10).unwrap();
+    }
+
+    let types: Vec<_> = events
+        .deposits
+        .iter()
+        .map(|deposit| deposit.to_abi_queued_deposit().depositType as usize)
+        .collect();
+    assert_eq!(
+        types,
+        (0..<DepositType as SolEnum>::COUNT).collect::<Vec<_>>()
+    );
+}
+
+/// The hashes are the vectors `tempo-contracts` computes with `cast` for the same entries.
+#[test]
+fn issuer_actions_hash_like_the_portal() {
+    let asset = address!("0x20c0000000000000000000000000000000000001");
+    let distribution = abi::Distribution {
+        asset,
+        payoutToken: address!("0x20c0000000000000000000000000000000000002"),
+        rate: U256::from(1_000_000_000_000_000_000u64),
+        funding: U256::from(1_000),
+        cancelAsset: true,
+        refundRecipient: address!("0x0000000000000000000000000000000000000a11"),
+    };
+    let forced_withdrawal = abi::ForcedWithdrawal {
+        asset,
+        account: address!("0x0000000000000000000000000000000000000b0b"),
+        amount: U256::from(1_000),
+        to: address!("0x0000000000000000000000000000000000000c0c"),
+    };
+    let logs = [
+        DistributionQueued {
+            id: U256::from(7),
+            asset,
+            payoutToken: distribution.payoutToken,
+            distributor: Address::repeat_byte(0x11),
+            rate: distribution.rate,
+            funding: distribution.funding,
+            cancelAsset: distribution.cancelAsset,
+            refundRecipient: distribution.refundRecipient,
+        }
+        .encode_log_data(),
+        ForcedWithdrawalQueued {
+            id: U256::from(8),
+            asset,
+            account: forced_withdrawal.account,
+            amount: forced_withdrawal.amount,
+            to: forced_withdrawal.to,
+        }
+        .encode_log_data(),
+    ];
+    let mut events = L1PortalEvents::default();
+    for data in logs {
+        let log = Log {
+            inner: alloy_primitives::Log {
+                address: Address::ZERO,
+                data,
+            },
+            ..Default::default()
+        };
+        events.push_log(&log, 10).unwrap();
+    }
+
+    let queued: Vec<_> = events
+        .deposits
+        .iter()
+        .map(L1Deposit::to_abi_queued_deposit)
+        .collect();
+    assert_eq!(
+        queued[0].depositData,
+        Bytes::from(distribution.abi_encode())
+    );
+    assert_eq!(
+        queued[1].depositData,
+        Bytes::from(forced_withdrawal.abi_encode())
+    );
+    let previous_hash = B256::repeat_byte(0x11);
+    let hashes: Vec<_> = events
+        .deposits
+        .iter()
+        .map(|deposit| deposit.hash_chain(previous_hash))
+        .collect();
+    assert_eq!(
+        hashes,
+        [
+            b256!("0xbf8842324462d04e1809b0b6fbc9232a622e67be45e00d168b3649e8ddca7381"),
+            b256!("0xdef16720fa17c328697767d9802dca32d5471b77f00e342938c35bed12b387b3"),
+        ]
+    );
+}
+
+#[test]
 fn confirmed_token_enabled_event_updates_registry() {
     let subscriber = test_subscriber(0);
     let token = address!("0x20c0000000000000000000000000000000000001");
@@ -1547,6 +1730,8 @@ fn amounts<'a>(deposits: impl IntoIterator<Item = &'a L1Deposit>) -> Vec<u128> {
             L1Deposit::Deposit(deposit) => deposit.amount,
             L1Deposit::ZoneVirtual(deposit) => deposit.amount,
             L1Deposit::Symmetric(deposit) => deposit.amount,
+            L1Deposit::Distribution(entry) => entry.funding.to(),
+            L1Deposit::ForcedWithdrawal(entry) => entry.amount.to(),
         })
         .collect()
 }

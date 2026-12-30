@@ -4,7 +4,8 @@ use alloc::vec::Vec;
 
 use alloy_primitives::{Address, Bytes};
 use evm2::precompiles::{PrecompileError, PrecompileResult};
-use tempo_contracts::zones::{DepositType, IZoneInbox};
+use tempo_chainspec::hardfork::TempoHardfork;
+use tempo_contracts::zones::{DepositType, IZoneInbox, QueuedDeposit};
 use tempo_precompiles::{
     EncodePrecompileResult, charge_input_cost, dispatch, dispatch::typed, storage::Handler, view,
 };
@@ -54,18 +55,7 @@ impl ZoneInbox {
                         self.claim_refund(caller, call.token)
                     }),
                     advanceTempo_0(call) => {
-                        // Before T15 the `SymmetricDeposit` variant did not exist. From T11 strict
-                        // decoding rejected calldata naming it with an empty revert for every
-                        // caller; before T11 it decoded as invalid and reached `advance_tempo`,
-                        // whose caller check and deposit decoding still reproduce that result.
-                        let spec = self.storage.spec();
-                        if spec.is_t11()
-                            && !spec.is_t15()
-                            && call
-                                .deposits
-                                .iter()
-                                .any(|d| d.depositType == DepositType::SymmetricDeposit)
-                        {
+                        if names_later_entry_type(self.storage.spec(), &call.deposits) {
                             Err(PrecompileError::Revert(Bytes::new()))
                         } else if self.storage.is_static() {
                             self.storage.revert_result(Bytes::new())
@@ -83,7 +73,9 @@ impl ZoneInbox {
                     },
                     #[schedule(since = T15)]
                     advanceTempo_1(call) => {
-                        if self.storage.is_static() {
+                        if names_later_entry_type(self.storage.spec(), &call.deposits) {
+                            Err(PrecompileError::Revert(Bytes::new()))
+                        } else if self.storage.is_static() {
                             self.storage.revert_result(Bytes::new())
                         } else {
                             self.advance_tempo(l1, l1.portal(), msg_sender, call)
@@ -112,4 +104,19 @@ impl ZoneInbox {
             },
         )
     }
+}
+
+/// Whether strict decoding at `spec` would have rejected `deposits`, because one of them names an
+/// entry type that a later hardfork added to the enum.
+///
+/// From T11 strict decoding rejected such calldata with an empty revert for every caller. Before T11
+/// it decoded as invalid and reached `advance_tempo`, whose caller check and deposit decoding still
+/// reproduce that result.
+fn names_later_entry_type(spec: TempoHardfork, deposits: &[QueuedDeposit]) -> bool {
+    spec.is_t11()
+        && deposits.iter().any(|deposit| match deposit.depositType {
+            DepositType::SymmetricDeposit => !spec.is_t15(),
+            DepositType::Distribution | DepositType::ForcedWithdrawal => !spec.is_t17(),
+            _ => false,
+        })
 }

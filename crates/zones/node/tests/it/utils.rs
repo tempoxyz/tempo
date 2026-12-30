@@ -1,5 +1,6 @@
 use alloy::genesis::{Genesis, GenesisAccount};
 use alloy_consensus::{Header, Sealable as _};
+use alloy_contract::SolCallBuilder;
 use alloy_eips::NumHash;
 use alloy_network::{ReceiptResponse as _, TransactionBuilder as _};
 use alloy_primitives::{Address, B256, U256, address, keccak256};
@@ -37,8 +38,9 @@ use std::{
 };
 use tempo_alloy::{TempoNetwork, rpc::TempoHeaderResponse, test_utils::CallBuilderExt};
 use tempo_chainspec::{
+    TempoHardforks,
     hardfork::TempoHardfork,
-    spec::{TEMPO_T0_BASE_FEE, TempoChainSpec},
+    spec::{DEV, TEMPO_T0_BASE_FEE, TempoChainSpec},
 };
 use tempo_contracts::{
     precompiles::{
@@ -47,11 +49,11 @@ use tempo_contracts::{
         account_keychain::IAccountKeychain::{
             IAccountKeychainInstance, KeyRestrictions, SignatureType as KeyInfoSignatureType,
         },
-        t15_zone_factory_state,
+        t15_zone_factory_state, t17_zone_factory_state,
     },
     zones::{
-        DepositPayload, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, ZONE_OUTBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS, ZoneFactory,
+        DepositPayload, IZoneInbox, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState,
+        ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZoneFactory,
         ZonePortal::{self, Role as PortalRole},
         submitBatchCall,
     },
@@ -59,7 +61,8 @@ use tempo_contracts::{
 use tempo_precompiles::{
     PATH_USD_ADDRESS,
     storage::{
-        Handler, PrecompileStorageProvider, StorageCtx, StorageKey, hashmap::HashMapStorageProvider,
+        Handler, PrecompileStorageProvider, Slot, StorageCtx, StorageKey,
+        hashmap::HashMapStorageProvider,
     },
     test_util::{TIP20Setup, TIP403Setup},
     tip20,
@@ -73,6 +76,7 @@ use tempo_primitives::TempoHeader;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 use zone_chainspec::{ZoneChainSpec, test_utils::set_tempo_fork};
+use zone_checker::CheckerConfig;
 use zone_l1::{
     Deposit, DepositQueue, EnabledToken, EncryptionKeyRotation, L1BlockTracker, L1Deposit,
     L1PortalEvents, L1StateCache, encryption_key_address, state::EnabledTokenRegistry,
@@ -92,6 +96,7 @@ use zone_primitives::constants::{ZONE_INBOX_ADDRESS, zone_chain_id};
 
 #[path = "../../../rpc/test-utils/auth_tokens.rs"]
 mod auth_tokens;
+mod checker;
 mod harness;
 mod network;
 
@@ -99,7 +104,8 @@ pub(crate) use auth_tokens::{
     build_signed_token_blob, build_token_with_signature, now_secs, p256_public_key,
     sign_keychain_signature, sign_p256_signature, sign_webauthn_signature,
 };
-pub(crate) use harness::Network;
+pub(crate) use checker::TestChecker;
+pub(crate) use harness::{Network, WITHDRAWAL_TIMEOUT};
 pub(crate) use network::{P2pChaosNetwork, TcpChaosProxy};
 
 /// Atomic counter for unique zone IDs across concurrent tests.
@@ -211,6 +217,16 @@ pub(crate) const DEFAULT_POLL: std::time::Duration = std::time::Duration::from_m
 /// 250ms and the L1Subscriber needs to connect, backfill, and subscribe.
 pub(crate) const L1_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Latest Tempo fork the tests run at, active from genesis: T15, or the one named by
+/// `ZONE_TEST_FORK`, which runs the whole suite at that fork.
+///
+/// Tests that need a particular fork start their L1 with [`L1TestNode::start_at`].
+pub(crate) fn default_fork() -> TempoHardfork {
+    std::env::var("ZONE_TEST_FORK").map_or(TempoHardfork::T15, |fork| {
+        fork.parse().expect("ZONE_TEST_FORK names a Tempo fork")
+    })
+}
+
 /// Gas limit for ordinary TIP-20 calls under the current Tempo fork schedule.
 pub(crate) const TIP20_TX_GAS: u64 = 500_000;
 
@@ -297,8 +313,16 @@ pub(crate) fn forge_bytecode(contract: &str) -> eyre::Result<alloy_primitives::B
     ))
 }
 
+/// Installs the native factory with the shared runtimes of the newest fork active at genesis. The
+/// block executor never replaces the runtimes of the fork a chain starts at.
 fn install_native_zone_factory(genesis: &mut Genesis, owner: Address) -> eyre::Result<()> {
-    for account in t15_zone_factory_state(owner) {
+    let fork = TempoChainSpec::from_genesis(genesis.clone()).tempo_hardfork_at(genesis.timestamp);
+    let accounts = if fork.is_t17() {
+        t17_zone_factory_state(owner)
+    } else {
+        t15_zone_factory_state(owner)
+    };
+    for account in accounts {
         let storage = account
             .storage
             .map(|(slot, value)| BTreeMap::from([(slot.into(), value.into())]));
@@ -610,6 +634,37 @@ pub(crate) fn seed_raw_tip20_unpaused(
     token: Address,
 ) {
     cache.set(token, tip20::slots::PAUSED.into(), block_number, B256::ZERO);
+}
+
+/// Seed what zones read about an L1 TIP-20 token from T17 on (TIP-1126): `name`, `symbol`, and the
+/// zeros of a token with 6 decimals and no UI multiplier. Slots the test seeded before keep their
+/// value.
+fn seed_raw_tip20_metadata(
+    cache: &mut zone_l1::state::L1StateCacheInner,
+    block_number: u64,
+    token: Address,
+    name: &str,
+    symbol: &str,
+) -> eyre::Result<()> {
+    let metadata = precompile_writes(|| {
+        Slot::<String>::new(tip20::slots::NAME, token).write(name.to_string())?;
+        Slot::<String>::new(tip20::slots::SYMBOL, token).write(symbol.to_string())?;
+        for slot in [
+            tip20::slots::DECIMALS,
+            tip20::slots::UI_MULTIPLIER,
+            tip20::slots::NEW_UI_MULTIPLIER,
+            tip20::slots::EFFECTIVE_AT,
+        ] {
+            Slot::<U256>::new(slot, token).write(U256::ZERO)?;
+        }
+        Ok(())
+    })?;
+    for (address, slot, value) in metadata {
+        if cache.get(address, slot.into(), block_number).is_none() {
+            cache.set(address, slot.into(), block_number, value.into());
+        }
+    }
+    Ok(())
 }
 
 /// A TIP-403 policy write for [`seed_raw_tip403_policy`].
@@ -956,21 +1011,51 @@ impl ZoneTestNode {
         &self,
         call: C,
     ) -> eyre::Result<u64> {
+        self.l1_call(&portal_admin_signer(), self.portal_address, call)
+            .await
+    }
+
+    /// Sends the TIP-1126 action `call` to the portal as `issuer` and returns its ID, which is its
+    /// deposit number, once the zone applied it. Works for a deposit as well.
+    pub(crate) async fn issuer_call<C: SolCall + Send + Sync>(
+        &self,
+        issuer: &PrivateKeySigner,
+        call: C,
+    ) -> eyre::Result<u64> {
+        let block = self.l1_call(issuer, self.portal_address, call).await?;
+        let id = ZonePortal::new(self.portal_address, &self.l1_provider)
+            .depositCount()
+            .block(block.into())
+            .call()
+            .await?;
+        // A zone that catches up imports the L1 block before it works on the deposit queue.
+        let inbox = IZoneInbox::new(ZONE_INBOX_ADDRESS, self.provider());
+        poll_until(
+            L1_TIMEOUT,
+            DEFAULT_POLL,
+            &format!("the zone applies issuer action {id}"),
+            || async { Ok((inbox.processedDepositNumber().call().await? >= id).then_some(id)) },
+        )
+        .await
+    }
+
+    /// Sends `call` to `to` on the L1 as `sender` and returns the L1 block once the zone imports it.
+    pub(crate) async fn l1_call<C: SolCall + Send + Sync>(
+        &self,
+        sender: &PrivateKeySigner,
+        to: Address,
+        call: C,
+    ) -> eyre::Result<u64> {
         let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-            .wallet(portal_admin_signer())
+            .wallet(sender.clone())
             .connect_provider(self.l1_provider.clone());
-        let receipt = ZonePortal::new(self.portal_address, provider)
-            .call_builder(&call)
+        let receipt = SolCallBuilder::new_sol(&provider, &to, &call)
             .mined()
             .await?;
-        eyre::ensure!(
-            receipt.status(),
-            "portal admin call {} reverted",
-            C::SIGNATURE
-        );
+        eyre::ensure!(receipt.status(), "L1 call {} reverted", C::SIGNATURE);
         let block = receipt
             .block_number
-            .ok_or_eyre("portal admin receipt has no block number")?;
+            .ok_or_eyre("L1 call receipt has no block number")?;
         self.wait_for_tempo_block_number(block, L1_TIMEOUT).await?;
         Ok(block)
     }
@@ -1192,15 +1277,20 @@ impl ZoneTestNode {
         Self::launch(ZoneLaunch::from_l1(l1, portal_address)).await
     }
 
-    /// Starts a standalone zone on a [`ZoneL1::Stub`].
-    pub(crate) async fn start_local() -> eyre::Result<Self> {
-        Self::launch(ZoneLaunch::default()).await
+    /// Starts a standalone zone on a [`ZoneL1::Stub`] that runs `fork` from genesis.
+    pub(crate) async fn start_local(fork: TempoHardfork) -> eyre::Result<Self> {
+        Self::launch(ZoneLaunch {
+            tempo_chain_spec: tempo_chain_spec_at(fork),
+            ..Default::default()
+        })
+        .await
     }
 
     /// Launch a zone node configured by `config`.
     pub(crate) async fn launch(config: ZoneLaunch) -> eyre::Result<Self> {
         let ZoneLaunch {
             l1,
+            tempo_chain_spec,
             genesis,
             sequencer_signer,
             withdrawal_batch_interval_blocks,
@@ -1213,6 +1303,7 @@ impl ZoneTestNode {
             require_enabled_token_balance,
             dev_org,
             symmetric_deposit_keys,
+            checkers,
         } = config;
         let tasks = Runtime::test();
         let is_local_dummy_l1 = matches!(l1, ZoneL1::Stub(_));
@@ -1262,10 +1353,13 @@ impl ZoneTestNode {
             install_dev_org(&mut genesis)?;
         }
         genesis.config.chain_id = chain_id;
-        let chain_spec = Arc::new(ZoneChainSpec::from_genesis(genesis)?);
+        let chain_spec = Arc::new(ZoneChainSpec::from_genesis_with_l1(
+            genesis,
+            &tempo_chain_spec,
+        )?);
 
         let mut zone_node = ZoneNode::new(
-            l1_ws_url,
+            l1_ws_url.clone(),
             portal_address,
             4,
             std::time::Duration::from_millis(100),
@@ -1294,6 +1388,9 @@ impl ZoneTestNode {
         }
         if require_enabled_token_balance {
             zone_node = zone_node.with_enabled_token_balance_admission();
+        }
+        if !checkers.is_empty() {
+            zone_node = zone_node.with_portal_evidence_retention();
         }
         if is_local_dummy_l1 {
             zone_node = zone_node
@@ -1400,11 +1497,22 @@ impl ZoneTestNode {
             seed_raw_tip403_token_policy(&mut cache, 0, PATH_USD_ADDRESS, ALLOW_ALL_POLICY_ID)?;
         }
 
-        let node_handle = NodeBuilder::new(node_config)
-            .testing_node(tasks.clone())
-            .node(zone_node)
-            .launch_with_debug_capabilities()
-            .await?;
+        let builder = NodeBuilder::new(node_config).testing_node(tasks.clone());
+        let datadir = builder.config().datadir();
+        let mut builder = builder.node(zone_node);
+        for (index, checker) in checkers.into_iter().enumerate() {
+            let name = format!("zone-checker-{index}");
+            let config = CheckerConfig {
+                l1_rpc_url: l1_ws_url.clone(),
+                portal_address,
+                zone_id,
+                zone_chain_id: chain_id,
+                database_path: datadir.data_dir().join(&name),
+                l1_block_tracker: l1_block_tracker.clone(),
+            };
+            builder = builder.install_exex(name, async move |ctx| Ok(checker.run(config, ctx)));
+        }
+        let node_handle = builder.launch_with_debug_capabilities().await?;
 
         let mut engine_stop = None;
         if !p2p_enabled {
@@ -1500,6 +1608,8 @@ impl ZoneTestNode {
 pub(crate) struct ZoneLaunch {
     /// The L1 the zone follows.
     pub(crate) l1: ZoneL1,
+    /// The L1's chain spec. The zone inherits every fork `genesis` does not schedule itself.
+    pub(crate) tempo_chain_spec: Arc<TempoChainSpec>,
     /// The zone's genesis. Its chain ID is always overwritten with the zone's.
     pub(crate) genesis: ZoneGenesis,
     /// Sequencer key. Its secret also decrypts encrypted deposits.
@@ -1524,6 +1634,8 @@ pub(crate) struct ZoneLaunch {
     pub(crate) dev_org: bool,
     /// TIP-1196 key ring the sequencer opens symmetric deposits with.
     pub(crate) symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
+    /// Checkers that verify the zone's blocks. They need a genesis from before the portal.
+    pub(crate) checkers: Vec<TestChecker>,
 }
 
 impl ZoneLaunch {
@@ -1534,6 +1646,7 @@ impl ZoneLaunch {
                 url: l1.ws_url().to_string(),
                 portal_address,
             },
+            tempo_chain_spec: l1.chain_spec(),
             genesis: ZoneGenesis::L1(BlockNumberOrTag::Latest),
             sequencer_signer: l1_dev_signer(),
             ..Default::default()
@@ -1545,6 +1658,7 @@ impl Default for ZoneLaunch {
     fn default() -> Self {
         Self {
             l1: ZoneL1::Stub(next_unique_chain_id()),
+            tempo_chain_spec: tempo_chain_spec_at(default_fork()),
             genesis: ZoneGenesis::Template,
             // A throwaway signer for tests that don't use encrypted deposits.
             sequencer_signer: PrivateKeySigner::from_bytes(&B256::repeat_byte(0x01))
@@ -1559,8 +1673,19 @@ impl Default for ZoneLaunch {
             require_enabled_token_balance: false,
             dev_org: true,
             symmetric_deposit_keys: None,
+            checkers: Vec::new(),
         }
     }
+}
+
+/// The chain spec of an L1 that runs `fork` from genesis.
+fn tempo_chain_spec_at(fork: TempoHardfork) -> Arc<TempoChainSpec> {
+    let mut genesis = Genesis {
+        config: DEV.inner.genesis.config.clone(),
+        ..Default::default()
+    };
+    set_tempo_fork(&mut genesis, fork, 0);
+    Arc::new(TempoChainSpec::from_genesis(genesis))
 }
 
 /// The L1 a [`ZoneTestNode`] follows.
@@ -1605,6 +1730,7 @@ pub(crate) struct L1TestNode {
     /// Unsigned HTTP provider shared by every [`Self::provider`] call.
     provider: alloy_provider::DynProvider,
     ws_url: url::Url,
+    chain_spec: Arc<TempoChainSpec>,
     _node_handle: Box<dyn TestNodeHandle>,
     _tasks: Runtime,
 }
@@ -1656,6 +1782,11 @@ impl L1TestNode {
     /// Returns the WebSocket RPC URL for this L1 node.
     pub(crate) fn ws_url(&self) -> &url::Url {
         &self.ws_url
+    }
+
+    /// Returns the chain spec this L1 node runs.
+    pub(crate) fn chain_spec(&self) -> Arc<TempoChainSpec> {
+        self.chain_spec.clone()
     }
 
     /// Returns an unsigned HTTP provider connected to this L1 node.
@@ -2306,9 +2437,34 @@ impl L1TestNode {
         Ok(registry.isAuthorized(policy_id, user).call().await?)
     }
 
-    /// Start an L1 dev node with the default configuration (250ms block time).
+    /// Start an L1 dev node with the default configuration (250ms block time) at
+    /// [`default_fork`].
     pub(crate) async fn start() -> eyre::Result<Self> {
-        Self::start_with(|_| {}).await
+        Self::start_at(default_fork()).await
+    }
+
+    /// Start an L1 dev node with every hardfork through `latest_fork` active at genesis and no
+    /// later one.
+    pub(crate) async fn start_at(latest_fork: TempoHardfork) -> eyre::Result<Self> {
+        Self::launch(|_| {}, false, latest_fork).await
+    }
+
+    /// Start an L1 dev node that runs the fork before `fork` until `activation`, a Unix timestamp.
+    pub(crate) async fn start_before(fork: TempoHardfork, activation: u64) -> eyre::Result<Self> {
+        let previous = TempoHardfork::VARIANTS
+            .iter()
+            .rfind(|previous| **previous < fork)
+            .ok_or_eyre("there is no earlier fork")?;
+        Self::launch(
+            |config| {
+                let mut genesis = config.chain.inner.genesis.clone();
+                set_tempo_fork(&mut genesis, fork, activation);
+                config.chain = Arc::new(TempoChainSpec::from_genesis(genesis));
+            },
+            false,
+            *previous,
+        )
+        .await
     }
 
     /// Start an L1 dev node, applying a closure to customise the [`NodeConfig`]
@@ -2326,12 +2482,7 @@ impl L1TestNode {
     pub(crate) async fn start_with(
         f: impl FnOnce(&mut NodeConfig<TempoChainSpec>),
     ) -> eyre::Result<Self> {
-        Self::launch(f, false, None).await
-    }
-
-    /// Start an L1 dev node with every hardfork through T15 active at genesis.
-    pub(crate) async fn start_at_t15() -> eyre::Result<Self> {
-        Self::launch(|_| {}, false, Some(TempoHardfork::T15)).await
+        Self::launch(f, false, default_fork()).await
     }
 
     /// Start an L1 dev node, like [`Self::start_with`], whose RPC refuses every state proof
@@ -2339,23 +2490,21 @@ impl L1TestNode {
     pub(crate) async fn start_without_state_proofs(
         f: impl FnOnce(&mut NodeConfig<TempoChainSpec>),
     ) -> eyre::Result<Self> {
-        Self::launch(f, true, None).await
+        Self::launch(f, true, default_fork()).await
     }
 
-    /// Launches the L1 from `test-genesis.json`, or with every fork through `latest_fork` active
-    /// at genesis when given.
+    /// Launches the L1 from `test-genesis.json` with every fork through `latest_fork` active at
+    /// genesis.
     async fn launch(
         f: impl FnOnce(&mut NodeConfig<TempoChainSpec>),
         refuse_state_proofs: bool,
-        latest_fork: Option<TempoHardfork>,
+        latest_fork: TempoHardfork,
     ) -> eyre::Result<Self> {
         let tasks = Runtime::test();
 
         let mut genesis: Genesis =
             serde_json::from_str(include_str!("../assets/test-genesis.json"))?;
-        if let Some(fork) = latest_fork {
-            set_tempo_fork(&mut genesis, fork, 0);
-        }
+        set_tempo_fork(&mut genesis, latest_fork, 0);
         install_native_zone_factory(&mut genesis, l1_dev_signer().address())?;
         let chain_spec = TempoChainSpec::from_genesis(genesis);
 
@@ -2381,6 +2530,7 @@ impl L1TestNode {
             });
 
         f(&mut node_config);
+        let chain_spec = node_config.chain.clone();
 
         let node_handle = NodeBuilder::new(node_config)
             .testing_node(tasks.clone())
@@ -2425,6 +2575,7 @@ impl L1TestNode {
                 .erased(),
             http_url,
             ws_url,
+            chain_spec,
             _node_handle: Box::new(node_handle),
             _tasks: tasks,
         })
@@ -3229,9 +3380,7 @@ pub(crate) async fn spawn_sequencer_with_config(
     withdrawal_poll_interval: Duration,
 ) -> zone_sequencer::ZoneSequencerHandle {
     let config = zone_sequencer::ZoneSequencerConfig {
-        chain_spec: std::sync::Arc::new(zone_chainspec::ZoneChainSpec {
-            inner: tempo_chainspec::spec::DEV.clone(),
-        }),
+        chain_spec: zone.chain_spec(),
         portal_address,
         l1_rpc_url: l1.http_url().to_string(),
         retry_connection_interval: Duration::from_millis(100),
@@ -3250,7 +3399,15 @@ pub(crate) async fn spawn_sequencer_with_config(
 pub(crate) async fn start_local_zone_with_fixture(
     seed_blocks: u64,
 ) -> eyre::Result<(ZoneTestNode, L1Fixture)> {
-    let zone = ZoneTestNode::start_local().await?;
+    start_local_zone_with_fixture_at(default_fork(), seed_blocks).await
+}
+
+/// [`start_local_zone_with_fixture`] with an L1 that runs `fork` from genesis.
+pub(crate) async fn start_local_zone_with_fixture_at(
+    fork: TempoHardfork,
+    seed_blocks: u64,
+) -> eyre::Result<(ZoneTestNode, L1Fixture)> {
+    let zone = ZoneTestNode::start_local(fork).await?;
     let fixture = L1Fixture::new();
 
     seed_fixture_for_zone(&fixture, &zone, seed_blocks);
@@ -3411,6 +3568,8 @@ pub(crate) struct ClusterConfig {
     pub(crate) l1_proxy: L1ProxyMode,
     /// L1 block time. `None` keeps the [`L1TestNode`] default.
     pub(crate) l1_block_time: Option<Duration>,
+    /// A fork that the L1 activates at a Unix timestamp. `None` runs [`default_fork`] from genesis.
+    pub(crate) activation: Option<(TempoHardfork, u64)>,
     /// Routes every P2P link through an independently controllable [`P2pChaosNetwork`] proxy.
     pub(crate) proxy_p2p: bool,
     /// Runs settlement proving against an unreachable prover, falling back to `NoProof`.
@@ -3428,6 +3587,7 @@ impl Default for ClusterConfig {
             active_nodes: 3,
             l1_proxy: L1ProxyMode::Direct,
             l1_block_time: None,
+            activation: None,
             proxy_p2p: false,
             settlement_proving: false,
             deposit_allowlist: None,
@@ -3544,6 +3704,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
         active_nodes,
         l1_proxy,
         l1_block_time,
+        activation,
         proxy_p2p,
         settlement_proving,
         deposit_allowlist,
@@ -3573,6 +3734,8 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
     // witness is collected before the next L1 block anchors to the tip.
     let l1 = if without_l1_proofs {
         L1TestNode::start_without_state_proofs(configure).await?
+    } else if let Some((fork, activation)) = activation {
+        L1TestNode::start_before(fork, activation).await?
     } else {
         L1TestNode::start_with(configure).await?
     };
@@ -3762,6 +3925,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                             url: l1_rpc_urls[index].clone(),
                             portal_address,
                         },
+                        tempo_chain_spec: l1.chain_spec(),
                         genesis: ZoneGenesis::Custom(genesis.clone()),
                         sequencer_signer: attestation_signers[index].clone(),
                         withdrawal_batch_interval_blocks,
@@ -3774,6 +3938,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         require_enabled_token_balance: false,
                         dev_org: true,
                         symmetric_deposit_keys: None,
+                        checkers: Vec::new(),
                     })
                 },
             )),
@@ -3786,6 +3951,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         url: l1.ws_url().to_string(),
                         portal_address,
                     },
+                    tempo_chain_spec: l1.chain_spec(),
                     genesis: ZoneGenesis::Custom(genesis.clone()),
                     sequencer_signer: PrivateKeySigner::random(),
                     withdrawal_batch_interval_blocks,
@@ -3804,6 +3970,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                     require_enabled_token_balance: false,
                     dev_org: true,
                     symmetric_deposit_keys: None,
+                    checkers: Vec::new(),
                 })
                 .await
                 .map(Some)
@@ -3826,6 +3993,14 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
 /// Start a three-node multi-sequencer cluster with identical genesis state and authenticated
 /// P2P identities. Node 0 bootstraps as the leader.
 pub(crate) async fn start_local_p2p_cluster(seed_blocks: u64) -> eyre::Result<P2pCluster> {
+    start_local_p2p_cluster_at(default_fork(), seed_blocks).await
+}
+
+/// [`start_local_p2p_cluster`] with an L1 that runs `fork` from genesis.
+pub(crate) async fn start_local_p2p_cluster_at(
+    fork: TempoHardfork,
+    seed_blocks: u64,
+) -> eyre::Result<P2pCluster> {
     let addresses = [
         available_address()?,
         available_address()?,
@@ -3904,6 +4079,7 @@ pub(crate) async fn start_local_p2p_cluster(seed_blocks: u64) -> eyre::Result<P2
                 url: l1_rpc_url.clone(),
                 chain_id,
             },
+            tempo_chain_spec: tempo_chain_spec_at(fork),
             genesis: ZoneGenesis::Custom(genesis.clone()),
             sequencer_signer: sequencer_signers[index].clone(),
             p2p: Some(config),
@@ -4743,6 +4919,8 @@ impl L1Fixture {
         seed_raw_tip403_token_policy(&mut cache, 0, PATH_USD_ADDRESS, ALLOW_ALL_POLICY_ID)
             .expect("in-memory policy write succeeds");
         seed_raw_tip20_unpaused(&mut cache, 0, PATH_USD_ADDRESS);
+        seed_raw_tip20_metadata(&mut cache, 0, PATH_USD_ADDRESS, "pathUSD", "pathUSD")
+            .expect("in-memory metadata write succeeds");
         // Zones read every sender's TIP-1108 commitment from Tempo; the dev account has none.
         cache.set_commitment(l1_dev_signer().address(), 0, B256::ZERO);
         drop(cache);
@@ -4875,6 +5053,14 @@ impl L1Fixture {
                 )
                 .expect("in-memory policy write succeeds");
                 seed_raw_tip20_unpaused(&mut cache, block_number, token.token);
+                seed_raw_tip20_metadata(
+                    &mut cache,
+                    block_number,
+                    token.token,
+                    &token.name,
+                    &token.symbol,
+                )
+                .expect("in-memory metadata write succeeds");
             }
         }
     }
@@ -4984,6 +5170,8 @@ impl L1Fixture {
                 }
                 // The recipient is only known after zone-side decryption.
                 L1Deposit::ZoneVirtual(_) | L1Deposit::Symmetric(_) => {}
+                // Issuer actions credit only accounts that already hold tokens.
+                L1Deposit::Distribution(_) | L1Deposit::ForcedWithdrawal(_) => {}
                 L1Deposit::Deposit(deposit) => {
                     if let Some(decrypted) = zone_precompiles::ecies::decrypt_deposit(
                         &Self::encryption_key(),

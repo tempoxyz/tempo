@@ -102,7 +102,8 @@ const T15_PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS: u64 = 1_400_000;
 /// Planner-only fixed allowance for a callback withdrawal, excluding its forwarded callback gas.
 const PROCESS_CALLBACK_WITHDRAWAL_ITEM_OVERHEAD_GAS: u64 = 1_750_000;
 
-/// Planner-only gas reserved for a failed-deposit bounceback withdrawal.
+/// Planner-only gas reserved for a withdrawal that the zone requests itself: a failed-deposit
+/// bounceback or, from T17, a TIP-1126 issuer payout.
 const PROCESS_DEPOSIT_BOUNCEBACK_ITEM_OVERHEAD_GAS: u64 = 1_250_000;
 
 /// Default planned gas budget for one `processWithdrawals` transaction.

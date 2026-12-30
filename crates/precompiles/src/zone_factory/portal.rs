@@ -80,6 +80,22 @@ pub struct PortalQueuedWithdrawals {
     entries: Mapping<U256, PortalQueuedWithdrawal>,
 }
 
+/// TIP-1126 issuer actions stored per asset by ZonePortal.
+#[derive(Debug, Clone, Storable)]
+pub struct PortalIssuerActions {
+    cancelled: bool,
+    payout_token_count: u8,
+    #[expect(dead_code)]
+    is_payout_token: Mapping<Address, bool>,
+}
+
+/// TIP-1126 issuer payouts stored per token and recipient by ZonePortal.
+#[derive(Debug, Clone, Copy, Storable)]
+pub struct PortalIssuerPayee {
+    expected: u128,
+    owed: u128,
+}
+
 /// Canonical Solidity storage layout of the ZonePortal runtime installed at T10.
 ///
 /// The generated handlers let the native factory initialize a portal without duplicating raw
@@ -156,6 +172,10 @@ pub struct ZonePortalStorage {
     withdrawal_limits: Mapping<Address, PortalWithdrawalLimit>,
     /// TIP-1150 per-token withdrawal queues, stored as a Solidity mapping in slot 32.
     queued_withdrawals: Mapping<Address, PortalQueuedWithdrawals>,
+    /// TIP-1126 issuer actions per asset, stored as a Solidity mapping in slot 33.
+    issuer_actions: Mapping<Address, PortalIssuerActions>,
+    /// TIP-1126 issuer payouts per token and recipient, stored as a Solidity mapping in slot 34.
+    issuer_payees: Mapping<Address, Mapping<Address, PortalIssuerPayee>>,
 }
 
 impl ZonePortalStorage {

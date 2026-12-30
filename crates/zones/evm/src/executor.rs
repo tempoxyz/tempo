@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tempo_contracts::{
     MULTICALL3_ADDRESS, PERMIT2_ADDRESS,
-    zones::{IZoneInbox, IZoneOutbox, TempoAdvanced},
+    zones::{IZoneInbox, IZoneOutbox, TempoAdvanced, ZONE_ISSUER_ACTIONS_ADDRESS},
 };
 use tempo_evm::{
     TempoBlockExecutionCtx, TempoEvmTypes, TempoReceiptBuilder, deploy_precompile_at_boundary,
@@ -355,6 +355,11 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
                 self.remove_t15_predeploys()?;
                 self.deploy_t15_precompiles()?;
             }
+            if self.inner.evm().config_spec_id().is_t17() {
+                // TIP-1126: without code the ledger would be an empty account, which EIP-161 deletes
+                // together with its storage.
+                deploy_precompile_at_boundary(&mut self.inner, ZONE_ISSUER_ACTIONS_ADDRESS, &[])?;
+            }
             Ok(())
         } else {
             self.inner.apply_pre_execution_changes()
@@ -376,8 +381,11 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
             .execute_transaction_without_commit((tx_env, recovered));
 
         let inner = result?;
-        validate_pending_state(&inner.result().pending_state)
-            .map_err(BlockExecutionError::other)?;
+        validate_pending_state(
+            &inner.result().pending_state,
+            self.inner.evm().config_spec_id(),
+        )
+        .map_err(BlockExecutionError::other)?;
 
         Ok(ZoneTxResult { inner, next_phase })
     }

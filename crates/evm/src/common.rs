@@ -253,7 +253,8 @@ pub trait TempoStateAccess<M = ()> {
         })
     }
 
-    /// Returns the balance of the given token for the given account.
+    /// Returns the balance of the given token for the given account, without its frozen tokens
+    /// (TIP-1126), which cannot pay fees.
     ///
     /// IMPORTANT: the caller must ensure `token` is a valid TIP20Token address.
     fn get_token_balance(

@@ -1,7 +1,7 @@
 //! Decoded L1 Portal events with their canonical receipt provenance.
 
 use alloy_network::ReceiptResponse as _;
-use alloy_primitives::{Address, B256, Log};
+use alloy_primitives::{Address, B256, Log, U256};
 use alloy_sol_types::SolEvent;
 use tempo_alloy::rpc::TempoTransactionReceipt;
 use tempo_contracts::zones::ZonePortal;
@@ -12,14 +12,9 @@ use crate::decode_event;
 #[derive(Debug)]
 pub(crate) enum L1PortalEvent {
     /// A user deposit escrowed on L1 — new external backing entering the bridge.
-    DepositMade {
-        token: Address,
-        net_amount: u128,
-    },
+    DepositMade { token: Address, net_amount: u128 },
     /// A TIP-20 token newly enabled for bridging.
-    TokenEnabled {
-        token: Address,
-    },
+    TokenEnabled { token: Address },
     WithdrawalProcessed {
         sender_tag: B256,
         token: Address,
@@ -28,10 +23,7 @@ pub(crate) enum L1PortalEvent {
     },
     /// A withdrawal bounce-back — recycles existing Portal backing, not a new
     /// external deposit.  Kept distinct from [`Self::DepositMade`].
-    WithdrawalBounceBack {
-        token: Address,
-        amount: u128,
-    },
+    WithdrawalBounceBack { token: Address, amount: u128 },
     /// A deposit bounce-back processed on L1 (fee deducted, refund sent).
     DepositBounceBack {
         token: Address,
@@ -44,9 +36,18 @@ pub(crate) enum L1PortalEvent {
         amount: u128,
         bounceback_fee: u128,
     },
-    RefundClaimed {
+    /// A refund or issuer payout that was parked on L1 left the Portal.
+    RefundClaimed { token: Address, amount: u128 },
+    /// A distribution queued for the Zone, with the payout tokens the Portal pulled for it.
+    DistributionQueued {
+        payout_token: Address,
+        funding: U256,
+    },
+    /// A payout of an issuer action that left the Portal, or was parked on L1 if `paid` is false.
+    IssuerPayout {
         token: Address,
         amount: u128,
+        paid: bool,
     },
 }
 
@@ -254,8 +255,36 @@ fn decode_portal_event(log: &Log, block: u64) -> eyre::Result<Option<L1PortalEve
         ZonePortal::IdentityConfigUpdated::SIGNATURE_HASH => {
             ignored!(ZonePortal::IdentityConfigUpdated, "IdentityConfigUpdated")
         }
+        ZonePortal::DistributionQueued::SIGNATURE_HASH => {
+            let e =
+                decode_event::<ZonePortal::DistributionQueued>(log, "DistributionQueued", block)?;
+            L1PortalEvent::DistributionQueued {
+                payout_token: e.payoutToken,
+                funding: e.funding,
+            }
+        }
+        ZonePortal::IssuerPayout::SIGNATURE_HASH => {
+            let e = decode_event::<ZonePortal::IssuerPayout>(log, "IssuerPayout", block)?;
+            L1PortalEvent::IssuerPayout {
+                token: e.token,
+                amount: e.amount,
+                paid: e.paid,
+            }
+        }
+        ZonePortal::IssuerPayoutClaimed::SIGNATURE_HASH => {
+            let e =
+                decode_event::<ZonePortal::IssuerPayoutClaimed>(log, "IssuerPayoutClaimed", block)?;
+            L1PortalEvent::RefundClaimed {
+                token: e.token,
+                amount: e.amount,
+            }
+        }
+        // The Zone debits the account once it processes the entry.
+        ZonePortal::ForcedWithdrawalQueued::SIGNATURE_HASH => {
+            ignored!(ZonePortal::ForcedWithdrawalQueued, "ForcedWithdrawalQueued")
+        }
         // Limit changes and queue bookkeeping move no funds. Each payout from a token queue emits
-        // its own WithdrawalProcessed, WithdrawalBounceBack or DepositBounceBack event.
+        // its own WithdrawalProcessed, WithdrawalBounceBack, DepositBounceBack or IssuerPayout event.
         ZonePortal::WithdrawalLimitSet::SIGNATURE_HASH => {
             ignored!(ZonePortal::WithdrawalLimitSet, "WithdrawalLimitSet")
         }
@@ -517,6 +546,77 @@ mod tests {
         let events = collect(&[receipt(true, B256::ZERO, logs)])
             .expect("withdrawal limit events must not stop the checker");
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn decodes_issuer_action_events() {
+        let asset = Address::repeat_byte(0x21);
+        let token = Address::repeat_byte(0x22);
+        let recipient = Address::repeat_byte(0x23);
+        let payout = |amount, paid| {
+            log(ZonePortal::IssuerPayout {
+                id: U256::from(7),
+                token,
+                to: recipient,
+                amount,
+                paid,
+            }
+            .encode_log_data())
+        };
+        let events = collect(&[receipt(
+            true,
+            B256::ZERO,
+            vec![
+                log(ZonePortal::DistributionQueued {
+                    id: U256::from(7),
+                    asset,
+                    payoutToken: token,
+                    distributor: recipient,
+                    rate: U256::from(2),
+                    funding: U256::from(100),
+                    cancelAsset: false,
+                    refundRecipient: recipient,
+                }
+                .encode_log_data()),
+                log(ZonePortal::ForcedWithdrawalQueued {
+                    id: U256::from(8),
+                    asset,
+                    account: recipient,
+                    amount: U256::MAX,
+                    to: recipient,
+                }
+                .encode_log_data()),
+                payout(30, true),
+                payout(12, false),
+                log(ZonePortal::IssuerPayoutClaimed {
+                    token,
+                    to: recipient,
+                    amount: 12,
+                }
+                .encode_log_data()),
+            ],
+        )])
+        .unwrap();
+
+        assert_eq!(events.len(), 4);
+        assert!(matches!(
+            events[0],
+            L1PortalEvent::DistributionQueued { payout_token, funding }
+                if payout_token == token && funding == U256::from(100)
+        ));
+        assert!(matches!(
+            events[1],
+            L1PortalEvent::IssuerPayout { token: paid_in, amount: 30, paid: true } if paid_in == token
+        ));
+        assert!(matches!(
+            events[2],
+            L1PortalEvent::IssuerPayout { token: owed_in, amount: 12, paid: false }
+                if owed_in == token
+        ));
+        assert!(matches!(
+            events[3],
+            L1PortalEvent::RefundClaimed { token: claimed_in, amount: 12 } if claimed_in == token
+        ));
     }
 
     #[test]

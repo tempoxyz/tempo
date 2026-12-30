@@ -6,24 +6,26 @@ use alloy_primitives::{Address, U256};
 use alloy_signer_local::PrivateKeySigner;
 use futures::future::try_join_all;
 use k256::SecretKey;
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_primitives::test_utils::signers;
 
 use super::{
     L1_TIMEOUT, L1TestNode, ZoneAccount, ZoneCreationConfig, ZoneLaunch, ZoneTestNode,
-    spawn_sequencer,
+    default_fork, spawn_sequencer,
 };
 
 /// pathUSD the portal admin and each zone sequencer receive for L1 gas.
 const GAS_FUNDING: u128 = 10_000_000;
 
 /// Time a withdrawal has to settle: a batch, its submission and its processing.
-const WITHDRAWAL_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const WITHDRAWAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A dev L1 with zones and funded accounts, started by [`Self::start`].
 #[derive(Default)]
 pub(crate) struct Network {
     zones: Vec<ZoneCreationConfig>,
     fund: u128,
+    fork: Option<TempoHardfork>,
 }
 
 impl Network {
@@ -36,6 +38,12 @@ impl Network {
     /// Funds each account with `amount` pathUSD on the L1.
     pub(crate) fn fund(mut self, amount: u128) -> Self {
         self.fund = amount;
+        self
+    }
+
+    /// Runs the L1 and its zones at `fork` from genesis ([`default_fork`] by default).
+    pub(crate) fn fork(mut self, fork: TempoHardfork) -> Self {
+        self.fork = Some(fork);
         self
     }
 
@@ -53,7 +61,7 @@ impl Network {
             "network has {} zones, not {Z}",
             zones.len()
         );
-        let l1 = Rc::new(L1TestNode::start().await?);
+        let l1 = Rc::new(L1TestNode::start_at(self.fork.unwrap_or_else(default_fork)).await?);
         // Dev org members, so zone transfers work once enabled.
         let accounts = std::array::from_fn(|index| super::signer_at(100 + index as u32));
         let sequencers = signers::<Z>();

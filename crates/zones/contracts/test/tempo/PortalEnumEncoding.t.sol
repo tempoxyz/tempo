@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.13;
 
-import { Capability, Role } from "../../src/runtime/interfaces/IZone.sol";
+import { Capability, DepositType, Role } from "../../src/runtime/interfaces/IZone.sol";
 import { Test } from "forge-std/Test.sol";
 
 /// @notice Portal storage keeps `Role` values in the role mapping and `Capability` values as
@@ -23,6 +23,18 @@ contract PortalEnumEncodingTest is Test {
         assertEq(uint8(Capability.PausePortal), 0);
         assertEq(uint8(Capability.AccessPolicy), 1);
         assertEq(uint8(type(Capability).max), 1, "append new capabilities and pin them here");
+    }
+
+    /// @notice Deposit queue hashes commit to these values, and queued entries carry them to the
+    ///         zone, so entries of an old runtime must keep their type under a new one.
+    function test_depositTypeValuesArePinned() public pure {
+        assertEq(uint8(DepositType.WithdrawalBounceBack), 0);
+        assertEq(uint8(DepositType.Deposit), 1);
+        assertEq(uint8(DepositType.ZoneVirtual), 2);
+        assertEq(uint8(DepositType.SymmetricDeposit), 3);
+        assertEq(uint8(DepositType.Distribution), 4);
+        assertEq(uint8(DepositType.ForcedWithdrawal), 5);
+        assertEq(uint8(type(DepositType).max), 5, "append new types and pin them here");
     }
 
 }

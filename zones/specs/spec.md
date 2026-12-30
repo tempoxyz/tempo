@@ -37,6 +37,9 @@
     - [Withdrawal Failures and Bounce-Back](#withdrawal-failures-and-bounce-back)
     - [Authenticated Withdrawals](#authenticated-withdrawals)
     - [Zone-to-Zone Transfers](#zone-to-zone-transfers)
+  - [Issuer Actions](#issuer-actions)
+    - [The Ledger](#the-ledger)
+    - [Issuer Payouts](#issuer-payouts)
   - [Zone Execution](#zone-execution)
     - [Fee Accounting](#fee-accounting)
     - [Block Structure](#block-structure)
@@ -79,6 +82,7 @@
     - [Proof Requirements](#proof-requirements)
   - [Zone Precompiles](#zone-precompiles)
     - [TIP-20 Token Precompile](#tip-20-token-precompile)
+    - [Issuer Ledger](#issuer-ledger)
   - [Encrypted Deposit Cryptography](#encrypted-deposit-cryptography)
     - [Chaum-Pedersen Verification](#chaum-pedersen-verification)
     - [AES-GCM Decryption](#aes-gcm-decryption)
@@ -91,6 +95,7 @@
     - [ITempoState](#itempostate)
     - [IZoneInbox](#izoneinbox)
     - [IZoneOutbox](#izoneoutbox)
+    - [IZoneIssuerActions](#izoneissueractions)
     - [TIP-403 Registry](#tip-403-registry)
   - [Network Upgrades and Hard Fork Activation](#network-upgrades-and-hard-fork-activation)
 
@@ -232,6 +237,9 @@ The following table lists every privileged action and the role authorized to inv
 | `setRpcUrl(url)` | [`ZonePortal`](#izoneportal) | **any active sequencer** |
 | `submitBatch(...)` | [`ZonePortal`](#izoneportal) | **any active sequencer with a threshold certificate** |
 | `processWithdrawals(...)` | [`ZonePortal`](#izoneportal) | **any active sequencer** |
+| `distribute(asset, ...)` (T17+) | [`ZonePortal`](#izoneportal) | holder of **`CORPORATE_ACTION_ROLE`** on `asset`, and of **`BURN_AT_ROLE`** when it cancels the asset |
+| `forceWithdraw(asset, ...)` (T17+) | [`ZonePortal`](#izoneportal) | holder of **`FORCED_TRANSFER_ROLE`** on `asset` |
+| `claimIssuerPayout(token, to)` (T17+) | [`ZonePortal`](#izoneportal) | **anyone**; it pays only `to` |
 | `advanceTempo(...)` | [`ZoneInbox`](#izoneinbox) (zone-side) | **zone system caller (`address(0)`) only** |
 | `advanceTempoHeaders(...)` | [`ZoneInbox`](#izoneinbox) (zone-side) | **zone system caller (`address(0)`) only** |
 | `finalizeTempo(headers)` | [`TempoState`](#itempostate) (zone-side) | **`ZoneInbox` only**; static calls are rejected |
@@ -248,6 +256,7 @@ Rationale notes:
 - **Withdrawal gas rates are sequencer-controlled within an admin ceiling** so the sequencer can react quickly to Tempo gas-price fluctuations while the admin retains control over the maximum user fee. The admin directly controls the Tempo-side deposit and bounce-back fee parameters.
 - **Encryption public-key management is admin- or sequencer-authorized**. Both paths require a proof of possession from the corresponding encryption private key, so neither role can register a public key it cannot decrypt with.
 - **Zone-side system calls** to `ZoneInbox` and `ZoneOutbox.finalizeWithdrawalBatch` use `msg.sender == address(0)`. Withdrawal finalization is system-only —`TempoState.finalizeTempo` is only callable only by `ZoneInbox`—. Sequencers may call the outbox gas-rate and withdrawal-limit setters directly.
+- **Issuer actions are authorized by the token, not by the zone.** `distribute` and `forceWithdraw` check roles on the TIP-20 token. Neither the admin nor the sequencer can grant or refuse them (see [Issuer Actions](#issuer-actions)).
 - **Withdrawal processing is sequencer-only** today; whether to make it permissionless once the proof has settled is tracked separately.
 
 <br>
@@ -332,13 +341,14 @@ Account and gateway membership is evaluated when each portal or zone-side action
 
 ### Zone Predeploys
 
-Each zone has three system contracts deployed at genesis at fixed addresses:
+Each zone has three system contracts deployed at genesis at fixed addresses, and a fourth from T17:
 
 | Predeploy | Address | Purpose |
 |-----------|---------|---------|
 | [`TempoState`](#itempostate) | `0x1c00...0000` | Stores the finalized Tempo checkpoint used to anchor the zone's Tempo L1 state view. |
 | [`ZoneInbox`](#izoneinbox) | `0x1c00...0001` | Advances the zone's view of Tempo and processes incoming deposits. Sole mint authority. |
 | [`ZoneOutbox`](#izoneoutbox) | `0x1c00...0002` | Handles withdrawal requests and batch finalization. Sole burn authority. |
+| [`ZoneIssuerActions`](#izoneissueractions) | `0x1c00...0006` | From T17 (TIP-1126): records distributions, holds unclaimed payouts, and lists cancelled assets. |
 
 ### Zone Token Model
 
@@ -350,6 +360,10 @@ Token supply on the zone is controlled exclusively by the system contracts:
 - `ZoneOutbox` burns tokens when users request withdrawals.
 
 The zone-side supply of each token always equals net deposits minus net withdrawals. The corresponding tokens on Tempo are locked in the portal. No other actor can mint or burn zone tokens.
+
+From T17 (TIP-1126), an issuer's call on Tempo can also change the supply: a distribution mints a payout token against the funding the portal pulled, a forced withdrawal burns a holder's tokens, and a cancelling distribution sets the supply of the cancelled asset to zero and returns it to Tempo. See [Issuer Actions](#issuer-actions).
+
+From T17 a token can have 6 or 18 decimals. Its name and symbol can change on Tempo, and the zone reads them there. Fees and gas rates are counted in raw units of the token.
 
 <br>
 
@@ -434,7 +448,7 @@ The admin manages which TIP-20 tokens are available on the zone (see [Access Con
   the zone admits transfers, after the same delay.
   Existing access roles cannot be revoked afterward.
 
-The portal maintains a `TokenConfig` per token with an `enabled` flag and a configurable `depositsActive` flag, along with an append-only `enabledTokens` list. The admin can halt deposits but cannot disable withdrawals for an enabled token. At most `MAX_UNPROCESSED_TOKEN_ENABLEMENTS` (8) entries may remain enabled on Tempo but unprocessed by an accepted zone batch. This keeps the `advanceTempo()` call within its execution and proof budget even when checkpoint-only blocks defer work across many Tempo blocks. Each metadata string copied into the zone (`name`, `symbol`, and `currency`) is bounded to 31 encoded bytes. Note that token issuers can independently restrict transfers via TIP-403 policies, which may cause withdrawals to fail and bounce back (see [Withdrawal Failures and Bounce-Back](#withdrawal-failures-and-bounce-back)).
+The portal maintains a `TokenConfig` per token with an `enabled` flag and a configurable `depositsActive` flag, along with an append-only `enabledTokens` list. The admin can halt deposits but cannot disable withdrawals for an enabled token. From T17, an issuer can cancel its token in the zone, which ends deposits, transfers, and withdrawal requests of that token for good (see [Issuer Actions](#issuer-actions)). At most `MAX_UNPROCESSED_TOKEN_ENABLEMENTS` (8) entries may remain enabled on Tempo but unprocessed by an accepted zone batch. This keeps the `advanceTempo()` call within its execution and proof budget even when checkpoint-only blocks defer work across many Tempo blocks. Each metadata string copied into the zone (`name`, `symbol`, and `currency`) is bounded to 31 encoded bytes. Note that token issuers can independently restrict transfers via TIP-403 policies, which may cause withdrawals to fail and bounce back (see [Withdrawal Failures and Bounce-Back](#withdrawal-failures-and-bounce-back)).
 
 ### Token Enablement Commitment
 
@@ -538,6 +552,8 @@ The newest deposit is always outermost, making onchain addition O(1). The zone t
 Before T15, at most `MAX_UNPROCESSED_DEPOSITS` (230) entries may remain queued on the portal but unprocessed by an accepted zone batch. The bound covers encrypted deposits and internal withdrawal bounce-backs because both use the same queue. Public deposits normally stop at 210 outstanding entries, reserving 20 slots for one maximum-size withdrawal batch to bounce back; one guarded withdrawal callback may consume a reserved slot when returning value through a deposit. The global bound keeps the complete deferred deposit suffix within the zone's `advanceTempo()` execution and proof budget and guarantees withdrawal progress under sustained public deposit load. Before T15, `advanceTempo()` reads the portal's `currentDepositQueueHash` from Tempo L1 at the zone's finalized checkpoint and must process deposits through the current queue head: after rebuilding the hash chain, the resulting `processedDepositQueueHash` must equal the portal's `currentDepositQueueHash`.
 
 From T15 (TIP-1171), the queue is unbounded. Each full zone block receives at most `DEPOSITS_PER_BUCKET` (230) entries after `processedDepositNumber`, ending at the queue head or the next portal checkpoint, and executes all of them. Each deposit consumes at least `DEPOSIT_GAS_FLOOR` (900,000) gas on Tempo: the portal burns the shortfall by forwarding exactly that much gas to its own `burnForwardedGas()`, which executes `INVALID` and consumes all of it, and reverts with `DepositGasFloorNotMet` if the transaction cannot pay it. Only the first deposit a withdrawal callback makes back into the portal processing that withdrawal is exempt, because the sequencer pays its gas. Every other deposit in the callback pays the floor from the callback's `gasLimit`.
+
+From T17 (TIP-1126), the queue also carries `Distribution` and `ForcedWithdrawal` entries, which issuers append with `distribute` and `forceWithdraw`. Each is one entry, pays the same gas floor, and is hashed like the others. The sequencer cannot reject them.
 
 After a batch is accepted, the portal updates `lastSyncedTempoBlockNumber` to record how far Tempo state was synced, and updates `lastProcessedDepositNumber` from the proven `DepositQueueTransition`. Users should track deposit inclusion by deposit number: `DepositMade` emits `depositNumber`, `ZoneInbox.TempoAdvanced` emits the inbox's `lastProcessedDepositNumber`, and `ZonePortal.BatchSubmitted` emits the accepted portal value. A deposit with number `N` is processed once `lastProcessedDepositNumber >= N`.
 
@@ -797,6 +813,8 @@ The sequencer first packs withdrawals into transactions using a configurable per
 
 For a plain withdrawal (`gasLimit == 0`), the portal rechecks the current modes and roles before transferring directly. From T15, a withdrawal with a nonzero `memo` pays out with `transferWithMemo`, so the recipient's `TransferWithMemo` event carries the memo; a zero `memo` pays out with `transfer`. A failed transfer or a destination invalidated by a mode or membership change creates a withdrawal bounce-back deposit for the Zone-local `zoneFallbackRecipient`.
 
+From T17, a withdrawal with `fallbackNonce == 0` and a nonzero `memo` can be an [issuer payout](#issuer-payouts), which is paid by its own rules.
+
 ### Withdrawal Callbacks
 
 For withdrawals with `gasLimit > 0`, enforced gateway mode requires `to` to have the portal's `CallbackGateway` role; open gateway mode accepts any target. The withdrawal queue hash is verified and dequeued by `ZonePortal.processWithdrawal` before the callback reaches the messenger. The portal snapshots `currentDepositQueueHash`, transfers exactly `amount` to its fixed `ZoneMessenger`, and asks the messenger to relay the callback. The messenger authenticates the source portal through `ZoneFactory`, independently applies the current gateway mode and role check, transfers the funds to the target, invokes `onWithdrawalReceived`, and requires the expected selector.
@@ -839,6 +857,8 @@ The parked balance is exposed through `ZoneInbox.refunds(token, owner)`, which r
 
 The recipient claims the parked funds by calling `ZoneInbox.claimRefund(token)`. The inbox zeroes `_refunds[token][msg.sender]` and calls `IZoneToken.mint(msg.sender, amount)`; on success it emits `RefundClaimed(msg.sender, token, amount)`, on revert storage is unchanged and the user retries later.
 
+From T17, if the token was cancelled in the meantime, `claimRefund` does not mint. It sends the parked amount to `msg.sender` on Tempo as a deposit bounce-back, and the issuer converts it there.
+
 The withdrawal fee is burned on the zone regardless of whether the withdrawal succeeds on Tempo or bounces back.
 
 ### Authenticated Withdrawals
@@ -875,11 +895,40 @@ Closed access mode requires source queue advancement but cannot prove that the c
 
 <br>
 
+## Issuer Actions
+
+From T17, the issuer of a token acts on holders inside a zone with two calls on the portal. [TIP-1126](https://github.com/tempoxyz/tempo/blob/main/tips/tip-1126.md) specifies them in full, with the token's own new functions. This section describes what they mean for a zone.
+
+- `distribute(asset, payoutToken, rate, cancelAsset, refundRecipient)` pays every holder of `asset` in the zone `rate / 1e18` units of `payoutToken` per unit. The portal pulls the funding from the caller. With `cancelAsset`, the asset ceases to exist in the zone.
+- `forceWithdraw(asset, account, amount, to)` moves up to `amount` of an account's tokens to `to` on Tempo.
+
+Both append an entry to the deposit queue. The zone applies it in queue order, so the balances after all earlier deposits count, and no later ones. An entry that cannot be applied changes nothing, its funding goes back, and the import of Tempo blocks continues.
+
+### The Ledger
+
+`ZoneIssuerActions` applies both entries. For a distribution it mints `ceil(rate * supply / 1e18)` of the payout token to itself and adds the rate to an index of the asset. Before any balance of an asset changes, the balance hook of the zone's TIP-20 precompile books what the holder is owed so far. The holder collects it with `claimDistributions(asset)`, which transfers it from the ledger.
+
+- The supply of a payout token covers unclaimed payouts from the record point on. A claim does not change the supply.
+- What an account can claim is private, like its balance.
+- A transfer keeps its fixed price of 100,000 gas, whatever it settles. New storage for the settlement is not charged under TIP-1060.
+- After a cancellation, balances and supply of the asset read as zero, and every transfer and withdrawal reverts `AssetCancelled`. Holders claim what the asset was converted to.
+- A forced withdrawal first pays the account its claims for the asset. Then it takes the balance, and after that tokens parked in the inbox after a failed withdrawal. It ignores the pause flag, the transfer policy, and `ZoneIdentity` rules.
+
+### Issuer Payouts
+
+Refunds of distributions, returned units of a cancelled asset, and forced withdrawals leave the zone as withdrawals without a sender, with `fallbackNonce == 0` and the number of the queue entry as `memo`.
+
+The portal pays such a withdrawal as an issuer payout only if its amount fits into what `distribute` and `forceWithdraw` made it expect for this token and recipient, and it lowers that expectation at once. Issuer payouts pay no bounce-back fee and need no portal role. They use the token's outflow limit and wait in its queue (TIP-1150). A payment that fails is kept in `issuerPayouts(token, to)`, and anyone can have it paid to `to` later with `claimIssuerPayout(token, to)`.
+
+Any other withdrawal without a sender follows [Deposit Failures and Bounce-Back](#deposit-failures-and-bounce-back). A sequencer that forges withdrawals can therefore not use this path to reach an address the zone does not admit.
+
+<br>
+
 ## Zone Execution
 
 ### Fee Accounting
 
-Zone transactions specify which enabled TIP-20 token to use for gas fees via a `feeToken` field. The sequencer accepts all enabled tokens as gas. Transactions use Tempo transaction semantics for fee payer, max fee per gas, and gas limit.
+Zone transactions specify which enabled TIP-20 token to use for gas fees via a `feeToken` field. The sequencer accepts all enabled tokens as gas. From T17, a fee token must have 6 decimals and must not be cancelled. If the zone's default fee token is cancelled, transactions without a `feeToken` pay in the token it was converted to. Transactions use Tempo transaction semantics for fee payer, max fee per gas, and gas limit.
 
 When the node runs with `--txpool.require-enabled-token-balance` (off by default), transaction-pool admission requires the recovered sender or the transaction's fee payer to hold a nonzero balance of at least one token currently enabled for the zone. This is an admission policy, not a consensus validity rule.
 
@@ -972,7 +1021,9 @@ The prover validates each read against the Tempo state root from the correspondi
 
 Native L1 storage reads use transaction-local cold/warm pricing keyed by Tempo account and storage slot. The first native access to a key in a transaction charges 2,100 gas and subsequent accesses charge 100 gas. This consensus access set is independent of the node's block-versioned L1 value cache, so prefetching and cache state cannot affect gas usage. Native precompile reads select the anchor by performing the ordinary local `TempoState.tempoBlockNumber` `SLOAD` before the L1 fetch.
 
-The EVM database overlay for mirrored TIP-403 storage and, from T15, TIP-20 pause flags uses REVM's ordinary cold/warm `SLOAD` pricing and does not apply the native tariff. On the first overlay read, the database adapter obtains `TempoState.tempoBlockNumber` through a host-side lookup to select the L1 anchor; this is not a second EVM `SLOAD` and carries no separate gas charge. The slot remains part of the zone-state witness because its value is required for execution, while the mirrored slot is charged by the ordinary REVM `SLOAD`. Every L1-backed read is charged exactly once by either the native Tempo read path or the EVM overlay path.
+The EVM database overlay for mirrored TIP-403 storage, from T15 TIP-20 pause flags, and from T17 the TIP-20 name, symbol, decimals, and UI multiplier uses REVM's ordinary cold/warm `SLOAD` pricing and does not apply the native tariff. On the first overlay read, the database adapter obtains `TempoState.tempoBlockNumber` through a host-side lookup to select the L1 anchor; this is not a second EVM `SLOAD` and carries no separate gas charge. The slot remains part of the zone-state witness because its value is required for execution, while the mirrored slot is charged by the ordinary REVM `SLOAD`. Every L1-backed read is charged exactly once by either the native Tempo read path or the EVM overlay path.
+
+From T17, `logoURI`, `contractURI`, and `extraMetadata` of a token are read with native L1 storage reads when they are called.
 
 TIP-403 policy authorization on the zone executes Tempo's registry precompile at the canonical address over raw L1 registry storage pinned to the current finalized `tempoBlockNumber`.
 
@@ -1106,8 +1157,10 @@ Every log query names one account in its indexed address topics: the authenticat
 | `VirtualDepositFailed(to, originator, depositHash, ...)` (zone inbox) | `to == account` |
 | `WithdrawalRequested(withdrawalIndex, sender, ...)` (zone outbox) | `sender == account` |
 | `MasterRegistered(recipient, masterId, creator, requestHash)` (address registry) | `recipient == account` OR `creator == account` (a zero creator matches no account) |
+| `DistributionClaimed(account, asset, payoutToken, amount)` (issuer ledger, T17+) | first topic `== account` |
+| `ForcedWithdrawalApplied(account, asset, id, debited)` (issuer ledger, T17+) | first topic `== account` |
 
-All other events (system events, configuration events) are filtered out, except `ZoneIdentity` events in org queries. The two TIP-1094 virtual deposit result events count only when the zone inbox emitted them, `WithdrawalRequested` only when the zone outbox emitted it, and `MasterRegistered` only when the address registry emitted it. A creator never sees the virtual deposit result events of a master ID it created unless it is also the recipient. The `address` filter parameter must be a zone token address, the receive-policy guard, the zone inbox, the zone outbox, the address registry, or omitted, or be only `ZoneIdentity` for an org query. The RPC server injects topic filters to restrict indexed address parameters to the account, then post-filters results as a final pass. When the account is not the caller, a caller that may not read it gets no logs, without the logs being queried (see [Method Access Control](#method-access-control)).
+All other events (system events, configuration events, the issuer ledger's `DistributionApplied`) are filtered out, except `ZoneIdentity` events in org queries. The two TIP-1094 virtual deposit result events count only when the zone inbox emitted them, `WithdrawalRequested` only when the zone outbox emitted it, and `MasterRegistered` only when the address registry emitted it. A creator never sees the virtual deposit result events of a master ID it created unless it is also the recipient. The `address` filter parameter must be a zone token address, the receive-policy guard, the zone inbox, the zone outbox, the address registry, from T17 the issuer ledger, or omitted, or be only `ZoneIdentity` for an org query. The RPC server injects topic filters to restrict indexed address parameters to the account, then post-filters results as a final pass. When the account is not the caller, a caller that may not read it gets no logs, without the logs being queried (see [Method Access Control](#method-access-control)).
 
 From T15, an org query has `ZoneIdentity` as its only address and names one org ID in its first, or else its second, indexed topic. It returns that org's `ZoneIdentity` events: `OrgCreated`, `OrgAdminUpdated`, `L1TargetUpdated`, `L1PolicyUpdated` and `ReaderUpdated` naming the org first, `MemberAdded` and `MemberRemoved` naming it second, and `EdgeUpdated` naming it either way. `MemberRemoved` names the org the account left. Only the org's admin and its readers at the latest block may read them, and others get no logs, without the logs being queried. They then read all of the org's history.
 
@@ -1674,6 +1727,12 @@ Each enabled TIP-20 token is deployed as a precompile at the same address as on 
 - Whether `transferFrom` succeeds depends on the owner's balance, so an approved spender can learn `min(balance, allowance)` by simulating it. Approving a spender discloses that much of the owner's balance to it.
 - `mint` is restricted to `ZoneInbox`, `burn` is restricted to `ZoneOutbox`.
 - From T15, the token's pause flag is read from finalized Tempo state at the transaction's anchor, and `pause` and `unpause` are disabled on the zone. A token paused on Tempo therefore blocks exactly the calls it blocks there: transfers, `mint` and burns revert with `ContractPaused`, so deposits bounce back and withdrawal requests revert, and transactions paying fees in the token are invalid. `approve` and `permit` still succeed.
+- From T17, the pause flag no longer stops credits: `mint` succeeds while the token is paused, so deposits and returning withdrawals are credited. The holder cannot move them before the token is unpaused. This keeps holdings in motion inside a distribution that an issuer locks with a pause.
+- From T17, `name`, `symbol`, `decimals`, the UI multiplier, and the metadata of a token come from finalized Tempo state. The functions that change them, and `setFrozenTokens` and `forcedTransfer`, revert with `Unauthorized` on a zone. `balanceOfUI`, `getFrozenTokens`, `canSend`, and `canReceive` follow the rule of `balanceOf`; `canTransfer` answers only its `from` and that account's readers.
+
+### Issuer Ledger
+
+`ZoneIssuerActions` is active from T17 at `0x1c00000000000000000000000000000000000006`. `claimDistributions` pays the caller. `pendingDistribution` answers the account itself or a caller that `ZoneIdentity.canRead` allows for it. `payoutTokens` and `isAssetCancelled` are public. The log of every claim names the ledger as the sender, so `ZoneIdentity` treats the ledger as an account in no org, even if an org admin added its address as a member before T17: no org reads it, and no member can send org tokens to it. See [Issuer Actions](#issuer-actions).
 
 ## Encrypted Deposit Cryptography
 
@@ -1766,12 +1825,32 @@ struct DepositPayload {
 
 enum DepositType {
     WithdrawalBounceBack,
-    Deposit
+    Deposit,
+    ZoneVirtual,       // T15+, TIP-1094
+    SymmetricDeposit,  // T15+, TIP-1196
+    Distribution,      // T17+, TIP-1126
+    ForcedWithdrawal   // T17+, TIP-1126
+}
+
+struct Distribution {
+    address asset;
+    address payoutToken;     // zero exactly when rate == 0
+    uint256 rate;            // payout units per asset unit, scaled by 1e18
+    uint256 funding;         // pulled by the portal
+    bool cancelAsset;
+    address refundRecipient;
+}
+
+struct ForcedWithdrawal {
+    address asset;
+    address account;
+    uint256 amount;
+    address to;
 }
 
 struct QueuedDeposit {
     DepositType depositType;
-    bytes depositData;  // abi.encode(WithdrawalBounceBackDeposit) or abi.encode(Deposit)
+    bytes depositData;  // abi.encode of the struct that belongs to depositType
     bool rejected;       // retained ABI field; does not bypass onchain verification
 }
 
@@ -1937,6 +2016,21 @@ interface IZonePortal {
     );
     event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);
     event SequencerSetUpdated(uint64 indexed nonce, uint8 threshold, address[] sequencers);
+    event DistributionQueued( // T17+
+        uint256 indexed id,
+        address indexed asset,
+        address indexed payoutToken,
+        address distributor,
+        uint256 rate,
+        uint256 funding,
+        bool cancelAsset,
+        address refundRecipient
+    );
+    event ForcedWithdrawalQueued( // T17+
+        uint256 indexed id, address indexed asset, address indexed account, uint256 amount, address to
+    );
+    event IssuerPayout(uint256 indexed id, address indexed token, address indexed to, uint128 amount, bool paid); // T17+
+    event IssuerPayoutClaimed(address indexed token, address indexed to, uint128 amount); // T17+
     event LeaderUpdated(
         address indexed previousLeader, address indexed newLeader,
         uint64 indexed epoch, uint64 activationTempoBlock
@@ -1995,6 +2089,9 @@ interface IZonePortal {
     error ActiveLeaderRemoved();
     error LeaderAlreadyUpdatedThisBlock();
     error StaleLeadershipEpoch(uint64 expected, uint64 actual);
+    error InvalidDistribution(); // T17+
+    error TooManyPayoutTokens(); // T17+
+    error AssetCancelled(); // T17+
 
     function FIXED_DEPOSIT_GAS() external view returns (uint64);
     function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64); // before T15
@@ -2070,6 +2167,19 @@ interface IZonePortal {
 
     // Withdrawal processing
     function processWithdrawals(Withdrawal[] calldata withdrawals, bytes32 remainingQueue) external;
+
+    // Issuer actions, T17+
+    function distribute(
+        address asset,
+        address payoutToken,
+        uint256 rate,
+        bool cancelAsset,
+        address refundRecipient
+    ) external returns (uint256 id);
+    function forceWithdraw(address asset, address account, uint256 amount, address to) external returns (uint256 id);
+    function claimIssuerPayout(address token, address to) external returns (uint128 amount);
+    function issuerPayouts(address token, address to) external view returns (uint128 amount);
+    function isAssetCancelled(address asset) external view returns (bool);
 
     // Refund registry (deposit bounce-back transfers that reverted on Tempo, e.g.
     // because the recipient was rejected by the token's TIP-403 policy at refund time)
@@ -2326,6 +2436,33 @@ interface IZoneOutbox {
 
     function finalizeWithdrawalBatch(uint256 count, uint64 blockNumber, bytes[] calldata encryptedSenders)
         external returns (bytes32 withdrawalQueueHash);
+}
+```
+
+### IZoneIssuerActions
+
+From T17, deployed at `0x1c00000000000000000000000000000000000006`.
+
+```solidity
+interface IZoneIssuerActions {
+    event DistributionApplied(
+        uint256 indexed id,
+        address indexed asset,
+        address indexed payoutToken,
+        uint256 rate,
+        uint256 supplyAtRecord,
+        uint256 refund
+    );
+    event DistributionClaimed(address indexed account, address indexed asset, address indexed payoutToken, uint256 amount);
+    event ForcedWithdrawalApplied(address indexed account, address indexed asset, uint256 indexed id, uint256 debited);
+
+    error AssetCancelled();
+    error Unauthorized();
+
+    function claimDistributions(address asset) external;
+    function pendingDistribution(address asset, address payoutToken, address account) external view returns (uint256);
+    function payoutTokens(address asset) external view returns (address[] memory);
+    function isAssetCancelled(address asset) external view returns (bool);
 }
 ```
 

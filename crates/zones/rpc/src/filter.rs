@@ -1,9 +1,10 @@
 //! Privacy-enforced log filtering for the zone's redacted RPC.
 //!
 //! Each query returns one scope the caller may read: an account's whitelisted TIP-20,
-//! receipt-recovery, TIP-1094 virtual deposit result and withdrawal request logs, where it is in an
-//! eligible indexed topic or, for `TransferBlocked`, a stakeholder in the claim receipt, or an
-//! org's `ZoneIdentity` events. This prevents users from observing other users' activity.
+//! receipt-recovery, TIP-1094 virtual deposit result, withdrawal request and TIP-1126 issuer action
+//! logs, where it is in an eligible indexed topic or, for `TransferBlocked`, a stakeholder in the
+//! claim receipt, or an org's `ZoneIdentity` events. This prevents users from observing other users'
+//! activity.
 
 use alloy_consensus::TxReceipt;
 use alloy_network::ReceiptResponse;
@@ -14,9 +15,9 @@ use tempo_alloy::rpc::TempoTransactionReceipt;
 use tempo_contracts::{
     precompiles::{IReceivePolicyGuard, ITIP20, RECEIVE_POLICY_GUARD_ADDRESS},
     zones::{
-        IZoneAddressRegistry, IZoneIdentity, IZoneInbox, IZoneOutbox,
+        IZoneAddressRegistry, IZoneIdentity, IZoneInbox, IZoneIssuerActions, IZoneOutbox,
         ZONE_ADDRESS_REGISTRY_ADDRESS, ZONE_IDENTITY_ADDRESS, ZONE_INBOX_ADDRESS,
-        ZONE_OUTBOX_ADDRESS,
+        ZONE_ISSUER_ACTIONS_ADDRESS, ZONE_OUTBOX_ADDRESS,
     },
 };
 
@@ -53,8 +54,16 @@ pub const MASTER_REGISTERED_TOPIC: B256 = IZoneAddressRegistry::MasterRegistered
 /// `ZoneOutbox.WithdrawalRequested`, served to its sender.
 pub const WITHDRAWAL_REQUESTED_TOPIC: B256 = IZoneOutbox::WithdrawalRequested::SIGNATURE_HASH;
 
+/// TIP-1126 `DistributionClaimed`, served to its account.
+pub const DISTRIBUTION_CLAIMED_TOPIC: B256 =
+    IZoneIssuerActions::DistributionClaimed::SIGNATURE_HASH;
+
+/// TIP-1126 `ForcedWithdrawalApplied`, served to its account.
+pub const FORCED_WITHDRAWAL_APPLIED_TOPIC: B256 =
+    IZoneIssuerActions::ForcedWithdrawalApplied::SIGNATURE_HASH;
+
 /// All event topic hashes exposed by the redacted RPC.
-pub const WHITELISTED_TOPICS: [B256; 10] = [
+pub const WHITELISTED_TOPICS: [B256; 12] = [
     TRANSFER_TOPIC,
     APPROVAL_TOPIC,
     TRANSFER_WITH_MEMO_TOPIC,
@@ -65,12 +74,17 @@ pub const WHITELISTED_TOPICS: [B256; 10] = [
     VIRTUAL_DEPOSIT_FAILED_TOPIC,
     MASTER_REGISTERED_TOPIC,
     WITHDRAWAL_REQUESTED_TOPIC,
+    DISTRIBUTION_CLAIMED_TOPIC,
+    FORCED_WITHDRAWAL_APPLIED_TOPIC,
 ];
 
 const VIRTUAL_DEPOSIT_TOPICS: [B256; 2] = [
     VIRTUAL_DEPOSIT_PROCESSED_TOPIC,
     VIRTUAL_DEPOSIT_FAILED_TOPIC,
 ];
+
+const ISSUER_ACTION_TOPICS: [B256; 2] =
+    [DISTRIBUTION_CLAIMED_TOPIC, FORCED_WITHDRAWAL_APPLIED_TOPIC];
 
 /// Events whose topic2 can name the account: two-party events and `WithdrawalRequested`'s sender.
 const ACCOUNT_IN_TOPIC2: [B256; 5] = [
@@ -147,6 +161,8 @@ impl LogScope {
 /// - **MasterRegistered**: topic1 (recipient) or topic3 (creator), only when emitted by the zone
 ///   address registry. A zero creator matches no caller.
 /// - **WithdrawalRequested**: topic2 (sender), only when emitted by the zone outbox.
+/// - **DistributionClaimed / ForcedWithdrawalApplied**: topic1 (account), only when emitted by the
+///   zone issuer actions ledger. Its `DistributionApplied` names no account and is served to nobody.
 pub fn is_caller_eligible(log: &Log, caller: &Address) -> bool {
     let topics = log.topics();
     let Some(topic0) = log.topic0() else {
@@ -165,6 +181,10 @@ pub fn is_caller_eligible(log: &Log, caller: &Address) -> bool {
 
     if *topic0 == WITHDRAWAL_REQUESTED_TOPIC {
         return log.address() == ZONE_OUTBOX_ADDRESS && topics.get(2) == Some(&caller_word);
+    }
+
+    if ISSUER_ACTION_TOPICS.contains(topic0) {
+        return log.address() == ZONE_ISSUER_ACTIONS_ADDRESS && topics.get(1) == Some(&caller_word);
     }
 
     if *topic0 == MASTER_REGISTERED_TOPIC {
@@ -263,7 +283,7 @@ pub fn filter_receipt_logs(mut receipt: TempoTransactionReceipt) -> TempoTransac
 }
 
 /// Scopes a user-supplied filter to enabled zone tokens, the receive-policy guard, the zone inbox,
-/// the zone outbox and the address registry.
+/// the zone outbox, the address registry and the issuer actions ledger.
 pub fn scope_filter_addresses(
     filter: &mut Filter,
     zone_tokens: &[Address],
@@ -276,6 +296,7 @@ pub fn scope_filter_addresses(
         allowed_addresses.push(ZONE_INBOX_ADDRESS);
         allowed_addresses.push(ZONE_OUTBOX_ADDRESS);
         allowed_addresses.push(ZONE_ADDRESS_REGISTRY_ADDRESS);
+        allowed_addresses.push(ZONE_ISSUER_ACTIONS_ADDRESS);
         filter.address = FilterSet::from(allowed_addresses);
         return Ok(());
     }
@@ -286,6 +307,7 @@ pub fn scope_filter_addresses(
             || *address == ZONE_INBOX_ADDRESS
             || *address == ZONE_OUTBOX_ADDRESS
             || *address == ZONE_ADDRESS_REGISTRY_ADDRESS
+            || *address == ZONE_ISSUER_ACTIONS_ADDRESS
     }) {
         Ok(())
     } else {
@@ -1061,7 +1083,8 @@ mod tests {
         assert!(filter.address.contains(&ZONE_INBOX_ADDRESS));
         assert!(filter.address.contains(&ZONE_OUTBOX_ADDRESS));
         assert!(filter.address.contains(&ZONE_ADDRESS_REGISTRY_ADDRESS));
-        assert_eq!(filter.address.len(), 6);
+        assert!(filter.address.contains(&ZONE_ISSUER_ACTIONS_ADDRESS));
+        assert_eq!(filter.address.len(), 7);
     }
 
     #[test]
@@ -1073,6 +1096,7 @@ mod tests {
             ZONE_INBOX_ADDRESS,
             ZONE_OUTBOX_ADDRESS,
             ZONE_ADDRESS_REGISTRY_ADDRESS,
+            ZONE_ISSUER_ACTIONS_ADDRESS,
         ] {
             let mut filter = Filter {
                 address: FilterSet::from(address),
@@ -1299,6 +1323,101 @@ mod tests {
             .event_signature(WITHDRAWAL_REQUESTED_TOPIC)
             .topic1(caller.into_word());
         assert!(scope_filter_to_account(&mut by_topic1, &caller).is_err());
+    }
+
+    // ---------------------------------------------------------------
+    // TIP-1126 issuer actions
+    // ---------------------------------------------------------------
+
+    const ASSET: Address = address!("0x20c0000000000000000000000000000000000001");
+
+    fn issuer_action_logs(emitter: Address, account: Address) -> [Log; 2] {
+        let claimed = IZoneIssuerActions::DistributionClaimed {
+            account,
+            asset: ASSET,
+            payoutToken: address!("0x20c0000000000000000000000000000000000002"),
+            amount: U256::from(500),
+        };
+        let withdrawn = IZoneIssuerActions::ForcedWithdrawalApplied {
+            account,
+            asset: ASSET,
+            id: U256::from(7),
+            debited: U256::from(300),
+        };
+        [claimed.encode_log_data(), withdrawn.encode_log_data()].map(|data| {
+            let mut log = make_log(emitter, Vec::new());
+            log.inner.data = data;
+            log
+        })
+    }
+
+    #[test]
+    fn issuer_actions_are_visible_only_to_their_account() {
+        let account = Address::with_last_byte(1);
+        for log in issuer_action_logs(ZONE_ISSUER_ACTIONS_ADDRESS, account) {
+            assert!(is_log_visible(&log, &account));
+            assert!(!is_log_visible(&log, &Address::with_last_byte(2)));
+            assert!(!is_log_visible(&log, &ASSET), "topic2 names the asset");
+        }
+        for log in issuer_action_logs(Address::with_last_byte(0xee), account) {
+            assert!(!is_log_visible(&log, &account), "only ledger logs count");
+        }
+    }
+
+    /// `DistributionApplied` shows the zone's supply and names no account, so no one receives it.
+    #[test]
+    fn applied_distributions_are_visible_to_nobody() {
+        let caller = Address::with_last_byte(1);
+        let mut log = make_log(ZONE_ISSUER_ACTIONS_ADDRESS, Vec::new());
+        log.inner.data = IZoneIssuerActions::DistributionApplied {
+            id: U256::from(1),
+            asset: ASSET,
+            payoutToken: ASSET,
+            rate: U256::from(1),
+            supplyAtRecord: U256::from(1_000),
+            refund: U256::ZERO,
+        }
+        .encode_log_data();
+        for account in [caller, ASSET] {
+            assert!(!is_log_visible(&log, &account));
+        }
+
+        let mut filter = Filter::default()
+            .event_signature(IZoneIssuerActions::DistributionApplied::SIGNATURE_HASH);
+        assert_eq!(
+            scope_filter_to_account(&mut filter, &caller).unwrap(),
+            caller
+        );
+        assert_eq!(filter.topics[0], FilterSet::from(B256::ZERO));
+    }
+
+    #[test]
+    fn scope_filter_to_account_scopes_issuer_actions_to_topic1() {
+        let caller = Address::with_last_byte(1);
+        let mut filter = Filter {
+            address: FilterSet::from(ZONE_ISSUER_ACTIONS_ADDRESS),
+            ..Default::default()
+        }
+        .event_signature(ISSUER_ACTION_TOPICS.to_vec())
+        .topic1(caller.into_word())
+        .topic2(ASSET.into_word());
+        assert_eq!(
+            scope_log_filter(&mut filter, &caller, &[ASSET]).unwrap(),
+            LogScope::Account(caller)
+        );
+        assert_eq!(filter.topics[0], ISSUER_ACTION_TOPICS.to_vec().into());
+        assert_eq!(filter.topics[1], FilterSet::from(caller.into_word()));
+        assert_eq!(filter.topics[2], FilterSet::from(ASSET.into_word()));
+
+        let mut by_asset = Filter::default()
+            .event_signature(ISSUER_ACTION_TOPICS.to_vec())
+            .topic2(ASSET.into_word());
+        assert_eq!(
+            scope_filter_to_account(&mut by_asset, &caller)
+                .unwrap_err()
+                .message,
+            ACCOUNT_SCOPED_FILTER_ERROR
+        );
     }
 
     fn org_word(org: u64) -> B256 {

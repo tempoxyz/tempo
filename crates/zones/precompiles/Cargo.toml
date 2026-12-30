@@ -46,6 +46,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 eyre.workspace = true
+proptest.workspace = true
 serde = { workspace = true, features = ["alloc"] }
 tempo-evm.workspace = true
 tempo-precompiles = { workspace = true, features = ["test-utils"] }

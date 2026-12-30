@@ -3,8 +3,8 @@
 use alloy_sol_types::SolInterface;
 use evm2::precompiles::{PrecompileError, PrecompileResult};
 use tempo_contracts::zones::{
-    TempoStateError, ZoneAddressRegistryError, ZoneIdentityError, ZoneInboxError, ZoneOutboxError,
-    ZonePortalError,
+    TempoStateError, ZoneAddressRegistryError, ZoneIdentityError, ZoneInboxError,
+    ZoneIssuerActionsError, ZoneOutboxError, ZonePortalError,
 };
 use tempo_precompiles::IntoPrecompileResult;
 
@@ -47,6 +47,9 @@ pub enum ZonePrecompileError {
     /// Error from the TIP-1094 zone address registry.
     #[error("ZoneAddressRegistry error: {0:?}")]
     AddressRegistry(ZoneAddressRegistryError),
+    /// Error from the TIP-1126 ledger.
+    #[error("ZoneIssuerActions error: {0:?}")]
+    IssuerActions(ZoneIssuerActionsError),
     /// Malformed nested ABI data, matching Solidity's empty revert.
     #[error("malformed ABI calldata")]
     MalformedCalldata,
@@ -63,6 +66,7 @@ impl IntoPrecompileResult for ZonePrecompileError {
             Self::Inbox(error) => error.abi_encode(),
             Self::Identity(error) => error.abi_encode(),
             Self::AddressRegistry(error) => error.abi_encode(),
+            Self::IssuerActions(error) => error.abi_encode(),
             Self::MalformedCalldata => Default::default(),
         };
         Err(PrecompileError::Revert(data.into()))

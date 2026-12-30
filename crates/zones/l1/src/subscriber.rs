@@ -9,7 +9,10 @@ use futures::stream;
 use std::{collections::HashSet, ops::RangeInclusive};
 use tempo_contracts::precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, IConfigurableAccount,
-    ITIP20::{PauseStateUpdate, TransferPolicyUpdate},
+    ITIP20::{
+        ContractURIUpdated, ExtraMetadataUpdated, LogoURIUpdated, NameUpdated, PauseStateUpdate,
+        SymbolUpdated, TransferPolicyUpdate, UIMultiplierUpdateCancelled, UIMultiplierUpdated,
+    },
     TIP403_REGISTRY_ADDRESS,
 };
 use tempo_primitives::is_tip20_prefix;
@@ -508,12 +511,24 @@ fn config_commitment_invalidation_account(log: &alloy_rpc_types_eth::Log) -> Opt
         .then(|| Address::from_word(*account))
 }
 
-/// Returns whether `address` is a TIP-20 token whose L1 pause flag changed in this log.
+/// Events of a TIP-20 token that change state zone execution reads from L1: the pause flag, the
+/// metadata strings and the UI multiplier.
+const TIP20_STATE_UPDATES: [B256; 8] = [
+    PauseStateUpdate::SIGNATURE_HASH,
+    NameUpdated::SIGNATURE_HASH,
+    SymbolUpdated::SIGNATURE_HASH,
+    LogoURIUpdated::SIGNATURE_HASH,
+    ContractURIUpdated::SIGNATURE_HASH,
+    ExtraMetadataUpdated::SIGNATURE_HASH,
+    UIMultiplierUpdated::SIGNATURE_HASH,
+    UIMultiplierUpdateCancelled::SIGNATURE_HASH,
+];
+
+/// Returns whether `address` is a TIP-20 token whose L1 state changed in this log.
 ///
-/// Zone execution reads the token's `paused` slot from L1, and the forward cache carries it to later
-/// blocks unless the token's address is invalidated.
-fn is_tip20_pause_update(address: Address, topic0: Option<&B256>) -> bool {
-    is_tip20_prefix(address) && topic0 == Some(&PauseStateUpdate::SIGNATURE_HASH)
+/// The forward cache carries the token's slots to later blocks unless its address is invalidated.
+fn is_tip20_state_update(address: Address, topic0: Option<&B256>) -> bool {
+    is_tip20_prefix(address) && topic0.is_some_and(|topic0| TIP20_STATE_UPDATES.contains(topic0))
 }
 
 fn portal_event_cache_invalidation_address(topic0: Option<&B256>) -> Option<Address> {
@@ -1131,7 +1146,7 @@ where
                         })?;
                 } else if let Some(address) = cache_invalidation_address(address, log.topic0()) {
                     invalidated.extend([address, log.address()]);
-                } else if is_tip20_pause_update(address, log.topic0()) {
+                } else if is_tip20_state_update(address, log.topic0()) {
                     invalidated.insert(address);
                 } else if let Some(account) = config_commitment_invalidation_account(log) {
                     invalidated.insert(account);
@@ -1159,12 +1174,14 @@ where
     fn record_portal_event_metrics(&self, portal_events: &L1PortalEvents) {
         let mut withdrawal_bounce_backs = 0u64;
         let mut deposits = 0u64;
+        let mut issuer_actions = 0u64;
         for deposit in &portal_events.deposits {
             match deposit {
                 L1Deposit::WithdrawalBounceBack(_) => withdrawal_bounce_backs += 1,
                 L1Deposit::Deposit(_) | L1Deposit::ZoneVirtual(_) | L1Deposit::Symmetric(_) => {
                     deposits += 1
                 }
+                L1Deposit::Distribution(_) | L1Deposit::ForcedWithdrawal(_) => issuer_actions += 1,
             }
         }
         if withdrawal_bounce_backs > 0 {
@@ -1174,6 +1191,11 @@ where
         }
         if deposits > 0 {
             self.subscriber_metrics.deposit_events.increment(deposits);
+        }
+        if issuer_actions > 0 {
+            self.subscriber_metrics
+                .issuer_action_events
+                .increment(issuer_actions);
         }
         if !portal_events.enabled_tokens.is_empty() {
             self.subscriber_metrics
@@ -1295,13 +1317,13 @@ mod tests {
         let token = address!("20C0000000000000000000000000000000000999");
         let pause = Some(&PauseStateUpdate::SIGNATURE_HASH);
 
-        assert!(is_tip20_pause_update(token, pause));
+        assert!(is_tip20_state_update(token, pause));
         assert_eq!(cache_invalidation_address(token, pause), None);
-        assert!(!is_tip20_pause_update(
+        assert!(!is_tip20_state_update(
             token,
             Some(&TransferPolicyUpdate::SIGNATURE_HASH)
         ));
-        assert!(!is_tip20_pause_update(Address::repeat_byte(0x11), pause));
+        assert!(!is_tip20_state_update(Address::repeat_byte(0x11), pause));
     }
 
     #[test]

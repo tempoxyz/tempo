@@ -4,6 +4,8 @@ pragma solidity ^0.8.13;
 import {
     Deposit,
     DepositType,
+    Distribution,
+    ForcedWithdrawal,
     SymmetricDeposit,
     VirtualDeposit,
     WithdrawalBounceBackDeposit
@@ -15,8 +17,8 @@ import {
 ///      The zone tracks its own `processedDepositQueueHash` in EVM state, and the proof
 ///      validates deposit processing by reading `currentDepositQueueHash` from Tempo state.
 ///
-///      The queue supports user deposits and internal withdrawal bounce-backs. The hash
-///      chain includes a type discriminator to distinguish between them:
+///      The queue supports user deposits, issuer actions and internal withdrawal bounce-backs. The
+///      hash chain includes a type discriminator to distinguish between them, for example:
 ///      - WithdrawalBounceBack: keccak256(abi.encode(DepositType.WithdrawalBounceBack, bounceBack, prevHash))
 ///      - Deposit:              keccak256(abi.encode(DepositType.Deposit, deposit, prevHash))
 library DepositQueueLib {
@@ -77,6 +79,32 @@ library DepositQueueLib {
         returns (bytes32 newHash)
     {
         newHash = keccak256(abi.encode(DepositType.SymmetricDeposit, depositData, currentHash));
+    }
+
+    /// @notice Enqueue a TIP-1126 distribution
+    /// @dev Hash chain: newHash = keccak256(abi.encode(DepositType.Distribution, distribution, prevHash))
+    function enqueueDistribution(
+        bytes32 currentHash,
+        Distribution memory distribution
+    )
+        internal
+        pure
+        returns (bytes32 newHash)
+    {
+        newHash = keccak256(abi.encode(DepositType.Distribution, distribution, currentHash));
+    }
+
+    /// @notice Enqueue a TIP-1126 forced withdrawal
+    /// @dev Hash chain: newHash = keccak256(abi.encode(DepositType.ForcedWithdrawal, withdrawal, prevHash))
+    function enqueueForcedWithdrawal(
+        bytes32 currentHash,
+        ForcedWithdrawal memory withdrawal
+    )
+        internal
+        pure
+        returns (bytes32 newHash)
+    {
+        newHash = keccak256(abi.encode(DepositType.ForcedWithdrawal, withdrawal, currentHash));
     }
 
 }

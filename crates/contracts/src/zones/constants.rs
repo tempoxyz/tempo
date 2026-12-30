@@ -32,6 +32,10 @@ pub const ZONE_OUTBOX_ADDRESS: Address = address!("0x1c0000000000000000000000000
 /// ZoneIdentity predeploy address on Zone L2: orgs, members and edges on shared zones.
 pub const ZONE_IDENTITY_ADDRESS: Address = address!("0x1c00000000000000000000000000000000000003");
 
+/// ZoneIssuerActions predeploy address on Zone L2: payouts and forced withdrawals of token issuers.
+pub const ZONE_ISSUER_ACTIONS_ADDRESS: Address =
+    address!("0x1c00000000000000000000000000000000000006");
+
 /// Zone-native fee manager precompile address.
 ///
 /// This is adjacent to, but distinct from, Tempo L1's fee manager at `0xfeec...0000`.

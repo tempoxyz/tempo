@@ -168,7 +168,7 @@ impl SymmetricDeposit {
 }
 
 /// A queue entry from L1: an internal withdrawal bounce-back, an encrypted user deposit, a
-/// TIP-1094 virtual deposit, or a TIP-1196 symmetric deposit.
+/// TIP-1094 virtual deposit, a TIP-1196 symmetric deposit, or a TIP-1126 issuer action.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum L1Deposit {
     /// An internal withdrawal bounce-back.
@@ -179,6 +179,10 @@ pub enum L1Deposit {
     ZoneVirtual(VirtualDeposit),
     /// A TIP-1196 deposit the sequencer opens with its symmetric key.
     Symmetric(SymmetricDeposit),
+    /// A TIP-1126 payout to every zone holder of an asset.
+    Distribution(abi::Distribution),
+    /// A TIP-1126 withdrawal of a holder's tokens by the issuer.
+    ForcedWithdrawal(abi::ForcedWithdrawal),
 }
 
 impl L1Deposit {
@@ -226,6 +230,16 @@ impl L1Deposit {
                 rejected: false,
                 depositData: d.to_abi().abi_encode().into(),
             },
+            Self::Distribution(d) => abi::QueuedDeposit {
+                depositType: abi::DepositType::Distribution,
+                rejected: false,
+                depositData: d.abi_encode().into(),
+            },
+            Self::ForcedWithdrawal(d) => abi::QueuedDeposit {
+                depositType: abi::DepositType::ForcedWithdrawal,
+                rejected: false,
+                depositData: d.abi_encode().into(),
+            },
         }
     }
 
@@ -270,6 +284,12 @@ impl L1Deposit {
             ),
             Self::Symmetric(d) => keccak256(
                 (abi::DepositType::SymmetricDeposit, d.to_abi(), prev_hash).abi_encode_params(),
+            ),
+            Self::Distribution(d) => keccak256(
+                (abi::DepositType::Distribution, d.clone(), prev_hash).abi_encode_params(),
+            ),
+            Self::ForcedWithdrawal(d) => keccak256(
+                (abi::DepositType::ForcedWithdrawal, d.clone(), prev_hash).abi_encode_params(),
             ),
         }
     }

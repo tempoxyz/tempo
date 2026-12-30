@@ -1,7 +1,7 @@
 //! `IZoneInbox` — Zone L2 system contract interface (0x1c00...0001).
 
 pub use IZoneInbox::{
-    ChaumPedersenProof, DecryptionData, DepositType, EnabledToken,
+    ChaumPedersenProof, DecryptionData, DepositType, Distribution, EnabledToken, ForcedWithdrawal,
     IZoneInboxErrors as ZoneInboxError, IZoneInboxEvents as ZoneInboxEvent, QueuedDeposit,
     SymmetricDeposit, SymmetricOpening, SymmetricPayload, TempoAdvanced_0 as LegacyTempoAdvanced,
     TempoAdvanced_1 as TempoAdvanced, VirtualDeposit, WithdrawalBounceBackDeposit,
@@ -42,6 +42,10 @@ crate::sol! {
             ZoneVirtual,
             /// TIP-1196 deposit with a symmetric encrypted payload. Active from T15.
             SymmetricDeposit,
+            /// TIP-1126 payout to every zone holder of an asset. Active from T17.
+            Distribution,
+            /// TIP-1126 withdrawal of a holder's tokens by the issuer. Active from T17.
+            ForcedWithdrawal,
         }
 
         /// TIP-1196 hidden payload: AES-256-CBC ciphertext of `salt || recipient || memo` and a
@@ -88,7 +92,31 @@ crate::sol! {
             bytes32 memo;
         }
 
-        /// A user deposit or internal withdrawal bounce-back passed to `advanceTempo`.
+        /// TIP-1126 queue payload for a payout to every zone holder of `asset`.
+        struct Distribution {
+            address asset;
+            /// Zero exactly when `rate` is zero.
+            address payoutToken;
+            /// Base units of `payoutToken` for each base unit of `asset`, scaled by 1e18.
+            uint256 rate;
+            /// Payout tokens the portal pulled from the issuer.
+            uint256 funding;
+            /// Whether the zone retires `asset` after the payout.
+            bool cancelAsset;
+            /// Tempo account that receives unused funding and the supply of a cancelled asset.
+            address refundRecipient;
+        }
+
+        /// TIP-1126 queue payload for up to `amount` of the zone balance of `account`, which the
+        /// issuer sends to `to` on Tempo.
+        struct ForcedWithdrawal {
+            address asset;
+            address account;
+            uint256 amount;
+            address to;
+        }
+
+        /// An entry of the portal's deposit queue passed to `advanceTempo`.
         struct QueuedDeposit {
             DepositType depositType;
             bytes depositData;

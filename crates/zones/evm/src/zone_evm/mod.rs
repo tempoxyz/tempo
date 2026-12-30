@@ -3,6 +3,10 @@
 #[cfg(test)]
 mod cold_access;
 pub(crate) mod contract_creation;
+#[cfg(test)]
+mod issuer_actions;
+#[cfg(test)]
+mod solvency;
 mod validation;
 
 pub(crate) use contract_creation::zone_execution_config;
@@ -106,7 +110,7 @@ impl<L1: L1StorageReader> TxHandler<TempoEvmTypes, TempoTxEnv, TxResult<TempoEvm
         let _context = self.enter(&mut request)?;
         let transaction = Recovered::new_unchecked(request.envelope, request.tx.signer());
         let result = self.inner.execute(transaction, request.host)?;
-        validate_journal(request.host.state())
+        validate_journal(request.host.state(), request.host.config_spec_id())
             .map_err(|error| HandlerError::Fatal(AnyError::new(error)))?;
         Ok(result)
     }
@@ -153,7 +157,7 @@ pub(crate) mod tests {
     use tempo_precompiles::{
         DEFAULT_FEE_TOKEN, TIP403_REGISTRY_ADDRESS,
         storage::{StorageCtx, StorageKey},
-        tip20::slots::{BALANCES, TRANSFER_POLICY_ID, TRANSFER_POLICY_ID_OFFSET},
+        tip20::slots::{BALANCES, NAME, TRANSFER_POLICY_ID, TRANSFER_POLICY_ID_OFFSET},
         tip403_registry::ALLOW_ALL_POLICY_ID,
     };
     use tempo_primitives::{
@@ -163,6 +167,7 @@ pub(crate) mod tests {
             envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
         },
     };
+    use test_case::test_case;
     use zone_chainspec::ZoneChainSpec;
     use zone_precompiles::{
         ADVANCE_TEMPO_SELECTOR, ZONE_FEE_MANAGER_ADDRESS, test_utils::MockL1Reader,
@@ -228,14 +233,14 @@ pub(crate) mod tests {
         )
     }
 
-    fn registry_write() -> PendingState {
+    fn storage_write(address: Address, slot: U256) -> PendingState {
         let mut state = PendingState::default();
         state.insert_account(
-            TIP403_REGISTRY_ADDRESS,
+            address,
             Some(AccountInfo::default()),
             Some(AccountInfo::default()),
         );
-        state.insert_storage(TIP403_REGISTRY_ADDRESS, U256::ZERO, U256::ZERO, U256::ONE);
+        state.insert_storage(address, slot, U256::ZERO, U256::ONE);
         state
     }
 
@@ -318,8 +323,13 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn sanitizes_all_completed_execution_results() {
+    #[test_case(TempoHardfork::T7, TIP403_REGISTRY_ADDRESS, U256::ZERO; "policy registry")]
+    #[test_case(TempoHardfork::T17, DEFAULT_FEE_TOKEN, NAME; "token metadata from t17")]
+    fn sanitizes_all_completed_execution_results(
+        spec: TempoHardfork,
+        address: Address,
+        slot: U256,
+    ) {
         for stop in [InstrStop::Stop, InstrStop::Revert, InstrStop::NotActivated] {
             let mut evm = test_evm(InMemoryDB::default());
             let mut registry = TxRegistry::new();
@@ -330,7 +340,8 @@ pub(crate) mod tests {
                 handler(
                     |_: &mut TxRequest<'_, '_, TempoEvmTypes, TempoTxEnv>| Ok(()),
                     move |request: TxRequest<'_, '_, TempoEvmTypes, TempoTxEnv>, ()| {
-                        request.host.state_mut().set_pending_state(registry_write());
+                        let write = storage_write(address, slot);
+                        request.host.state_mut().set_pending_state(write);
                         Ok(TxResult::<TempoEvmTypes> {
                             status: stop == InstrStop::Stop,
                             stop,
@@ -340,8 +351,8 @@ pub(crate) mod tests {
                 ),
             );
             evm.set_execution_config(
-                super::zone_execution_config(TempoHardfork::T7, *evm.version()),
-                TempoHardfork::T7,
+                super::zone_execution_config(spec, *evm.version()),
+                spec,
                 registry,
                 NoPrecompiles::default(),
             );
@@ -365,13 +376,63 @@ pub(crate) mod tests {
                 result
                     .as_internal()
                     .and_then(|error| error.downcast_other::<ZoneDbError>()),
-                Some(ZoneDbError::L1Write {
-                    address: TIP403_REGISTRY_ADDRESS,
-                    slot: U256::ZERO
-                })
+                Some(ZoneDbError::L1Write { address: a, slot: s }) if *a == address && *s == slot
             ));
         }
     }
+
+    /// The check of the journal also covers calls that no block contains.
+    #[test_case(TempoHardfork::T16 => false; "before t17")]
+    #[test_case(TempoHardfork::T17 => true; "from t17")]
+    fn a_call_that_writes_token_metadata_fails(spec: TempoHardfork) -> bool {
+        let mut evm = test_evm(InMemoryDB::default());
+        let mut inner = TxRegistry::new();
+        inner.register(
+            0,
+            |tx: &TempoTxEnv| Some(tx),
+            handler(
+                |_: &mut TxRequest<'_, '_, TempoEvmTypes, TempoTxEnv>| Ok(()),
+                |request: TxRequest<'_, '_, TempoEvmTypes, TempoTxEnv>, ()| {
+                    let state = request.host.state_mut();
+                    state.storage_slot(&DEFAULT_FEE_TOKEN, NAME)?.set(U256::ONE);
+                    Ok(TxResult::<TempoEvmTypes>::default())
+                },
+            ),
+        );
+        let mut registry = TxRegistry::new();
+        registry.register(
+            0,
+            |tx: &TempoTxEnv| Some(tx),
+            ZoneTxHandler {
+                inner: inner.get_by_type(0).unwrap(),
+                l1: L1State::new(MockL1Reader::default(), Address::ZERO),
+            },
+        );
+        evm.set_execution_config(
+            super::zone_execution_config(spec, *evm.version()),
+            spec,
+            registry,
+            NoPrecompiles::default(),
+        );
+        let tx = TxLegacy {
+            to: Address::ZERO.into(),
+            ..Default::default()
+        };
+        let tx = transaction(Address::ZERO, tx.into_signed(Signature::test_signature()));
+
+        match evm.transact(&tx) {
+            Ok(_) => false,
+            Err(HandlerError::Fatal(error)) => matches!(
+                error.downcast_ref(),
+                Some(ZoneDbError::L1Write {
+                    address: DEFAULT_FEE_TOKEN,
+                    slot: NAME
+                })
+            ),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
     #[test]
     fn validation_sets_and_clears_l1_context() {
         let spec = TempoHardfork::T7;
@@ -472,6 +533,8 @@ pub(crate) mod tests {
             (TempoHardfork::T14, true, [41_258; 3]),
             (TempoHardfork::T15, false, [41_258; 3]),
             (TempoHardfork::T15, true, [41_258; 3]),
+            (TempoHardfork::T17, false, [41_258; 3]),
+            (TempoHardfork::T17, true, [41_258; 3]),
         ] {
             let l1 = MockL1Reader::default();
             l1.seed_active_sequencer(Address::ZERO, 0, sender);

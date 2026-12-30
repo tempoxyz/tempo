@@ -11,6 +11,7 @@ use tempo_precompiles::{
     error::TempoPrecompileError,
     storage::{ContractStorage, StorageActions},
     tip20::{ITIP20, TIP20Token},
+    zone_issuer_actions::ZoneIssuerActions,
 };
 use zone_precompiles::zone_state::ZoneStateSnapshot;
 
@@ -118,9 +119,14 @@ pub(crate) fn read_accounting_state<P: StateProviderFactory>(
                 .iter()
                 .map(|(&token, accounts)| {
                     let token = TIP20Token::from_address(token)?;
+                    // The stored balances of a cancelled asset only say what its holders are owed.
+                    let cancelled = ZoneIssuerActions::new().is_asset_cancelled(token.address())?;
                     let balances = accounts
                         .iter()
                         .map(|&account| {
+                            if cancelled {
+                                return Ok((account, U256::ZERO));
+                            }
                             token
                                 .balance_of(ITIP20::balanceOfCall { account })
                                 .map(|balance| (account, balance))
@@ -176,7 +182,14 @@ fn classify_provider_error(error: ProviderError, block: B256) -> AttemptError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::address;
     use evm2::DatabaseError;
+    use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+    use tempo_precompiles::{
+        storage::StorageKey as _, tip20, zone_issuer_actions,
+        zone_issuer_actions::ZONE_ISSUER_ACTIONS_ADDRESS,
+    };
+    use tempo_primitives::{TempoHeader, TempoPrimitives};
 
     #[test]
     fn classifies_transient_and_permanent_provider_failures() {
@@ -194,6 +207,46 @@ mod tests {
             classify_provider_error(ProviderError::StateAtBlockPruned(1), block),
             AttemptError::Disable(_)
         ));
+    }
+
+    #[test]
+    fn reads_zero_balances_for_a_cancelled_asset() {
+        let live = address!("20c0000000000000000000000000000000000001");
+        let cancelled = address!("20c0000000000000000000000000000000000002");
+        let holder = Address::repeat_byte(3);
+        let block = BlockNumHash::new(5, B256::repeat_byte(5));
+        let provider = MockEthProvider::<TempoPrimitives>::new();
+        let mut header = TempoHeader::default();
+        header.inner.number = block.number;
+        provider.add_header(block.hash, header);
+        let word = |slot: U256, value: u64| (slot.into(), U256::from(value));
+        // A cancellation clears the supply and leaves the balances.
+        for (token, supply) in [(live, 10), (cancelled, 0)] {
+            provider.add_account(
+                token,
+                ExtendedAccount::new(1, U256::ZERO).extend_storage([
+                    word(tip20::slots::TOTAL_SUPPLY, supply),
+                    word(holder.mapping_slot(tip20::slots::BALANCES), 10),
+                ]),
+            );
+        }
+        let state = cancelled.mapping_slot(zone_issuer_actions::slots::ASSETS);
+        provider.add_account(
+            ZONE_ISSUER_ACTIONS_ADDRESS,
+            ExtendedAccount::new(1, U256::ZERO).extend_storage([word(state, 1)]),
+        );
+
+        let accounts = [live, cancelled]
+            .map(|token| (token, [holder].into()))
+            .into();
+        let observed =
+            read_accounting_state(&provider, &accounts, block, TempoHardfork::T17).unwrap();
+        let evidence = |token, amount: u64| TokenAccountingEvidence {
+            token,
+            total_supply: U256::from(amount),
+            balances: [(holder, U256::from(amount))].into(),
+        };
+        assert_eq!(observed, [evidence(live, 10), evidence(cancelled, 0)]);
     }
 
     #[test]

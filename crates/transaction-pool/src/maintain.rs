@@ -22,7 +22,10 @@ use reth_transaction_pool::{AllPoolTransactions, TransactionPool, ValidPoolTrans
 use reth_trie_common::bundle_state::BundleAccount;
 use std::{collections::VecDeque, iter, sync::Arc, time::Instant};
 use tempo_chainspec::hardfork::TempoHardforks;
-use tempo_contracts::precompiles::{IAccountKeychain, IFeeManager, ITIP20, ITIP403Registry};
+use tempo_contracts::{
+    precompiles::{IAccountKeychain, IFeeManager, ITIP20, ITIP403Registry},
+    zones::{IZoneIssuerActions, ZONE_ISSUER_ACTIONS_ADDRESS},
+};
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP403_REGISTRY_ADDRESS,
 };
@@ -85,6 +88,10 @@ pub struct TempoPoolUpdates {
     /// Tokens whose transfer policy was changed via `changeTransferPolicyId()`.
     /// Pending transactions using these tokens as fee tokens need to be re-validated
     /// because the new policy may forbid the fee payer or fee manager.
+    ///
+    /// Also the assets of TIP-1126 distributions that a zone applied, except those paid in the asset
+    /// itself. Any of them may have cancelled its asset, which the event doesn't tell, and then nobody
+    /// can pay with it.
     pub transfer_policy_updates: AddressSet,
     /// Tokens whose `quoteToken` was updated via `completeQuoteTokenUpdate()`.
     /// Pending transactions paying in these tokens need to be re-validated because the new
@@ -93,7 +100,8 @@ pub struct TempoPoolUpdates {
     /// Fee token balance changes keyed by token.
     ///
     /// We only track the debited `from` account from TIP20 `Transfer` logs because credits to the
-    /// `to` account cannot make an already-admitted transaction newly invalid.
+    /// `to` account cannot make an already-admitted transaction newly invalid, and the account of
+    /// TIP20 `Frozen` logs because frozen tokens cannot pay fees.
     pub fee_balance_changes: AddressMap<AddressSet>,
     /// Spending-limit spends emitted by the account keychain during execution.
     ///
@@ -168,12 +176,15 @@ impl TempoPoolUpdates {
                     Some(Tip20PoolEvent::QuoteTokenUpdate) => {
                         updates.quote_token_updates.insert(log.address);
                     }
-                    Some(Tip20PoolEvent::Transfer { from }) => {
+                    Some(
+                        Tip20PoolEvent::Transfer { from: account }
+                        | Tip20PoolEvent::Frozen { account },
+                    ) => {
                         updates
                             .fee_balance_changes
                             .entry(log.address)
                             .or_default()
-                            .insert(from);
+                            .insert(account);
                     }
                     None => {}
                 }
@@ -254,6 +265,15 @@ impl TempoPoolUpdates {
                     }
                     Some(_) | None => {}
                 }
+            }
+            // Distributions that may have cancelled a fee token of a zone. Interest can't: no token is
+            // converted into itself.
+            else if log.address == ZONE_ISSUER_ACTIONS_ADDRESS
+                && first_topic(log) == Some(IZoneIssuerActions::DistributionApplied::SIGNATURE_HASH)
+                && let Some(event) = decode_event::<IZoneIssuerActions::DistributionApplied>(log)
+                && event.asset != event.payoutToken
+            {
+                updates.transfer_policy_updates.insert(event.asset);
             }
         }
 
@@ -377,6 +397,8 @@ enum Tip20PoolEvent {
     QuoteTokenUpdate,
     /// [`ITIP20::Transfer`] log; only the debited `from` account is retained.
     Transfer { from: Address },
+    /// [`ITIP20::Frozen`] log; only the account is retained.
+    Frozen { account: Address },
 }
 
 impl Tip20PoolEvent {
@@ -398,6 +420,11 @@ impl Tip20PoolEvent {
             }
             ITIP20::QuoteTokenUpdate::SIGNATURE_HASH => {
                 decode_event::<ITIP20::QuoteTokenUpdate>(log).map(|_| Self::QuoteTokenUpdate)
+            }
+            ITIP20::Frozen::SIGNATURE_HASH => {
+                decode_event::<ITIP20::Frozen>(log).map(|event| Self::Frozen {
+                    account: event.account,
+                })
             }
             _ => None,
         }
@@ -1276,6 +1303,19 @@ mod tests {
                 Some(Tip20PoolEvent::Transfer { from }) => assert_eq!(from, expected.from),
                 _ => panic!("unexpected decoded event"),
             }
+
+            let log = event_log(
+                token,
+                ITIP20::Frozen {
+                    account: Address::random(),
+                    amount: U256::from(42),
+                },
+            );
+            let expected = generated_decode::<ITIP20::Frozen>(&log);
+            match Tip20PoolEvent::decode(&log) {
+                Some(Tip20PoolEvent::Frozen { account }) => assert_eq!(account, expected.account),
+                _ => panic!("unexpected decoded event"),
+            }
         }
     }
 
@@ -1505,6 +1545,32 @@ mod tests {
             assert!(updates.has_invalidation_events());
         }
 
+        #[test]
+        fn extracts_fee_balance_changes_from_tip20_frozen_logs() {
+            let fee_token = tempo_precompiles::PATH_USD_ADDRESS;
+            let account = Address::random();
+            let amount = U256::from(42_u64);
+            let log_data = ITIP20::Frozen { account, amount }.into_log_data();
+            let log =
+                Log::new_unchecked(fee_token, log_data.topics().to_vec(), log_data.data.clone());
+            let receipt = TempoReceipt {
+                tx_type: TempoTxType::Legacy,
+                success: true,
+                cumulative_gas_used: 21_000,
+                logs: vec![log],
+            };
+
+            let block = create_block_with_txs(1, vec![], vec![]);
+            let chain = create_test_chain_with_receipts(vec![block], vec![vec![receipt]]);
+            let updates = TempoPoolUpdates::from_chain(&chain);
+
+            assert_eq!(
+                updates.fee_balance_changes,
+                AddressMap::from_iter([(fee_token, AddressSet::from_iter([account]))])
+            );
+            assert!(updates.has_invalidation_events());
+        }
+
         /// TransferPolicyUpdate events are parsed from TIP20 token logs.
         #[test]
         fn extracts_transfer_policy_updates() {
@@ -1532,6 +1598,42 @@ mod tests {
             assert!(
                 updates.transfer_policy_updates.contains(&fee_token),
                 "TransferPolicyUpdate should be tracked by token address"
+            );
+        }
+
+        /// Interest, which a token pays in itself, can't cancel the token. Then no transaction leaves the
+        /// pool, not even until it is validated again.
+        #[test]
+        fn revalidates_the_asset_of_a_zone_distribution_in_another_token() {
+            let [asset, payout_token, deposit] = [1, 2, 3].map(Address::new_tip20);
+            let logs = [(asset, payout_token), (deposit, deposit)]
+                .map(|(asset, payout_token)| Log {
+                    address: ZONE_ISSUER_ACTIONS_ADDRESS,
+                    data: IZoneIssuerActions::DistributionApplied {
+                        id: U256::ONE,
+                        asset,
+                        payoutToken: payout_token,
+                        rate: U256::ONE,
+                        supplyAtRecord: U256::ONE,
+                        refund: U256::ZERO,
+                    }
+                    .into_log_data(),
+                })
+                .to_vec();
+            let receipt = TempoReceipt {
+                tx_type: TempoTxType::Legacy,
+                success: true,
+                cumulative_gas_used: 21_000,
+                logs,
+            };
+
+            let block = create_block_with_txs(1, vec![], vec![]);
+            let chain = create_test_chain_with_receipts(vec![block], vec![vec![receipt]]);
+            let updates = TempoPoolUpdates::from_chain(&chain);
+
+            assert_eq!(
+                updates.transfer_policy_updates,
+                AddressSet::from_iter([asset])
             );
         }
 

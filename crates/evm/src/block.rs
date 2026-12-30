@@ -32,7 +32,7 @@ use tempo_contracts::precompiles::{
     ICurrentCommittee, INITIAL_FACTORY_OWNER, InitialZoneFactoryAccount,
     RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS,
     TIP20_CHANNEL_RESERVE_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, initial_zone_factory_state,
-    t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state,
+    t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state, t17_zone_factory_state,
 };
 use tempo_primitives::{SubBlockMetadata, TempoReceipt, TempoTxEnvelope, TempoTxType};
 use tracing::trace;
@@ -438,9 +438,12 @@ impl<'a> TempoBlockExecutor<'a> {
     }
 
     /// Installs the shared Zone runtime set for `fork`, as returned by [`zone_runtime_fork`].
-    /// T14 pause-gates refund claims, and T15 adds the transfer opt-in and unbounded deposit queue.
+    /// T14 pause-gates refund claims, T15 adds the transfer opt-in and unbounded deposit queue, and
+    /// T17 adds the TIP-1126 issuer actions.
     fn upgrade_zone_runtimes(&mut self, fork: TempoHardfork) -> Result<(), BlockExecutionError> {
-        let [_, portal, verifier, messenger] = if fork.is_t15() {
+        let [_, portal, verifier, messenger] = if fork.is_t17() {
+            t17_zone_factory_state(INITIAL_FACTORY_OWNER)
+        } else if fork.is_t15() {
             t15_zone_factory_state(INITIAL_FACTORY_OWNER)
         } else if fork.is_t14() {
             t14_zone_factory_state(INITIAL_FACTORY_OWNER)
@@ -1121,7 +1124,9 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
 /// Like every other fork boundary, this follows the EVM spec, so an out-of-order schedule such as
 /// T15 at genesis and T13 later runs the T15 runtimes from genesis.
 fn zone_runtime_fork(spec: TempoHardfork) -> Option<TempoHardfork> {
-    if spec.is_t15() {
+    if spec.is_t17() {
+        Some(TempoHardfork::T17)
+    } else if spec.is_t15() {
         Some(TempoHardfork::T15)
     } else if spec.is_t14() {
         Some(TempoHardfork::T14)
@@ -1237,8 +1242,8 @@ mod tests {
         },
         zones::{
             T13_ZONE_MESSENGER_RUNTIME, T13_ZONE_PORTAL_RUNTIME, T13_ZONE_VERIFIER_RUNTIME,
-            T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME, ZONE_MESSENGER_RUNTIME,
-            ZONE_PORTAL_RUNTIME, ZONE_VERIFIER_RUNTIME,
+            T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME, T17_ZONE_PORTAL_RUNTIME,
+            ZONE_MESSENGER_RUNTIME, ZONE_PORTAL_RUNTIME, ZONE_VERIFIER_RUNTIME,
         },
     };
     use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
@@ -1274,10 +1279,16 @@ mod tests {
         T13_ZONE_VERIFIER_RUNTIME,
         T13_ZONE_MESSENGER_RUNTIME,
     ];
-    /// `t13Time`, `t14Time` and `t15Time`.
-    const FORKS_IN_ORDER: [u64; 3] = [10, 15, 20];
+    const T17_ZONE_RUNTIMES: [Bytes; 3] = [
+        T17_ZONE_PORTAL_RUNTIME,
+        T13_ZONE_VERIFIER_RUNTIME,
+        T13_ZONE_MESSENGER_RUNTIME,
+    ];
+    /// `t13Time` to `t17Time`.
+    const FORKS_IN_ORDER: [u64; 5] = [10, 15, 20, 25, 30];
+    const T15_AT_GENESIS: [u64; 5] = [0, 0, 0, 25, 30];
     /// What `--t13-time 200` without `--hardfork` generates.
-    const T15_BEFORE_T13: [u64; 3] = [200, 0, 0];
+    const T17_BEFORE_T13: [u64; 5] = [200, 0, 0, 0, 0];
 
     fn system_calls_chainspec() -> Arc<TempoChainSpec> {
         let mut spec = TempoChainSpec::from_genesis(DEV.genesis().clone());
@@ -3167,7 +3178,7 @@ mod tests {
                 .extra_fields
                 .insert_value("t13Time".into(), activation)
                 .unwrap();
-            for fork in ["t14Time", "t15Time", "t16Time"] {
+            for fork in ["t14Time", "t15Time", "t16Time", "t17Time"] {
                 genesis
                     .config
                     .extra_fields
@@ -3244,7 +3255,7 @@ mod tests {
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
-        for fork in ["t15Time", "t16Time"] {
+        for fork in ["t15Time", "t16Time", "t17Time"] {
             genesis
                 .config
                 .extra_fields
@@ -3293,28 +3304,36 @@ mod tests {
     #[test_case(FORKS_IN_ORDER, 19, TempoHardfork::T14, T14_ZONE_RUNTIMES)]
     #[test_case(FORKS_IN_ORDER, 20, TempoHardfork::T15, T15_ZONE_RUNTIMES)]
     #[test_case(FORKS_IN_ORDER, 21, TempoHardfork::T15, T15_ZONE_RUNTIMES)]
-    // The spec is T15 from genesis, whose allocations supply the T15 runtimes, so the
-    // executor never upgrades the runtimes it finds, even once T13's own time passes.
-    #[test_case(T15_BEFORE_T13, 199, TempoHardfork::T15, INITIAL_ZONE_RUNTIMES)]
-    #[test_case(T15_BEFORE_T13, 200, TempoHardfork::T15, INITIAL_ZONE_RUNTIMES)]
-    fn zone_runtime_upgrade_activates_at_t15(
-        schedule: [u64; 3],
+    // T16 installs no runtimes.
+    #[test_case(FORKS_IN_ORDER, 25, TempoHardfork::T16, T15_ZONE_RUNTIMES)]
+    #[test_case(FORKS_IN_ORDER, 29, TempoHardfork::T16, T15_ZONE_RUNTIMES)]
+    #[test_case(FORKS_IN_ORDER, 30, TempoHardfork::T17, T17_ZONE_RUNTIMES)]
+    #[test_case(FORKS_IN_ORDER, 31, TempoHardfork::T17, T17_ZONE_RUNTIMES)]
+    // The allocations of a genesis supply the runtimes of its own fork, so the executor keeps what
+    // it finds until a later fork replaces it.
+    #[test_case(T15_AT_GENESIS, 29, TempoHardfork::T16, INITIAL_ZONE_RUNTIMES)]
+    #[test_case(T15_AT_GENESIS, 30, TempoHardfork::T17, T17_ZONE_RUNTIMES)]
+    // The spec is T17 from genesis, so the executor never upgrades the runtimes, even once T13's
+    // own time passes.
+    #[test_case(T17_BEFORE_T13, 199, TempoHardfork::T17, INITIAL_ZONE_RUNTIMES)]
+    #[test_case(T17_BEFORE_T13, 200, TempoHardfork::T17, INITIAL_ZONE_RUNTIMES)]
+    fn zone_runtime_upgrade_activates_at_t15_and_t17(
+        schedule: [u64; 5],
         timestamp: u64,
         spec: TempoHardfork,
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
-        for (fork, activation) in ["t13Time", "t14Time", "t15Time"].into_iter().zip(schedule) {
+        for (fork, activation) in ["t13Time", "t14Time", "t15Time", "t16Time", "t17Time"]
+            .into_iter()
+            .zip(schedule)
+        {
             genesis
                 .config
                 .extra_fields
                 .insert_value(fork.into(), activation)
                 .unwrap();
         }
-        genesis
-            .config
-            .extra_fields
-            .insert("t16Time".into(), serde_json::Value::Null);
         let chainspec = Arc::new(TempoChainSpec::from_genesis(genesis));
         let mut db = InMemoryDB::default();
         let mut executor = TestExecutorBuilder::default()

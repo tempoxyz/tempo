@@ -260,6 +260,13 @@ pub trait PrecompileStorageProvider {
     /// activate storage credits early.
     fn set_tip1060_storage_credits(&mut self, enabled: bool);
 
+    /// Returns whether TIP-1060 storage-credit accounting is active.
+    ///
+    /// Implementations that do not run TIP-1060 accounting may keep the `false` default.
+    fn tip1060_storage_credits(&self) -> bool {
+        false
+    }
+
     /// Enables or disables minting new TIP-1060 storage credits for subsequent storage clears.
     ///
     /// This leaves storage-credit accounting active for storage creation charges, redemptions, and

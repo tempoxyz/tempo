@@ -7,6 +7,9 @@
 //!
 //! From T15 (TIP-1171), each full block executes a bounded deposit-queue range and binds it to a
 //! checkpoint or the queue head. Before T15 it binds every entry to the head.
+//!
+//! From T17 (TIP-1126), the queue also carries the actions of token issuers. The zone can't skip an
+//! entry, so one that can't be applied must not fail: it changes nothing and returns its funding.
 
 mod dispatch;
 
@@ -15,13 +18,14 @@ mod tests;
 
 use alloc::vec::Vec;
 
-use alloy_primitives::{Address, B256, FixedBytes, U256};
+use alloy_primitives::{Address, B256, FixedBytes, IntoLogData, U256};
 use alloy_sol_types::{SolCall, SolValue, abi::AbiDecoderConfig};
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::{
-    DecryptionData, Deposit, DepositType, EnabledToken, IZoneInbox, IZoneOutbox,
-    LegacyTempoAdvanced, QueuedDeposit, SymmetricDeposit, SymmetricOpening, TempoAdvanced,
-    VirtualDeposit, WithdrawalBounceBackDeposit, ZoneDepositAddress, ZoneInboxError,
-    ZoneInboxEvent,
+    DecryptionData, Deposit, DepositType, Distribution, EnabledToken, ForcedWithdrawal, IZoneInbox,
+    IZoneOutbox, LegacyTempoAdvanced, QueuedDeposit, SymmetricDeposit, SymmetricOpening,
+    TempoAdvanced, VirtualDeposit, WithdrawalBounceBackDeposit, ZoneDepositAddress, ZoneInboxError,
+    ZoneInboxEvent, ZoneIssuerActionsEvent,
 };
 use tempo_precompiles::{
     PATH_USD_ADDRESS,
@@ -29,6 +33,7 @@ use tempo_precompiles::{
     storage::{Handler, Mapping, Slot, StorageCtx},
     tip20::{ISSUER_ROLE, ITIP20, TIP20Error, TIP20Token},
     tip403_registry::TIP403Registry,
+    zone_issuer_actions::{AppliedDistribution, ZONE_ISSUER_ACTIONS_ADDRESS, ZoneIssuerActions},
 };
 use tempo_precompiles_macros::contract;
 use zone_primitives::{
@@ -47,6 +52,7 @@ use crate::{
     symmetric_deposit,
     tempo_state::TempoState,
     zone_identity::{TransferKind, ZoneIdentity},
+    ztip20::MIRRORED_METADATA_SLOTS,
 };
 
 /// ABI selector for the block-opening `advanceTempo` system call.
@@ -92,9 +98,15 @@ impl ZoneInbox {
             return Err(ZoneInboxError::only_sequencer().into());
         }
 
+        // +T17: Nobody pays for this call, and the protocol fixes how much of the queue it processes.
+        // With TIP-1060 credits, a full range could need more gas than the call gets.
+        if StorageCtx.spec().is_t17() {
+            self.storage.set_tip1060_storage_credits(false);
+        }
+
         let deposit_count = u64::try_from(call.deposits.len())
             .map_err(|_| TempoPrecompileError::under_overflow())?;
-        let deposits = decode_deposits(call.deposits, StorageCtx.spec().is_t15())?;
+        let deposits = decode_deposits(call.deposits, StorageCtx.spec())?;
 
         let mut tempo_state = TempoState::new();
 
@@ -171,8 +183,14 @@ impl ZoneInbox {
         let mut symmetric_openings = call.symmetricOpenings.into_iter();
         let mut outbox = ZoneOutbox::new();
         let zone_id = crate::address_registry::zone_id(portal);
+        // +T17: The portal and the zone name an issuer action by its number in the queue.
+        let first_id = if StorageCtx.spec().is_t17() {
+            self.processed_deposit_number.read()?.saturating_add(1)
+        } else {
+            0
+        };
 
-        for queued in deposits {
+        for (queued, id) in deposits.into_iter().zip(first_id..) {
             current_hash = queued.hash_with_tail(current_hash)?;
 
             match queued {
@@ -224,6 +242,12 @@ impl ZoneInbox {
                         opening,
                         identity_enforced,
                     )
+                }
+                DecodedQueuedDeposit::Distribution(distribution) => {
+                    self.process_distribution(&mut outbox, id, distribution)
+                }
+                DecodedQueuedDeposit::ForcedWithdrawal(withdrawal) => {
+                    self.process_forced_withdrawal(&mut outbox, id, withdrawal)
                 }
             }?;
         }
@@ -329,6 +353,14 @@ impl ZoneInbox {
             // TIP-403 registry, we cache the L1 value beforehand.
             let mut policy_registry = TIP403Registry::new();
             let l1_policy = policy_registry.token_transfer_policies[enabled.token].read()?;
+            // +T17: The same for the token's metadata. Its name and symbol on Tempo may no longer be
+            // the ones it was enabled with.
+            let mut l1_metadata = Vec::new();
+            if self.storage.spec().is_t17() {
+                for slot in MIRRORED_METADATA_SLOTS {
+                    l1_metadata.push((slot, self.storage.sload(enabled.token, slot)?));
+                }
+            }
 
             let mut token = TIP20Token::from_address(enabled.token)?;
             token.initialize(
@@ -342,6 +374,9 @@ impl ZoneInbox {
             token.grant_role_internal(ZONE_INBOX_ADDRESS, ISSUER_ROLE)?;
             token.grant_role_internal(ZONE_OUTBOX_ADDRESS, ISSUER_ROLE)?;
             policy_registry.token_transfer_policies[enabled.token].write(l1_policy)?;
+            for (slot, value) in l1_metadata {
+                self.storage.sstore(enabled.token, slot, value)?;
+            }
 
             self.emit_event(enabled.enabled_event())?;
         }
@@ -662,6 +697,103 @@ impl ZoneInbox {
         Ok(())
     }
 
+    /// +T17 (TIP-1126): Pays everybody who holds an asset at this point of the queue, or cancels the
+    /// asset, and sends the funding that isn't needed back to the issuer.
+    fn process_distribution(
+        &mut self,
+        outbox: &mut ZoneOutbox,
+        id: u64,
+        distribution: Distribution,
+    ) -> ZoneResult<()> {
+        let applied = catch_revert(ZoneIssuerActions::new().apply_distribution(&distribution))?
+            .unwrap_or(AppliedDistribution {
+                rate: distribution.rate,
+                ..Default::default()
+            });
+        let Distribution {
+            asset,
+            payoutToken: payout_token,
+            funding,
+            refundRecipient: to,
+            ..
+        } = distribution;
+        let refund = funding.saturating_sub(applied.kept);
+        outbox.enqueue_issuer_payout(payout_token, to, refund, id)?;
+        outbox.enqueue_issuer_payout(asset, to, applied.returned, id)?;
+        self.emit_issuer_action(ZoneIssuerActionsEvent::distribution_applied(
+            U256::from(id),
+            asset,
+            payout_token,
+            applied.rate,
+            applied.supply_at_record,
+            refund,
+        ))
+    }
+
+    /// +T17 (TIP-1126): Pays an account what it is owed for an asset, and then sends up to the
+    /// requested amount of the asset to the issuer's recipient on Tempo.
+    fn process_forced_withdrawal(
+        &mut self,
+        outbox: &mut ZoneOutbox,
+        id: u64,
+        withdrawal: ForcedWithdrawal,
+    ) -> ZoneResult<()> {
+        let ForcedWithdrawal {
+            asset,
+            account,
+            amount,
+            to,
+        } = withdrawal;
+        // What the ledger holds belongs to other accounts.
+        let debited = if account == ZONE_ISSUER_ACTIONS_ADDRESS {
+            U256::ZERO
+        } else {
+            self.force_debit(asset, account, amount)?
+        };
+        outbox.enqueue_issuer_payout(asset, to, debited, id)?;
+        self.emit_issuer_action(ZoneIssuerActionsEvent::forced_withdrawal_applied(
+            account,
+            asset,
+            U256::from(id),
+            debited,
+        ))
+    }
+
+    /// Takes up to `amount` of `asset` from what `account` holds, then from the refunds it has not
+    /// claimed, and returns how much that was. Pays the account's unclaimed payouts first, so that
+    /// the issuers of those tokens can reach them too.
+    fn force_debit(&mut self, asset: Address, account: Address, amount: U256) -> ZoneResult<U256> {
+        let mut ledger = ZoneIssuerActions::new();
+        // What can't be paid stays claimable.
+        catch_revert(ledger.claim(account, asset, true))?;
+        // The supply of a cancelled asset already went back to the issuer. Refunds can still be
+        // claimed, and then go to their owner on Tempo.
+        if ledger.is_asset_cancelled(asset)? {
+            return Ok(U256::ZERO);
+        }
+
+        let burned = catch_revert(
+            TIP20Token::from_address(asset)
+                .and_then(|mut token| token.zone_forced_burn(account, amount)),
+        )?
+        .unwrap_or_default();
+
+        let refund = &mut self.withdrawal_bounce_backs[asset][account];
+        let parked = refund.read()?;
+        let taken = parked.min((amount - burned).saturating_to());
+        if taken != 0 {
+            refund.write(parked - taken)?;
+        }
+        Ok(burned + U256::from(taken))
+    }
+
+    /// Emits an event of the TIP-1126 ledger about a queue entry.
+    fn emit_issuer_action(&mut self, event: ZoneIssuerActionsEvent) -> ZoneResult<()> {
+        self.storage
+            .emit_event(ZONE_ISSUER_ACTIONS_ADDRESS, event.into_log_data())
+            .map_err(Into::into)
+    }
+
     /// Mint with Solidity `try/catch` semantics: ordinary reverts are caught while fatal and
     /// out-of-gas failures abort the outer Inbox call.
     fn try_mint(&mut self, token: Address, to: Address, amount: u128) -> ZoneResult<bool> {
@@ -676,11 +808,7 @@ impl ZoneInbox {
         amount: u128,
         memo: Option<B256>,
     ) -> ZoneResult<bool> {
-        match self.mint(token, to, amount, memo) {
-            Ok(()) => Ok(true),
-            Err(err) if err.is_system_error() => Err(err.into()),
-            Err(_) => Ok(false),
-        }
+        Ok(catch_revert(self.mint(token, to, amount, memo))?.is_some())
     }
 
     /// Mints bridged `amount` of `token` to `to`, with `mintWithMemo` when `memo` is given,
@@ -723,8 +851,18 @@ impl ZoneInbox {
         if self.storage.spec().is_t13() && amount == 0 {
             return Err(ZoneInboxError::no_refund().into());
         }
-        // +T15: Revert with mint's own error, such as `ContractPaused` for a token paused on L1.
-        if self.storage.spec().is_t15() {
+        // +T17: A cancelled token can't be minted, so the refund goes to its owner on Tempo.
+        if self.storage.spec().is_t17() && ZoneIssuerActions::new().is_asset_cancelled(token)? {
+            ZoneOutbox::new().enqueue_deposit_bounce_back(
+                ZONE_INBOX_ADDRESS,
+                IZoneOutbox::enqueueDepositBounceBackCall {
+                    token,
+                    amount,
+                    tempoRefundRecipient: caller,
+                },
+            )?;
+        } else if self.storage.spec().is_t15() {
+            // +T15: Revert with mint's own error, such as `ContractPaused` for a token paused on L1.
             self.mint(token, caller, amount, None)?;
         } else if !self.try_mint(token, caller, amount)? {
             return Err(TempoPrecompileError::from(TIP20Error::policy_forbids()).into());
@@ -805,6 +943,10 @@ enum DecodedQueuedDeposit {
     /// TIP-1196 deposit, opened by the sequencer. The queue entry's `rejected` flag is ignored:
     /// an unopened opening already bounces it.
     Symmetric(SymmetricDeposit),
+    /// TIP-1126 payout to the holders of an asset. The sequencer can't reject it.
+    Distribution(Distribution),
+    /// TIP-1126 withdrawal by an asset's issuer. The sequencer can't reject it.
+    ForcedWithdrawal(ForcedWithdrawal),
 }
 
 impl DecodedQueuedDeposit {
@@ -815,7 +957,10 @@ impl DecodedQueuedDeposit {
             Self::Deposit(_) | Self::Symmetric(_) => true,
             // A rejected virtual deposit is refunded without being resolved.
             Self::ZoneVirtual { rejected, .. } => !rejected,
-            Self::WithdrawalBounceBack(_) => false,
+            // An issuer's rights over its token don't depend on the zone's organisations.
+            Self::WithdrawalBounceBack(_) | Self::Distribution(_) | Self::ForcedWithdrawal(_) => {
+                false
+            }
         }
     }
 
@@ -833,15 +978,32 @@ impl DecodedQueuedDeposit {
             Self::Symmetric(deposit) => {
                 (DepositType::SymmetricDeposit, deposit.clone(), tail).abi_encode_params()
             }
+            Self::Distribution(distribution) => {
+                (DepositType::Distribution, distribution.clone(), tail).abi_encode_params()
+            }
+            Self::ForcedWithdrawal(withdrawal) => {
+                (DepositType::ForcedWithdrawal, withdrawal.clone(), tail).abi_encode_params()
+            }
         };
         StorageCtx::default().keccak256(&encoded)
     }
 }
 
-/// Decodes queued deposits. Zone virtual and symmetric deposits only exist from T15.
+/// Runs with Solidity `try/catch` semantics: an ordinary revert gives `None`, while fatal and
+/// out-of-gas failures abort the outer Inbox call.
+fn catch_revert<T>(result: tempo_precompiles::Result<T>) -> ZoneResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.is_system_error() => Err(err.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Decodes queued deposits. Zone virtual and symmetric deposits only exist from T15, and issuer
+/// actions from T17.
 fn decode_deposits(
     deposits: Vec<QueuedDeposit>,
-    t15: bool,
+    spec: TempoHardfork,
 ) -> ZoneResult<Vec<DecodedQueuedDeposit>> {
     // Nested deposits must match their canonical L1 event encoding on every hardfork.
     let config = AbiDecoderConfig::new().strict(true);
@@ -859,13 +1021,21 @@ fn decode_deposits(
                     Deposit::abi_decode_with_config(&queued.depositData, config)
                         .map(DecodedQueuedDeposit::Deposit)
                 }
-                DepositType::ZoneVirtual if t15 => {
+                DepositType::ZoneVirtual if spec.is_t15() => {
                     VirtualDeposit::abi_decode_with_config(&queued.depositData, config)
                         .map(|deposit| DecodedQueuedDeposit::ZoneVirtual { deposit, rejected })
                 }
-                DepositType::SymmetricDeposit if t15 => {
+                DepositType::SymmetricDeposit if spec.is_t15() => {
                     SymmetricDeposit::abi_decode_with_config(&queued.depositData, config)
                         .map(DecodedQueuedDeposit::Symmetric)
+                }
+                DepositType::Distribution if spec.is_t17() => {
+                    Distribution::abi_decode_with_config(&queued.depositData, config)
+                        .map(DecodedQueuedDeposit::Distribution)
+                }
+                DepositType::ForcedWithdrawal if spec.is_t17() => {
+                    ForcedWithdrawal::abi_decode_with_config(&queued.depositData, config)
+                        .map(DecodedQueuedDeposit::ForcedWithdrawal)
                 }
                 _ => return Err(ZonePrecompileError::MalformedCalldata),
             }

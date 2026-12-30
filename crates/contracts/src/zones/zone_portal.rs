@@ -296,6 +296,31 @@ crate::sol! {
             uint64 activationTempoBlock
         );
 
+        /// TIP-1126: a payout to the zone's holders of `asset` was queued. `id` is its deposit number.
+        event DistributionQueued(
+            uint256 indexed id,
+            address indexed asset,
+            address indexed payoutToken,
+            address distributor,
+            uint256 rate,
+            uint256 funding,
+            bool cancelAsset,
+            address refundRecipient
+        );
+        /// TIP-1126: an issuer withdrawal from `account` was queued. `id` is its deposit number.
+        event ForcedWithdrawalQueued(
+            uint256 indexed id,
+            address indexed asset,
+            address indexed account,
+            uint256 amount,
+            address to
+        );
+        /// TIP-1126: part or all of the zone's payout for entry `id` was sent to `to` or, when `paid`
+        /// is false, failed and was recorded for `claimIssuerPayout`. The amounts of one `id` and
+        /// `token` add up to the whole payout.
+        event IssuerPayout(uint256 indexed id, address indexed token, address indexed to, uint128 amount, bool paid);
+        event IssuerPayoutClaimed(address indexed token, address indexed to, uint128 amount);
+
         // -- Errors --
 
         error NotSequencer();
@@ -350,6 +375,9 @@ crate::sol! {
         error ActiveLeaderRemoved();
         error LeaderAlreadyUpdatedThisBlock();
         error StaleLeadershipEpoch(uint64 expected, uint64 actual);
+        error InvalidDistribution();
+        error TooManyPayoutTokens();
+        error AssetCancelled();
 
         // -- View functions --
 
@@ -542,6 +570,26 @@ crate::sol! {
         function encryptionKeyAtBlock(uint64 tempoBlockNumber)
             external view returns (bytes32 x, uint8 yParity, uint256 keyIndex);
         function claimRefund(address token) external returns (uint128 amount);
+
+        // -- TIP-1126 issuer actions. Active from T17. --
+
+        /// Pays the zone's holders of `asset` `rate` of `payoutToken` per unit, scaled by 1e18.
+        /// Requires `CORPORATE_ACTION_ROLE` on `asset`, and `BURN_AT_ROLE` to cancel it.
+        function distribute(
+            address asset,
+            address payoutToken,
+            uint256 rate,
+            bool cancelAsset,
+            address refundRecipient
+        ) external returns (uint256 id);
+        /// Credits `account` with its unclaimed distributions on `asset`, then moves up to `amount`
+        /// of its zone balance to `to` on Tempo. Requires `FORCED_TRANSFER_ROLE` on `asset`.
+        function forceWithdraw(address asset, address account, uint256 amount, address to) external returns (uint256 id);
+        function isAssetCancelled(address asset) external view returns (bool);
+        /// Pays what the portal owes `to` in `token` after a payout's transfer failed. Anyone may
+        /// call it; the money only ever goes to `to`.
+        function claimIssuerPayout(address token, address to) external returns (uint128 amount);
+        function issuerPayouts(address token, address to) external view returns (uint128 amount);
     }
 
     /// Proof-agnostic Zone verifier ABI retained by TIP-1098.

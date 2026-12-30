@@ -29,6 +29,9 @@ mod activity_event {
     pub(super) const PORTAL_DEPOSIT_BOUNCE_BACK_PENDING: &str =
         "portal_deposit_bounce_back_pending";
     pub(super) const PORTAL_REFUND_ACCOUNTED: &str = "portal_refund_accounted";
+    pub(super) const PORTAL_DISTRIBUTION_ACCOUNTED: &str = "portal_distribution_accounted";
+    pub(super) const PORTAL_ISSUER_PAYOUT_PROCESSED: &str = "portal_issuer_payout_processed";
+    pub(super) const PORTAL_ISSUER_PAYOUT_PENDING: &str = "portal_issuer_payout_pending";
     pub(super) const ZONE_DEPOSIT_MINTED: &str = "zone_deposit_minted";
     pub(super) const ZONE_DEPOSIT_FAILED: &str = "zone_deposit_failed";
     pub(super) const ZONE_DEPOSIT_BOUNCE_BACK_REQUESTED: &str =
@@ -39,6 +42,9 @@ mod activity_event {
     pub(super) const ZONE_WITHDRAWAL_BOUNCE_BACK_PENDING: &str =
         "zone_withdrawal_bounce_back_pending";
     pub(super) const ZONE_REFUND_MINTED: &str = "zone_refund_minted";
+    pub(super) const ZONE_REFUND_WITHDRAWN: &str = "zone_refund_withdrawn";
+    pub(super) const ZONE_DISTRIBUTION_APPLIED: &str = "zone_distribution_applied";
+    pub(super) const ZONE_FORCED_WITHDRAWAL_APPLIED: &str = "zone_forced_withdrawal_applied";
 }
 
 /// Protocol source of an activity within a verified Zone block.
@@ -215,6 +221,15 @@ fn log_tempo_event(event: &L1PortalEvent, context: &ActivityContext) {
         L1PortalEvent::RefundClaimed { .. } => {
             activity_log!(context, activity_event::PORTAL_REFUND_ACCOUNTED,)
         }
+        L1PortalEvent::DistributionQueued { .. } => {
+            activity_log!(context, activity_event::PORTAL_DISTRIBUTION_ACCOUNTED,)
+        }
+        L1PortalEvent::IssuerPayout { paid: true, .. } => {
+            activity_log!(context, activity_event::PORTAL_ISSUER_PAYOUT_PROCESSED,)
+        }
+        L1PortalEvent::IssuerPayout { paid: false, .. } => {
+            activity_log!(context, activity_event::PORTAL_ISSUER_PAYOUT_PENDING,)
+        }
     }
 }
 
@@ -246,6 +261,15 @@ fn log_zone_action(action: &L2BridgeAction, context: &ActivityContext) {
         } => activity_log!(context, activity_event::ZONE_WITHDRAWAL_BOUNCE_BACK_PENDING,),
         L2BridgeAction::RefundClaimed { .. } => {
             activity_log!(context, activity_event::ZONE_REFUND_MINTED,)
+        }
+        L2BridgeAction::RefundWithdrawn { .. } => {
+            activity_log!(context, activity_event::ZONE_REFUND_WITHDRAWN,)
+        }
+        L2BridgeAction::DistributionApplied { .. } => {
+            activity_log!(context, activity_event::ZONE_DISTRIBUTION_APPLIED,)
+        }
+        L2BridgeAction::ForcedWithdrawalApplied { .. } => {
+            activity_log!(context, activity_event::ZONE_FORCED_WITHDRAWAL_APPLIED,)
         }
     }
 }

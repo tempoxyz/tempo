@@ -24,9 +24,9 @@ five aggregate liability buckets per token:
 | Bucket | Meaning |
 | --- | --- |
 | `account_total` | Sum of circulating Zone account entitlements |
-| `pending_deposits` | Custody received on Tempo but not resolved on the Zone |
+| `pending_deposits` | Deposits and distribution funding on their way to the Zone, or sent back by the Zone and not paid on Tempo yet |
 | `pending_withdrawals` | Burned on the Zone but not resolved on Tempo |
-| `pending_tempo_refunds` | Deposit refunds parked on Tempo |
+| `pending_tempo_refunds` | Deposit refunds and issuer payouts parked on Tempo |
 | `pending_zone_refunds` | Withdrawal bounce-backs returning to or parked on the Zone |
 
 Protocol activity moves value between these buckets:
@@ -42,6 +42,18 @@ Protocol activity moves value between these buckets:
 | Zone withdrawal bounce-back | Move value from pending withdrawals to Zone refunds |
 | Tempo refund claim | Settle the Tempo refund through a Portal transfer |
 | Zone refund claim | Credit the Zone recipient and settle the Zone refund |
+| Tempo distribution | Increase pending deposits of the payout token by its funding |
+| Zone distribution | Credit the ledger with what the holders earned; decrease pending deposits. Unused funding stays there until Tempo pays it |
+| Zone distribution that cancels its asset | Clear every account of the asset; increase its pending deposits by the supply |
+| Zone forced withdrawal | Debit the account; settle the Zone refunds it took; increase pending deposits by both |
+| Zone refund claim of a cancelled asset | Move value from Zone refunds to pending deposits |
+| Tempo issuer payout | Decrease pending deposits; increase Tempo refunds by what is parked |
+| Tempo issuer payout claim | Settle the parked payout through a Portal transfer |
+
+A deposit that fails on the Zone stays in pending deposits, because the Portal
+still has to return it. What the Zone sends back for a TIP-1126 issuer action
+shares that bucket: it leaves the Zone the same way and was never debited from a
+withdrawing account.
 
 ## Block verification
 
@@ -80,6 +92,11 @@ Zone balance(token, account) == ghost balance(token, account)
 Untouched accounts remain in the durable ghost ledger but are not reread every
 block.
 
+A distribution can cancel its asset. The token then keeps the raw balances of
+the holders, which their unclaimed payouts are computed from, but its supply is
+zero. The checker counts every balance of such an asset as zero, as the token's
+own `balanceOf` does.
+
 ### Token supply
 
 Every enabled token is checked every block:
@@ -113,13 +130,16 @@ also validates relationships between independent protocol evidence, including:
 - Processed deposit outcomes and their exact TIP-20 mints.
 - User withdrawal principal and fees and their exact receipt-local TIP-20
   debits and burns.
+- The outcome of every TIP-1126 issuer action, the mint or burn it explains, and
+  the withdrawals that carry its payouts to Tempo.
 
 The checker does not independently compare L1 and L2 token-enablement calldata
 or validate token metadata and Inbox/Outbox issuer roles. Those properties are
 outside this accounting model.
 
-It also does not correlate individual L1 deposits with L2 outcomes by deposit
-hash or authenticate cross-layer withdrawal batch identity. Batch events are
+It also does not correlate individual L1 deposits or issuer actions with L2
+outcomes by deposit hash or number, or authenticate cross-layer withdrawal batch
+identity. Batch events are
 strictly decoded but do not enter ghost state. Genesis bridge cursors are used
 only to establish the empty bootstrap baseline.
 
@@ -127,6 +147,15 @@ For a sender-paid withdrawal, the sender's debit and burn must equal principal
 plus fee. Sponsored withdrawals must instead contain an exact principal debit
 from the sender and a separate exact fee debit from a nonzero payer. Deposit
 bounce-backs are exempt because they do not debit a Zone user.
+
+The outcome of an issuer action must directly follow everything the action did.
+A distribution mints `ceil(rate * supplyAtRecord / 1e18)` of the payout token to
+the ledger and requests one withdrawal for the unused funding and one for the
+supply of a cancelled asset. A forced withdrawal burns at most the debited amount
+from the account and requests one withdrawal for all of it. What it did not burn
+came from the account's parked refunds. These withdrawals name the action's
+number in their memo, and one that no outcome explains fails authentication.
+
 Any other TIP-20 burn or transfer to the zero address, including one in a
 failed receipt, fails authentication.
 

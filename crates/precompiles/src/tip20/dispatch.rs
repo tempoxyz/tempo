@@ -3,7 +3,7 @@
 use crate::{
     Precompile, charge_input_cost, dispatch, mutate,
     storage::ContractStorage,
-    tip20::{ITIP20, TIP20Token},
+    tip20::{CORPORATE_ACTION_ROLE, FORCED_TRANSFER_ROLE, FREEZE_ROLE, ITIP20, TIP20Token},
     view,
 };
 use alloy::primitives::Address;
@@ -96,7 +96,61 @@ impl Precompile for TIP20Token {
                     #[schedule(since = T2)]
                     nonces(call) => view(call, |c| self.nonces(c)),
                     #[schedule(since = T2)]
-                    DOMAIN_SEPARATOR(call) => view(call, |_| self.domain_separator())
+                    DOMAIN_SEPARATOR(call) => view(call, |_| self.domain_separator()),
+
+                    // TIP-1126 asset token extensions
+                    #[schedule(since = T17)]
+                    forcedTransfer(call) => mutate(call, msg_sender, |sender, c| self.forced_transfer(sender, c)),
+                    #[schedule(since = T17)]
+                    setFrozenTokens(call) => mutate(call, msg_sender, |sender, c| self.set_frozen_tokens(sender, c)),
+                    #[schedule(since = T17)]
+                    getFrozenTokens(call) => view(call, |c| self.get_frozen_tokens(c)),
+                    #[schedule(since = T17)]
+                    canSend(call) => view(call, |c| self.can_send(c)),
+                    #[schedule(since = T17)]
+                    canReceive(call) => view(call, |c| self.can_receive(c)),
+                    #[schedule(since = T17)]
+                    canTransfer(call) => view(call, |c| self.can_transfer(c)),
+                    #[schedule(since = T17)]
+                    uiMultiplier(call) => view(call, |_| self.ui_multiplier()),
+                    #[schedule(since = T17)]
+                    newUIMultiplier(call) => view(call, |_| self.new_ui_multiplier()),
+                    #[schedule(since = T17)]
+                    effectiveAt(call) => view(call, |_| self.effective_at()),
+                    #[schedule(since = T17)]
+                    toUIAmount(call) => view(call, |c| self.to_ui_amount(c.rawAmount)),
+                    #[schedule(since = T17)]
+                    fromUIAmount(call) => view(call, |c| self.from_ui_amount(c.uiAmount)),
+                    #[schedule(since = T17)]
+                    balanceOfUI(call) => view(call, |c| self.balance_of_ui(c)),
+                    #[schedule(since = T17)]
+                    totalSupplyUI(call) => view(call, |_| self.total_supply_ui()),
+                    #[schedule(since = T17)]
+                    setUIMultiplier(call) => mutate(call, msg_sender, |sender, c| self.set_ui_multiplier(sender, c)),
+                    #[schedule(since = T17)]
+                    cancelUIMultiplierUpdate(call) => mutate(call, msg_sender, |sender, _| {
+                        self.cancel_ui_multiplier_update(sender)
+                    }),
+                    #[schedule(since = T17)]
+                    setName(call) => mutate(call, msg_sender, |sender, c| self.set_name(sender, c)),
+                    #[schedule(since = T17)]
+                    setSymbol(call) => mutate(call, msg_sender, |sender, c| self.set_symbol(sender, c)),
+                    #[schedule(since = T17)]
+                    contractURI(call) => view(call, |_| self.contract_uri()),
+                    #[schedule(since = T17)]
+                    setContractURI(call) => mutate(call, msg_sender, |sender, c| self.set_contract_uri(sender, c)),
+                    #[schedule(since = T17)]
+                    extraMetadata(call) => view(call, |c| self.extra_metadata(c)),
+                    #[schedule(since = T17)]
+                    setExtraMetadata(call) => mutate(call, msg_sender, |sender, c| self.set_extra_metadata(sender, c)),
+                    #[schedule(since = T17)]
+                    supportsInterface(call) => view(call, |c| Ok(Self::supports_interface(c))),
+                    #[schedule(since = T17)]
+                    FREEZE_ROLE(call) => view(call, |_| Ok(FREEZE_ROLE)),
+                    #[schedule(since = T17)]
+                    FORCED_TRANSFER_ROLE(call) => view(call, |_| Ok(FORCED_TRANSFER_ROLE)),
+                    #[schedule(since = T17)]
+                    CORPORATE_ACTION_ROLE(call) => view(call, |_| Ok(CORPORATE_ACTION_ROLE))
                 }
 
                 IRolesAuth::IRolesAuthCalls {
@@ -123,9 +177,10 @@ mod tests {
             setup_storage, with_storage,
         },
         tip20::{ISSUER_ROLE, PAUSE_ROLE, UNPAUSE_ROLE},
+        tip403_registry::ALLOW_ALL_POLICY_ID,
     };
     use alloy::{
-        primitives::{B256, Bytes, U256, address},
+        primitives::{B256, Bytes, U256, address, fixed_bytes},
         sol_types::{SolCall, SolError, SolInterface, SolValue},
     };
     use tempo_chainspec::hardfork::TempoHardfork;
@@ -134,6 +189,7 @@ mod tests {
         ITIP20::ITIP20Calls,
         RolesAuthError, TIP20Error, UnknownFunctionSelector,
     };
+    use tempo_primitives::test_utils::actors;
 
     #[test]
     fn test_function_selector_dispatch() -> eyre::Result<()> {
@@ -606,8 +662,8 @@ mod tests {
 
     #[test]
     fn tip20_test_selector_coverage() -> eyre::Result<()> {
-        // Use T12 so the TIP-1006 selectors are active too.
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T12);
+        // Use T17 so the TIP-1006 and TIP-1126 selectors are active too.
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T17);
         let admin = Address::random();
 
         StorageCtx::enter(&mut storage, || {
@@ -720,6 +776,266 @@ mod tests {
             let result = token.call(&ds_calldata, admin);
             assert!(UnknownFunctionSelector::abi_decode(revert_bytes(&result)).is_ok());
 
+            Ok(())
+        })
+    }
+
+    /// T17 adds exactly the functions of TIP-1126. Before it, they are unknown whatever their
+    /// arguments look like.
+    #[test]
+    fn tip1126_functions_are_unknown_before_t17() -> eyre::Result<()> {
+        with_storage(TempoHardfork::T16, || {
+            let mut token = TIP20Setup::create("Test", "TST", Address::random()).apply()?;
+            let mut unknown: Vec<_> = check_selector_coverage(
+                &mut token,
+                ITIP20Calls::SELECTORS,
+                "ITIP20",
+                ITIP20Calls::name_by_selector,
+            )
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+            unknown.sort_unstable();
+            assert_eq!(
+                unknown,
+                [
+                    "CORPORATE_ACTION_ROLE",
+                    "FORCED_TRANSFER_ROLE",
+                    "FREEZE_ROLE",
+                    "balanceOfUI",
+                    "canReceive",
+                    "canSend",
+                    "canTransfer",
+                    "cancelUIMultiplierUpdate",
+                    "contractURI",
+                    "effectiveAt",
+                    "extraMetadata",
+                    "forcedTransfer",
+                    "fromUIAmount",
+                    "getFrozenTokens",
+                    "newUIMultiplier",
+                    "setContractURI",
+                    "setExtraMetadata",
+                    "setFrozenTokens",
+                    "setName",
+                    "setSymbol",
+                    "setUIMultiplier",
+                    "supportsInterface",
+                    "toUIAmount",
+                    "totalSupplyUI",
+                    "uiMultiplier",
+                ]
+            );
+            Ok(())
+        })
+    }
+
+    /// Calls the token through its ABI and returns the decoded answer.
+    fn send<C: SolCall>(
+        token: &mut TIP20Token,
+        sender: Address,
+        call: C,
+    ) -> eyre::Result<C::Return> {
+        let output = token.call(&call.abi_encode(), sender)?;
+        Ok(C::abi_decode_returns(output.bytes())?)
+    }
+
+    /// Every function of TIP-1126 reaches its own handler, with the caller where a role is needed.
+    #[test]
+    fn tip1126_functions_answer_through_the_abi() -> eyre::Result<()> {
+        let [admin, freezer, seizer, issuer, holder, recipient] = actors();
+        with_storage(TempoHardfork::T17, || {
+            StorageCtx.set_timestamp(U256::from(1000));
+            let only = |account| {
+                TIP403Setup::whitelist(admin)
+                    .with_members([account])
+                    .apply()
+            };
+            let policy =
+                TIP403Setup::compound(only(holder)?, only(recipient)?, ALLOW_ALL_POLICY_ID);
+            let token = &mut TIP20Setup::create("Test", "TST", admin)
+                .with_role(freezer, FREEZE_ROLE)
+                .with_role(seizer, FORCED_TRANSFER_ROLE)
+                .with_role(issuer, CORPORATE_ACTION_ROLE)
+                .with_mint(holder, U256::from(100))
+                .with_transfer_policy(policy)
+                .apply()?;
+            let units = |amount: u64| U256::from(amount);
+            let times = |n: u64| U256::from(n) * U256::from(10).pow(U256::from(18));
+
+            assert!(send(
+                token,
+                freezer,
+                ITIP20::setFrozenTokensCall {
+                    account: holder,
+                    amount: units(40)
+                }
+            )?);
+            assert!(send(
+                token,
+                seizer,
+                ITIP20::forcedTransferCall {
+                    from: holder,
+                    to: recipient,
+                    amount: units(10)
+                }
+            )?);
+            assert_eq!(
+                send(
+                    token,
+                    holder,
+                    ITIP20::getFrozenTokensCall { account: holder }
+                )?,
+                units(40)
+            );
+            assert_eq!(
+                send(token, holder, ITIP20::balanceOfCall { account: holder })?,
+                units(90)
+            );
+
+            assert!(send(
+                token,
+                holder,
+                ITIP20::canSendCall { account: holder }
+            )?);
+            assert!(!send(
+                token,
+                holder,
+                ITIP20::canSendCall { account: recipient }
+            )?);
+            assert!(!send(
+                token,
+                holder,
+                ITIP20::canReceiveCall { account: holder }
+            )?);
+            assert!(send(
+                token,
+                holder,
+                ITIP20::canReceiveCall { account: recipient }
+            )?);
+            let transfer = |amount| ITIP20::canTransferCall {
+                from: holder,
+                to: recipient,
+                amount,
+            };
+            assert!(send(token, holder, transfer(units(50)))?);
+            assert!(!send(token, holder, transfer(units(51)))?);
+
+            let update = |multiplier, at| ITIP20::setUIMultiplierCall {
+                newMultiplier: multiplier,
+                effectiveAtTimestamp: at,
+            };
+            send(token, issuer, update(times(3), units(1001)))?;
+            assert_eq!(send(token, holder, ITIP20::uiMultiplierCall {})?, times(1));
+            assert_eq!(
+                send(token, holder, ITIP20::newUIMultiplierCall {})?,
+                times(3)
+            );
+            assert_eq!(
+                send(token, holder, ITIP20::effectiveAtCall {})?,
+                units(1001)
+            );
+            StorageCtx.set_timestamp(U256::from(1001));
+            assert_eq!(
+                send(
+                    token,
+                    holder,
+                    ITIP20::toUIAmountCall {
+                        rawAmount: units(5)
+                    }
+                )?,
+                units(15)
+            );
+            assert_eq!(
+                send(
+                    token,
+                    holder,
+                    ITIP20::fromUIAmountCall { uiAmount: units(6) }
+                )?,
+                units(2)
+            );
+            assert_eq!(
+                send(token, holder, ITIP20::balanceOfUICall { account: holder })?,
+                units(270)
+            );
+            assert_eq!(
+                send(token, holder, ITIP20::totalSupplyUICall {})?,
+                units(300)
+            );
+            send(token, issuer, update(times(4), units(1002)))?;
+            send(token, issuer, ITIP20::cancelUIMultiplierUpdateCall {})?;
+            assert_eq!(send(token, holder, ITIP20::effectiveAtCall {})?, U256::ZERO);
+
+            send(
+                token,
+                admin,
+                ITIP20::setNameCall {
+                    newName: "Acme Corp".into(),
+                },
+            )?;
+            send(
+                token,
+                admin,
+                ITIP20::setSymbolCall {
+                    newSymbol: "ACME".into(),
+                },
+            )?;
+            send(
+                token,
+                admin,
+                ITIP20::setContractURICall {
+                    newContractURI: "https://acme.example".into(),
+                },
+            )?;
+            send(
+                token,
+                admin,
+                ITIP20::setExtraMetadataCall {
+                    key: "isin".into(),
+                    newValue: "US0378331005".into(),
+                },
+            )?;
+            assert_eq!(send(token, holder, ITIP20::nameCall {})?, "Acme Corp");
+            assert_eq!(send(token, holder, ITIP20::symbolCall {})?, "ACME");
+            assert_eq!(
+                send(token, holder, ITIP20::contractURICall {})?,
+                "https://acme.example"
+            );
+            assert_eq!(
+                send(
+                    token,
+                    holder,
+                    ITIP20::extraMetadataCall { key: "isin".into() }
+                )?,
+                "US0378331005"
+            );
+
+            assert!(send(
+                token,
+                holder,
+                ITIP20::supportsInterfaceCall {
+                    interfaceId: fixed_bytes!("3edbb4c4")
+                }
+            )?);
+            assert!(!send(
+                token,
+                holder,
+                ITIP20::supportsInterfaceCall {
+                    interfaceId: fixed_bytes!("ffffffff")
+                }
+            )?);
+            assert_eq!(
+                send(token, holder, ITIP20::FREEZE_ROLECall {})?,
+                FREEZE_ROLE
+            );
+            assert_eq!(
+                send(token, holder, ITIP20::FORCED_TRANSFER_ROLECall {})?,
+                FORCED_TRANSFER_ROLE
+            );
+            assert_eq!(
+                send(token, holder, ITIP20::CORPORATE_ACTION_ROLECall {})?,
+                CORPORATE_ACTION_ROLE
+            );
             Ok(())
         })
     }
