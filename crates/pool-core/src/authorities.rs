@@ -1,7 +1,7 @@
 //! Each authority's transactions in a subpool.
 
 #[cfg(verus_keep_ghost)]
-use crate::{lemmas::lemma_prefix_contains, spec::trusted::*, subpool::rank};
+use crate::{lemmas::lemma_prefix_contains, subpool::rank, trusted::*};
 use crate::{spec::*, subpool::Rank};
 use alloy_primitives::{Address, map::FbBuildHasher};
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
@@ -66,12 +66,12 @@ pub broadcast proof fn lemma_fees(tx: PooledTx, base_fee: u64)
 
 impl Fees {
     #[inline]
-    pub fn new<T: PoolTx>(stored: &Stored<T>) -> (fees: Self)
+    pub fn new<T>(stored: &Stored<T>) -> (fees: Self)
         ensures
             fees == self::fees(stored@),
     {
-        let max_fee = stored.tx.max_fee();
-        let max_priority_fee = stored.tx.max_priority_fee();
+        let max_fee = stored.tx.facts.max_fee;
+        let max_priority_fee = stored.tx.facts.max_priority_fee;
         let most = if max_fee < max_priority_fee { max_fee } else { max_priority_fee };
         let tip = if most < u64::MAX as u128 { most as u64 } else { u64::MAX };
         let until = max_fee - tip as u128;

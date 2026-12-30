@@ -6,22 +6,22 @@ use vstd::prelude::*;
 
 verus! {
 
-pub open spec fn keys_of<T: PoolTx>(txs: Seq<Stored<T>>) -> Seq<TxKey> {
+pub open spec fn keys_of<T>(txs: Seq<Stored<T>>) -> Seq<TxKey> {
     txs.map_values(|stored: Stored<T>| stored@.tx.key)
 }
 
-pub open spec fn contents<T: PoolTx>(txs: Seq<Stored<T>>) -> Seq<PooledTx> {
+pub open spec fn contents<T>(txs: Seq<Stored<T>>) -> Seq<PooledTx> {
     txs.map_values(|stored: Stored<T>| stored@)
 }
 
-pub proof fn lemma_contents<T: PoolTx>(txs: &Vec<Stored<T>>)
+pub proof fn lemma_contents<T>(txs: &Vec<Stored<T>>)
     ensures
         txs.deep_view() == contents(txs@),
 {
     assert(txs.deep_view() =~= contents(txs@));
 }
 
-pub proof fn lemma_txs_of<T: PoolTx>(pool: Pool, txs: Seq<Stored<T>>)
+pub proof fn lemma_txs_of<T>(pool: Pool, txs: Seq<Stored<T>>)
     requires
         forall|i: int| 0 <= i < txs.len() ==> pool.has((#[trigger] txs[i])@),
     ensures
@@ -100,7 +100,7 @@ pub proof fn lemma_with_nonce_consistent(pool: Pool, lane: NonceId, next: u64)
 {
 }
 
-pub open spec fn nonces_of<T: PoolTx>(listed: Seq<Stored<T>>) -> Seq<u64> {
+pub open spec fn nonces_of<T>(listed: Seq<Stored<T>>) -> Seq<u64> {
     listed.map_values(|stored: Stored<T>| stored@.tx.key->Lane_1)
 }
 

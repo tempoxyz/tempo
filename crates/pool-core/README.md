@@ -7,21 +7,21 @@ node: it tells the core what it needs of a validated transaction, reads nonces f
 keeps metrics.
 
 To change the pool's rules, change `src/spec/` and make the proof pass again. To review such a
-change, read the diff of `src/spec/`.
+change, read the diff of `src/spec/` and `src/trusted.rs`.
 
 ## Layout
 
-`src/spec/` is the specification, and all there is to review:
+`src/spec/` is the specification. It has no implementation, not one function body:
 
 - `rules.rs`: what the pool is and what each operation does to it. Start here.
 - `examples.rs`: the rules applied to small pools.
 - `properties.rs`: what is proved about the rules.
-- `results.rs`: what the operations return.
-- `interface.rs`: `PoolCore` and `Best`, with the contract of each operation.
-- `trusted.rs`: what Verus takes for granted: that hashing the keys works, and what
-  `BTreeMap::pop_first` does.
+- `results.rs`: what the operations take and return.
+- `interface.rs`: the operations, each with its contract.
 
-The rest is implementation and proof: `pool.rs` and `best.rs` do the operations, `lane.rs`,
+`src/trusted.rs` is what the proof takes for granted. These two are all there is to review.
+
+The rest is implementation and proof: `pool_core.rs` has the types to use, `pool.rs` and `best.rs` do the operations, `lane.rs`,
 `moves.rs`, `subpool.rs`, `authorities.rs` and `index.rs` are the indexes, `lemmas.rs` is proof only.
 
 ## Proved
@@ -53,12 +53,12 @@ About the rules themselves:
 ## Assumed
 
 - Verus, Z3 and vstd's specifications of the standard library.
-- `src/spec/trusted.rs`: `NonceId`, `Address` and `B256` have lawful `Eq` and `Hash`, and alloy's hashers are
+- `src/trusted.rs`: `NonceId`, `Address` and `B256` have lawful `Eq` and `Hash`, and alloy's hashers are
   deterministic. `BTreeMap::pop_first` takes out the entry with the lowest key; vstd has no
-  specification of it.
+  specification of it. `prefetch` changes nothing.
 - `AA2dPool`, which is not verified. It has to:
-  - implement `PoolTx` so that it gives the right hash, storage slot, size, fees, authorities and
-    nonces of a transaction, and the same ones for as long as the transaction is in the pool,
+  - fill in each `Tx` with the right hash, storage slot, size, fees, authorities and nonce, which
+    `pool_tx` does,
   - give a priority fee that is at most the maximum fee,
   - name the lane's account among the authorities of each of its transactions,
   - add a transaction only with a `state_nonce` at least as recent as the last `update`,

@@ -1,10 +1,13 @@
 //! Finds pooled transactions by hash and by the slot of an expiring nonce.
 
-#[cfg(verus_keep_ghost)]
-use crate::spec::trusted::*;
 use crate::spec::*;
+#[cfg(verus_keep_ghost)]
+use crate::trusted::*;
 use alloy_primitives::{B256, map::FbBuildHasher};
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::hash::*;
@@ -13,7 +16,7 @@ verus! {
 
 broadcast use group_hash_axioms;
 
-spec fn with_stored<T: PoolTx>(txs: Map<TxKey, PooledTx>, stored: &Stored<T>) -> Map<TxKey, PooledTx> {
+spec fn with_stored<T>(txs: Map<TxKey, PooledTx>, stored: &Stored<T>) -> Map<TxKey, PooledTx> {
     txs.insert(stored@.tx.key, stored@)
 }
 
@@ -23,16 +26,16 @@ pub struct Index<T> {
     txs: Ghost<Map<TxKey, PooledTx>>,
 }
 
-impl<T: PoolTx> Stored<T> {
+impl<T> Stored<T> {
     pub(crate) fn share(&self) -> (shared: Self)
         ensures
             shared == *self,
     {
-        Stored { tx: self.tx.share(), id: self.id }
+        Stored { tx: self.tx.clone(), id: self.id }
     }
 }
 
-impl<T: PoolTx> View for Index<T> {
+impl<T> View for Index<T> {
     type V = Map<TxKey, PooledTx>;
 
     closed spec fn view(&self) -> Self::V {
@@ -45,7 +48,7 @@ pub open spec fn hashes_unique(txs: Map<TxKey, PooledTx>) -> bool {
         && txs[a].tx.hash == txs[b].tx.hash ==> a == b
 }
 
-impl<T: PoolTx> Index<T> {
+impl<T> Index<T> {
     pub closed spec fn wf(self) -> bool {
         self.is_indexed(None)
     }
@@ -127,8 +130,8 @@ impl<T: PoolTx> Index<T> {
             final(self).wf(),
             final(self)@ == old(self)@.insert(stored@.tx.key, stored@),
     {
-        self.by_hash.insert(stored.tx.hash(), stored.share());
-        if let TxKey::Expiring(id) = stored.tx.key() {
+        self.by_hash.insert(stored.tx.facts.hash, stored.share());
+        if let TxKey::Expiring(id) = stored.tx.facts.key {
             self.expiring.insert(id, stored.share());
         }
         self.txs = Ghost(with_stored(self@, stored));
@@ -137,7 +140,7 @@ impl<T: PoolTx> Index<T> {
     /// Adds an expiring nonce transaction, unless there is one with its hash or slot. Looks up each
     /// only once.
     #[inline(always)]
-    pub fn try_insert_expiring(&mut self, tx: T, slot: B256, id: u64) -> (inserted: Option<Stored<T>>)
+    pub fn try_insert_expiring(&mut self, tx: Arc<PoolTx<T>>, slot: B256, id: u64) -> (inserted: Option<Stored<T>>)
         requires
             old(self).wf(),
             tx@.key == TxKey::Expiring(slot),
@@ -159,7 +162,7 @@ impl<T: PoolTx> Index<T> {
     {
         let ghost by_hash = self.by_hash@;
         let ghost expiring = self.expiring@;
-        let hash_entry = match self.by_hash.entry(tx.hash()) {
+        let hash_entry = match self.by_hash.entry(tx.facts.hash) {
             Entry::Occupied(_) => {
                 proof {
                     assert(by_hash.contains_key(tx@.hash));
@@ -201,8 +204,8 @@ impl<T: PoolTx> Index<T> {
             final(self).wf(),
             final(self)@ == old(self)@.remove(stored@.tx.key),
     {
-        self.by_hash.remove(&stored.tx.hash());
-        if let TxKey::Expiring(id) = stored.tx.key() {
+        self.by_hash.remove(&stored.tx.facts.hash);
+        if let TxKey::Expiring(id) = stored.tx.facts.key {
             self.expiring.remove(&id);
         }
         self.txs = Ghost(self@.remove(stored@.tx.key));
@@ -242,7 +245,7 @@ impl<T: PoolTx> Index<T> {
             final(self).wf(),
             final(self)@ == old(self)@.remove(stored@.tx.key),
     {
-        self.by_hash.remove(&stored.tx.hash());
+        self.by_hash.remove(&stored.tx.facts.hash);
         self.txs = Ghost(self@.remove(stored@.tx.key));
     }
 }

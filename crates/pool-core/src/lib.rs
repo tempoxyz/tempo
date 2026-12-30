@@ -21,21 +21,25 @@ mod lane;
 mod lemmas;
 mod moves;
 mod pool;
+mod pool_core;
 pub mod spec;
 mod subpool;
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+mod trusted;
 
+pub use pool_core::{Best, PoolCore};
 pub use spec::{
-    Added, Best, Change, Limit, Limits, NonceId, PoolCore, PoolTx, Reject, Removed, Stored,
-    SubPoolLimit, TxKey, Updated,
+    Added, BestOperations, Change, Limit, Limits, NonceId, PoolOperations, PoolTx, Reject, Removed,
+    Stored, SubPoolLimit, Tx, TxKey, Updated,
 };
 
-impl<T: PoolTx> std::fmt::Debug for PoolCore<T> {
+impl<T> std::fmt::Debug for PoolCore<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolCore").finish_non_exhaustive()
     }
 }
 
-impl<T: PoolTx> std::fmt::Debug for Best<T> {
+impl<T> std::fmt::Debug for Best<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Best").finish_non_exhaustive()
     }

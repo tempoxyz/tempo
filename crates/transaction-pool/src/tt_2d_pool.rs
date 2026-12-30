@@ -2,7 +2,7 @@
 /// chain.
 use crate::{metrics::AA2dPoolMetrics, transaction::TempoPooledTransaction};
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, B256, TxHash, U256, map::AddressMap};
+use alloy_primitives::{Address, TxHash, U256, map::AddressMap};
 use reth_primitives_traits::{InMemorySize, transaction::error::InvalidTransactionError};
 use reth_tracing::tracing::trace;
 use reth_transaction_pool::{
@@ -14,14 +14,15 @@ use reth_transaction_pool::{
 use reth_trie_common::bundle_state::BundleAccount;
 use std::sync::Arc;
 use tempo_pool_core::{
-    Best, Change, Limit, Limits, NonceId, PoolCore, PoolTx, Reject,
-    SubPoolLimit as CoreSubPoolLimit, TxKey,
+    Best, BestOperations, Change, Limit, Limits, NonceId, PoolCore, PoolOperations, PoolTx, Reject,
+    SubPoolLimit as CoreSubPoolLimit, Tx, TxKey,
 };
 use tempo_precompiles::{NONCE_PRECOMPILE_ADDRESS, nonce::NonceManager};
 use tokio::sync::broadcast;
 
 type ValidTx = Arc<ValidPoolTransaction<TempoPooledTransaction>>;
-type Stored = tempo_pool_core::Stored<PoolTxRef>;
+type Stored = tempo_pool_core::Stored<ValidTx>;
+type Updated = tempo_pool_core::Updated<ValidTx>;
 type StateUpdateResult = (Vec<ValidTx>, Vec<ValidTx>, Vec<ValidTx>);
 
 /// A sub-pool that keeps track of 2D nonce transactions.
@@ -38,7 +39,7 @@ type StateUpdateResult = (Vec<ValidTx>, Vec<ValidTx>, Vec<ValidTx>);
 #[derive(Debug)]
 pub struct AA2dPool {
     /// Holds the transactions and decides which are pending, evicted, rejected or next in a block.
-    core: PoolCore<PoolTxRef>,
+    core: PoolCore<ValidTx>,
     /// Metrics for tracking pool statistics
     metrics: AA2dPoolMetrics,
     /// Used to broadcast new pending transactions to active [`BestAA2dTransactions`] iterators.
@@ -71,10 +72,10 @@ impl AA2dPool {
         }
         for stored in txs {
             // It can be evicted right after it became pending.
-            if !self.core.is_pending(&stored.tx.key()) {
+            if !self.core.is_pending(&stored.tx.facts.key) {
                 continue;
             }
-            let lane_nonce = match stored.tx.key() {
+            let lane_nonce = match stored.tx.facts.key {
                 TxKey::Lane(id, _) => self.core.next_nonce(&id).unwrap_or_default(),
                 TxKey::Expiring(_) => 0,
             };
@@ -101,7 +102,7 @@ impl AA2dPool {
         self.core.set_base_fee(base_fee);
     }
 
-    /// Entrypoint for adding a transaction.
+    /// Entrypoint for adding a transaction, which [`pool_tx`] prepares.
     ///
     /// `on_chain_nonce` is expected to be the nonce of the sender at the time of validation.
     /// If transaction is using 2D nonces, this is expected to be the nonce corresponding
@@ -111,12 +112,12 @@ impl AA2dPool {
     /// removed is rejected instead, and the pool stays as it was.
     pub(crate) fn add(
         &mut self,
-        transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
+        tx: Arc<PoolTx<ValidTx>>,
         on_chain_nonce: u64,
     ) -> PoolResult<(AddedTransaction<TempoPooledTransaction>, Vec<ValidTx>)> {
-        let tx = PoolTxRef(transaction.clone());
+        let transaction = tx.tx.clone();
         let is_new_key = transaction.transaction.is_aa_2d()
-            && matches!(tx.key(), TxKey::Lane(id, _) if self.core.next_nonce(&id).is_none());
+            && matches!(tx.facts.key, TxKey::Lane(id, _) if self.core.next_nonce(&id).is_none());
         let result = self.core.add(tx, on_chain_nonce);
         if is_new_key && result.is_ok() {
             self.metrics.inc_nonce_key_count(1);
@@ -124,7 +125,7 @@ impl AA2dPool {
         let added = result.map_err(|reject| rejection(&transaction, on_chain_nonce, reject))?;
 
         let replaced = added.replaced.as_ref().map(|tx| transaction_of(tx).clone());
-        let discarded: Vec<_> = added.evicted.into_iter().map(|tx| tx.tx.0).collect();
+        let discarded = into_transactions(added.evicted);
 
         trace!(target: "txpool", hash = %transaction.hash(), pending = added.pending, "Added transaction");
         self.metrics.inc_inserted();
@@ -216,7 +217,7 @@ impl AA2dPool {
         self.core
             .lane_from(&AASequenceId::new(address, nonce_key).into(), 0)
             .into_iter()
-            .take_while(|stored| self.core.is_pending(&stored.tx.key()))
+            .take_while(|stored| self.core.is_pending(&stored.tx.facts.key))
             .map(|stored| transaction_of(stored).clone())
     }
 
@@ -382,8 +383,8 @@ impl AA2dPool {
             self.metrics.inc_removed(removed.evicted.len());
         }
         (
-            transactions_of(&removed.removed).collect(),
-            transactions_of(&removed.evicted).collect(),
+            into_transactions(removed.removed),
+            into_transactions(removed.evicted),
         )
     }
 
@@ -397,7 +398,7 @@ impl AA2dPool {
     {
         let mut all = Vec::new();
         for hash in hashes {
-            match self.core.get_by_hash(hash).map(|tx| tx.tx.key()) {
+            match self.core.get_by_hash(hash).map(|tx| tx.tx.facts.key) {
                 // From the back, so that no removal moves the ones after it.
                 Some(TxKey::Lane(id, nonce)) => all.extend(
                     self.core
@@ -449,9 +450,8 @@ impl AA2dPool {
 
     /// Applies the changes of a block, which [`changes_of`] collects.
     ///
-    /// Returns the promoted transactions, the ones left below their lane's nonce or whose
-    /// expiring nonce was used, and the ones evicted over the subpool limits.
-    pub(crate) fn update(&mut self, changes: Vec<Change>) -> StateUpdateResult {
+    /// [`result_of`] gets the transactions out of what this returns, after the pool is unlocked.
+    pub(crate) fn update(&mut self, changes: Vec<Change>) -> Updated {
         let updated = self.core.update(changes);
 
         if !updated.promoted.is_empty() {
@@ -462,12 +462,7 @@ impl AA2dPool {
             self.metrics.inc_removed(removed);
         }
         self.update_metrics();
-
-        (
-            transactions_of(&updated.promoted).collect(),
-            transactions_of(&updated.mined).collect(),
-            transactions_of(&updated.evicted).collect(),
-        )
+        updated
     }
 
     /// Asserts that each transaction is in the lane or slot that it belongs to. That the pool is
@@ -477,7 +472,7 @@ impl AA2dPool {
         for pending in [true, false] {
             for stored in self.core.list(pending) {
                 let tx = transaction_of(stored);
-                match stored.tx.key() {
+                match stored.tx.facts.key {
                     TxKey::Lane(id, nonce) => {
                         assert_eq!((nonce_id_of(&tx.transaction), tx.nonce()), (id, nonce));
                     }
@@ -576,112 +571,54 @@ fn limits(config: &PoolConfig) -> Limits {
     }
 }
 
-/// What `core` reads of a transaction, next to each other: each is read whenever the transaction
-/// moves in the pool, and in the transaction itself they are far apart.
-#[derive(Debug, Clone)]
-#[repr(C, align(64))]
-pub(crate) struct PoolFacts {
-    max_fee: u128,
-    max_priority_fee: u128,
-    size: u64,
-    key: TxKey,
-    hash: B256,
-    authorities: [Option<Address>; 4],
-}
-
-impl PoolFacts {
-    pub(crate) fn new(tx: &TempoPooledTransaction) -> Self {
-        // Expiring nonce transactions are identified by their expiring nonce hash instead of
-        // (sender, nonce_key, nonce), and are always pending since they don't depend on other
-        // nonces.
-        let key = if tx.is_expiring_nonce()
-            && let Some(slot) = tx.expiring_nonce_slot()
-        {
-            TxKey::Expiring(slot.into())
-        } else {
-            TxKey::Lane(nonce_id_of(tx), tx.nonce())
-        };
-        Self {
-            max_fee: tx.max_fee_per_gas(),
-            max_priority_fee: tx.priority_fee_or_price(),
-            size: tx.size() as u64,
-            key,
-            hash: *tx.hash(),
-            authorities: tx.authorities(),
-        }
-    }
-}
-
-/// A transaction as `core` holds it.
-#[derive(Clone, Debug)]
-struct PoolTxRef(ValidTx);
-
-impl PoolTxRef {
-    #[inline]
-    fn facts(&self) -> &PoolFacts {
-        self.0.transaction.pool_facts()
-    }
-}
-
-impl PoolTx for PoolTxRef {
-    #[inline]
-    fn key(&self) -> TxKey {
-        self.facts().key
-    }
-
-    #[inline]
-    fn hash(&self) -> B256 {
-        self.facts().hash
-    }
-
-    #[inline]
-    fn size(&self) -> u64 {
-        self.facts().size
-    }
-
-    #[inline]
-    fn max_fee(&self) -> u128 {
-        self.facts().max_fee
-    }
-
-    #[inline]
-    fn max_priority_fee(&self) -> u128 {
-        self.facts().max_priority_fee
-    }
-
-    #[inline]
-    fn authorities(&self) -> &[Option<Address>; 4] {
-        &self.facts().authorities
-    }
-
-    #[inline]
-    fn share(&self) -> Self {
-        self.clone()
-    }
-
-    #[inline]
-    fn prefetch(&self) {
-        let facts = self.0.transaction.pool_facts_cell();
-        // The reference count is in the cache line before the transaction.
-        load_into_cache(Arc::as_ptr(&self.0).cast::<u8>().wrapping_sub(1), 1);
-        load_into_cache(std::ptr::from_ref(facts).cast(), size_of_val(facts));
-    }
-}
-
-/// Asks the CPU to load this memory, without waiting for it.
-#[inline]
-#[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables))]
-fn load_into_cache(start: *const u8, len: usize) {
-    #[cfg(target_arch = "x86_64")]
-    for offset in (0..len).step_by(64) {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        // SAFETY: Every x86-64 CPU has this instruction, and it accepts any address.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(offset).cast()) };
-    }
+/// Prepares a transaction for [`AA2dPool::add`]. Done before the pool is locked, as it allocates and
+/// reads all over the transaction.
+///
+/// This is where the pool learns about a transaction. It trusts that these are right.
+pub(crate) fn pool_tx(tx: ValidTx) -> Arc<PoolTx<ValidTx>> {
+    let transaction = &tx.transaction;
+    // Expiring nonce transactions are identified by their expiring nonce hash instead of
+    // (sender, nonce_key, nonce), and are always pending since they don't depend on other
+    // nonces.
+    let key = if transaction.is_expiring_nonce()
+        && let Some(slot) = transaction.expiring_nonce_slot()
+    {
+        TxKey::Expiring(slot.into())
+    } else {
+        TxKey::Lane(nonce_id_of(transaction), transaction.nonce())
+    };
+    let facts = Tx {
+        key,
+        hash: *transaction.hash(),
+        size: transaction.size() as u64,
+        max_fee: transaction.max_fee_per_gas(),
+        max_priority_fee: transaction.priority_fee_or_price(),
+        authorities: transaction.authorities(),
+    };
+    Arc::new(PoolTx { facts, tx })
 }
 
 fn transaction_of(stored: &Stored) -> &ValidTx {
-    &stored.tx.0
+    &stored.tx.tx
+}
+
+/// Returns the promoted transactions, the ones left below their lane's nonce or whose expiring nonce
+/// was used, and the ones evicted over the subpool limits.
+pub(crate) fn result_of(updated: Updated) -> StateUpdateResult {
+    (
+        into_transactions(updated.promoted),
+        into_transactions(updated.mined),
+        into_transactions(updated.evicted),
+    )
+}
+
+/// Takes the transactions out, without a new reference to each if the pool had the last one.
+fn into_transactions(txs: Vec<Stored>) -> Vec<ValidTx> {
+    txs.into_iter()
+        .map(|stored| {
+            Arc::try_unwrap(stored.tx).map_or_else(|shared| shared.tx.clone(), |last| last.tx)
+        })
+        .collect()
 }
 
 fn transactions_of(txs: &[Stored]) -> impl Iterator<Item = ValidTx> + '_ {
@@ -724,7 +661,7 @@ struct NewPending {
 /// The pending transactions, best first, with the ones that become pending while iterating.
 #[derive(Debug)]
 pub(crate) struct BestAA2dTransactions {
-    best: Best<PoolTxRef>,
+    best: Best<ValidTx>,
     /// At most this many transactions are left, not counting unread new ones.
     remaining: usize,
     /// Live feed of new pending transactions arriving after this iterator was created.
@@ -853,7 +790,7 @@ mod tests {
             on_chain_nonce: u64,
             _hardfork: TempoHardfork,
         ) -> PoolResult<AddedTransaction<TempoPooledTransaction>> {
-            let (mut added, discarded) = self.add(transaction, on_chain_nonce)?;
+            let (mut added, discarded) = self.add(pool_tx(transaction), on_chain_nonce)?;
             if let AddedTransaction::Pending(pending) = &mut added {
                 pending.discarded = discarded;
             }
@@ -3580,7 +3517,7 @@ mod tests {
                 .nonce(1000)
                 .build();
             let tx = Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local));
-            rejected += usize::from(pool.add(tx, 0).is_err());
+            rejected += usize::from(pool.add(pool_tx(tx), 0).is_err());
         }
         assert_eq!(rejected, 3);
 
@@ -3619,7 +3556,7 @@ mod tests {
                 .nonce(1000)
                 .build();
             let tx = Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local));
-            rejected += usize::from(pool.add(tx, 0).is_err());
+            rejected += usize::from(pool.add(pool_tx(tx), 0).is_err());
         }
         assert_eq!(rejected, 2);
 
@@ -3860,7 +3797,7 @@ mod tests {
                 .nonce(1000)
                 .build();
             let tx = Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local));
-            rejected += usize::from(pool.add(tx, 0).is_err());
+            rejected += usize::from(pool.add(pool_tx(tx), 0).is_err());
         }
         assert_eq!(rejected, 8);
 
@@ -5105,7 +5042,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.update(changes_of(&state, None));
+        let (promoted, mined, discarded) = result_of(pool.update(changes_of(&state, None)));
 
         assert!(promoted.is_empty(), "tx2 was already pending");
         assert_eq!(mined.len(), 2, "tx0 and tx1 should be mined");
@@ -5147,7 +5084,7 @@ mod tests {
             );
         }
 
-        let (promoted, removed, discarded) = pool.update(changes_of(&state, None));
+        let (promoted, removed, discarded) = result_of(pool.update(changes_of(&state, None)));
 
         let hashes = |txs: &[Arc<ValidPoolTransaction<TempoPooledTransaction>>]| {
             txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>()
@@ -5208,11 +5145,12 @@ mod tests {
         // The new blocks include the transactions of one lane again.
         let state = AddressMap::from_iter([(resent, moved(1, 3))]);
 
-        let (promoted, mined, discarded) = pool.update(changes_of(&state, Some(&orphaned)));
+        let (promoted, mined, discarded) =
+            result_of(pool.update(changes_of(&state, Some(&orphaned))));
 
         assert!(promoted.is_empty() && mined.is_empty() && discarded.is_empty());
         assert_eq!(pool.pending_and_queued_txn_count(), (1, 2));
-        assert!(pool.core.is_pending(&PoolTxRef(again).key()));
+        assert!(pool.core.is_pending(&pool_tx(again).facts.key));
         pool.assert_invariants();
     }
 
@@ -5319,7 +5257,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.update(changes_of(&state, None));
+        let (promoted, mined, discarded) = result_of(pool.update(changes_of(&state, None)));
 
         assert_eq!(mined.len(), 2, "tx0 and tx1 should be mined");
         assert!(promoted.is_empty());
@@ -5380,7 +5318,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.update(changes_of(&state, None));
+        let (promoted, mined, discarded) = result_of(pool.update(changes_of(&state, None)));
 
         assert_eq!(promoted.len(), 2);
         assert!(promoted.iter().any(|tx| tx.hash() == &tx2_hash));
@@ -6019,7 +5957,7 @@ mod tests {
             BundleAccount::new(None, None, storage, AccountStatus::Changed),
         );
 
-        let (promoted, mined, discarded) = pool.update(changes_of(&state, None));
+        let (promoted, mined, discarded) = result_of(pool.update(changes_of(&state, None)));
 
         assert!(promoted.is_empty());
         assert_eq!(mined.len(), 1);

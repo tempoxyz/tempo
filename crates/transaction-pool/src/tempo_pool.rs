@@ -8,7 +8,7 @@ use crate::{
     metrics::AdmissionMetrics,
     ordering::TempoTipOrdering,
     transaction::{TempoPoolTransactionError, TempoPooledTransaction},
-    tt_2d_pool::{AA2dPool, AASequenceId, changes_of},
+    tt_2d_pool::{AA2dPool, AASequenceId, changes_of, pool_tx, result_of},
     validator::{ConfigureTempoPoolEvm, TempoTransactionValidator},
 };
 use alloy_consensus::Transaction;
@@ -204,8 +204,9 @@ where
         // Collect the changes under the lock too: a builder that gets in before the update takes the
         // mined transactions again.
         let mut pool = self.aa_2d_pool.write();
-        let (promoted, mined, discarded) = pool.update(changes_of(state, orphaned));
+        let updated = pool.update(changes_of(state, orphaned));
         drop(pool);
+        let (promoted, mined, discarded) = result_of(updated);
         // Note: mined transactions are notified via the Reth pool's canonical state updates
         self.reth_pool
             .inner()
@@ -702,7 +703,7 @@ where
                     authority_ids: None,
                 };
 
-                let tx = Arc::new(tx);
+                let tx = pool_tx(Arc::new(tx));
                 let (added, discarded) = self.aa_2d_pool.write().add(tx, state_nonce)?;
                 let hash = *added.hash();
                 if let Some(pending) = added.as_pending() {

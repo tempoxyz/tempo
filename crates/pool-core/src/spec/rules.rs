@@ -10,7 +10,7 @@
 //! An operation gives the pool after it and what it returns. One that only reads gives just the
 //! latter, one that returns nothing just the pool.
 //!
-//! Of a transaction, the rules only see what a [Tx] has. The real one implements [PoolTx].
+//! Of a transaction, the rules only see what a [Tx] has.
 
 #[cfg(verus_keep_ghost)]
 use crate::spec::results::*;
@@ -19,7 +19,7 @@ use vstd::prelude::*;
 
 /// A lane: where the state has the nonce that its transactions use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u64)]
+#[repr(u64)] // Aligned like this, it is faster to copy and compare.
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 pub enum NonceId {
     /// The account's protocol nonce.
@@ -42,8 +42,9 @@ pub enum TxKey {
     Expiring(B256),
 }
 
-/// What the pool sees of a transaction.
-pub ghost struct Tx {
+/// What the pool knows of a transaction. It never changes.
+#[derive(Clone, Debug)]
+pub struct Tx {
     pub key: TxKey,
     pub hash: B256,
     /// In-memory size in bytes.
@@ -55,52 +56,6 @@ pub ghost struct Tx {
     pub max_priority_fee: u128,
     /// The accounts that the transaction counts against. One listed twice counts once.
     pub authorities: [Option<Address>; 4],
-}
-
-/// A transaction that the pool can hold. It has to give the same each time, for as long as the pool
-/// has it.
-pub trait PoolTx: Sized {
-    /// What the rules see of it, written tx@.
-    spec fn view(&self) -> Tx;
-
-    fn key(&self) -> (key: TxKey)
-        ensures
-            key == self@.key,
-    ;
-
-    fn hash(&self) -> (hash: B256)
-        ensures
-            hash == self@.hash,
-    ;
-
-    fn size(&self) -> (size: u64)
-        ensures
-            size == self@.size,
-    ;
-
-    fn max_fee(&self) -> (max_fee: u128)
-        ensures
-            max_fee == self@.max_fee,
-    ;
-
-    fn max_priority_fee(&self) -> (max_priority_fee: u128)
-        ensures
-            max_priority_fee == self@.max_priority_fee,
-    ;
-
-    fn authorities(&self) -> (authorities: &[Option<Address>; 4])
-        ensures
-            *authorities == self@.authorities,
-    ;
-
-    /// Another handle to the same transaction.
-    fn share(&self) -> (shared: Self)
-        ensures
-            shared == *self,
-    ;
-
-    /// Starts loading it into the CPU cache, for when it is read soon. Changes nothing else.
-    fn prefetch(&self);
 }
 
 /// A transaction in the pool.

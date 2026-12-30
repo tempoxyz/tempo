@@ -1,5 +1,5 @@
-"""Checks that every public function of PoolCore and Best has the same contract: wf() is kept, and the
-result is what the rule of the same name gives for the same arguments.
+"""Checks that every operation in interface.rs has the same contract: wf() is kept, and the result is
+what the rule of the same name gives for the same arguments. Also that src/spec/ has no code to run.
 
 Usage: python3 check_contracts.py
 """
@@ -7,15 +7,15 @@ import pathlib, re, sys
 
 SRC = pathlib.Path(__file__).resolve().parent / "src"
 INTERFACE = SRC / "spec/interface.rs"
-TRUSTED = SRC / "spec/trusted.rs"
+TRUSTED = SRC / "trusted.rs"
 
 # What this needs besides wf(). It is the only one.
 REQUIRES = {
-    "Best::add": "old(self).wf(), forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != "
+    "BestOperations::add": "old(self).wf(), forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != "
     "stored@.tx.key ==> old(self)@.txs[key].id != stored.id,",
 }
 # A field of the pool instead of a rule.
-FIELDS = {"PoolCore::base_fee"}
+FIELDS = {"PoolOperations::base_fee"}
 
 def code_of(path):
     return re.sub(r"//.*", "", path.read_text())
@@ -40,7 +40,7 @@ def problem(owner, name, params, returned, contract):
     result = returned and re.fullmatch(r"\((\w+): (.+)\)", returned)
     if returned and not result:
         return "the result has no name"
-    is_state = result and result[2].split("<")[0] in ("Self", "PoolCore", "Best")
+    is_state = result and result[2].split("<")[0] in ("Self", "Self::Best")
     value = result and rf"{result[1]}" + ("@" if is_state else r"(\.deep_view\(\))?")
     if receiver == "&mut self":
         requires = "old(self).wf(),"
@@ -67,38 +67,42 @@ def main():
     problems, checked = [], 0
     code = code_of(INTERFACE)
     owner = None
-    for item in re.finditer(r"^impl\b[^{]*?(\w+)<[^<>]*> \{|^( *)((?:\w+ )*)fn (\w+)([^{]*)\{", code, re.M):
+    for item in re.finditer(r"^pub trait (\w+)<T>|^( *)((?:\w+ )*)fn (\w+)([^;]*);", code, re.M):
         impl, _, kind, name, signature = item.groups()
         if impl:
             owner = impl
-        elif "spec" not in kind.split():
+        elif not {"spec", "proof"} & set(kind.split()):
             checked += 1
             parts = re.fullmatch(r"\((.*?)\)(?: -> (\(\w+: .+?\)|\S+))? ((?:requires|ensures) .*)", " ".join(signature.split()))
-            found = "it isn't a plain public function" if kind != "pub " else (
+            found = "it isn't a plain function" if kind else (
                 problem(owner, name, *parts.groups()) if parts else "it has no contract")
             if found:
                 problems.append(f"{owner}::{name}: {found}")
-    if checked != len(re.findall(r"\bfn\b", code)) - len(re.findall(r"\bspec fn\b", code)) or not checked:
+    if checked != len(re.findall(r"\bfn\b", code)) - len(re.findall(r"\b(?:spec|proof) fn\b", code)) or not checked:
         problems.append("interface.rs: not every function was read")
     if re.search(r"external|\bassume|\badmit\b", code):
         problems.append("interface.rs: a contract is assumed instead of proved")
     # Verus takes assumptions only from code marked as trusted.
     trusted = [(path.name, item) for path in SRC.rglob("*.rs")
                for item in re.findall(r"verus::trusted\b[^\]]*\]\s*(.*)", code_of(path))]
-    if sorted(trusted) != [("mod.rs", "pub mod trusted;"), ("rules.rs", "pub enum NonceId {")]:
+    if sorted(trusted) != [("lib.rs", "mod trusted;"), ("rules.rs", "pub enum NonceId {")]:
         problems.append("more than trusted.rs and NonceId is trusted")
     if len(re.findall(r"\baxiom\b", code_of(TRUSTED))) != 1 or re.search(r"\bassume|\badmit\b", code_of(TRUSTED)):
         problems.append("trusted.rs: it assumes more than hashing_works")
     # The other external bodies there are types.
-    if re.findall(r"(?<!spec )\bfn (\w+)", code_of(TRUSTED)) != ["hashing_works", "pop_first"]:
-        problems.append("trusted.rs: it takes more functions for granted than pop_first")
+    if re.findall(r"(?<!spec )\bfn (\w+)", code_of(TRUSTED)) != ["hashing_works", "pop_first", "prefetch"]:
+        problems.append("trusted.rs: it takes more functions for granted than pop_first and prefetch")
+    # Only spec and proof functions may have a body there, and only the interface declares others.
+    for path in (SRC / "spec").rglob("*.rs"):
+        for kind, name, end in re.findall(r"((?:[\w()]+ )*)\bfn (\w+)[^;{]*([;{])", code_of(path)):
+            if not {"spec", "proof"} & set(kind.split()) and (path != INTERFACE or end == "{"):
+                problems.append(f"{path.name}: {name} is implementation")
     # Nothing else may be public that isn't in the interface.
-    for path in (SRC / "spec").glob("*.rs"):
-        if path != INTERFACE and re.search(r"\bpub (const )?fn\b", code_of(path)):
-            problems.append(f"{path.name}: it has a public function")
+    if re.search(r"\bpub(\(crate\))? (const )?fn\b", code_of(SRC / "pool_core.rs")):
+        problems.append("pool_core.rs: it has a function that isn't in the interface")
     lib = code_of(SRC / "lib.rs")
-    if re.findall(r"\bpub (?:mod|use) (\w+)", lib) != ["spec", "spec"] or re.search(r"\bpub fn\b", lib):
-        problems.append("lib.rs: it makes more than spec public")
+    if re.findall(r"\bpub (?:mod|use) (\w+)", lib) != ["spec", "pool_core", "spec"] or re.search(r"\bpub fn\b", lib):
+        problems.append("lib.rs: it makes more than spec, PoolCore and Best public")
     print("\n".join(problems) or f"{checked} contracts have the form")
     return bool(problems)
 

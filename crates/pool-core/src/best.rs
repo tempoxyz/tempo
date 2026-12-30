@@ -1,7 +1,7 @@
 //! The builder's side of the pool: the pending transactions, best first.
 
 #[cfg(verus_keep_ghost)]
-use crate::{authorities::*, lemmas::*, moves::*, spec::trusted::*};
+use crate::{authorities::*, lemmas::*, moves::*, trusted::*};
 use crate::{spec::*, subpool::*};
 use alloy_primitives::{
     B256,
@@ -28,7 +28,7 @@ pub struct Listed<T> {
     pub ready: bool,
 }
 
-impl<T: PoolTx> Listed<T> {
+impl<T> Listed<T> {
     pub open spec fn key(self) -> TxKey {
         self.stored@.tx.key
     }
@@ -70,7 +70,7 @@ pub struct IndexedBest<T> {
     model: Ghost<Candidates>,
 }
 
-impl<T: PoolTx> View for IndexedBest<T> {
+impl<T> View for IndexedBest<T> {
     type V = Candidates;
 
     closed spec fn view(&self) -> Self::V {
@@ -95,25 +95,25 @@ spec fn place_in(tx: PooledTx, base_fee: u64) -> Option<Place> {
     }
 }
 
-spec fn inner<T: PoolTx>(stored: Stored<T>) -> PooledTx {
+spec fn inner<T>(stored: Stored<T>) -> PooledTx {
     stored@
 }
 
 // The invariant
 
-spec fn next_of<T: PoolTx>(lanes: Turns<T>, l: NonceId) -> Next {
+spec fn next_of<T>(lanes: Turns<T>, l: NonceId) -> Next {
     if lanes.contains_key(l) { lanes[l].next } else { Next::Unchanged }
 }
 
-spec fn waiting_of<T: PoolTx>(lanes: Turns<T>, l: NonceId) -> Waiting<T> {
+spec fn waiting_of<T>(lanes: Turns<T>, l: NonceId) -> Waiting<T> {
     if lanes.contains_key(l) { lanes[l].waiting@ } else { Map::empty() }
 }
 
-spec fn is_listed<T: PoolTx>(sorted: Seq<Listed<T>>, key: TxKey) -> bool {
+spec fn is_listed<T>(sorted: Seq<Listed<T>>, key: TxKey) -> bool {
     exists|i: int| 0 <= i < sorted.len() && (#[trigger] sorted[i]).key() == key
 }
 
-spec fn is_unlocked<T: PoolTx>(unlocked: Unlocked<T>, key: TxKey) -> bool {
+spec fn is_unlocked<T>(unlocked: Unlocked<T>, key: TxKey) -> bool {
     exists|place: Place| #[trigger] unlocked.contains_key(place) && unlocked[place]@.tx.key == key
 }
 
@@ -131,7 +131,7 @@ spec fn is_next(
 }
 
 /// The waiting transactions of a lane that can still be taken are the ones in the model.
-spec fn is_waiting<T: PoolTx>(
+spec fn is_waiting<T>(
     model: Candidates,
     l: NonceId,
     next: Next,
@@ -156,7 +156,7 @@ spec fn is_live(next: Next, n: u64) -> bool {
 }
 
 /// A listed transaction of a lane is still in the model, unless the lane's turn says otherwise.
-spec fn is_current<T: PoolTx>(
+spec fn is_current<T>(
     model: Candidates,
     listed: Listed<T>,
     next: Next,
@@ -169,7 +169,7 @@ spec fn is_current<T: PoolTx>(
     }
 }
 
-spec fn lane_agrees<T: PoolTx>(
+spec fn lane_agrees<T>(
     model: Candidates,
     sorted: Seq<Listed<T>>,
     unlocked: Unlocked<T>,
@@ -199,11 +199,11 @@ spec fn lane_agrees<T: PoolTx>(
 }
 
 /// a is evicted before b, by tip and id.
-spec fn is_below<T: PoolTx>(a: Listed<T>, b: Listed<T>) -> bool {
+spec fn is_below<T>(a: Listed<T>, b: Listed<T>) -> bool {
     a.tip < b.tip || a.tip == b.tip && a.id > b.id
 }
 
-spec fn txs_agree<T: PoolTx>(
+spec fn txs_agree<T>(
     model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
@@ -235,7 +235,7 @@ spec fn txs_agree<T: PoolTx>(
     }
 }
 
-spec fn agrees<T: PoolTx>(
+spec fn agrees<T>(
     model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
@@ -266,7 +266,7 @@ pub open spec fn candidates(txs: Map<TxKey, PooledTx>, nonces: Map<NonceId, u64>
 }
 
 /// These are the ones that can pay the base fee, best last.
-spec fn is_payable<T: PoolTx>(
+spec fn is_payable<T>(
     sorted: Seq<Listed<T>>,
     txs: Map<TxKey, PooledTx>,
     ready: Set<TxKey>,
@@ -283,18 +283,18 @@ spec fn is_payable<T: PoolTx>(
     &&& forall|key: TxKey| #[trigger] txs.contains_key(key) && txs[key].tx.tip(base_fee) is Some ==> is_listed(sorted, key)
 }
 
-spec fn is_pooled<T: PoolTx>(ranked: Ranked<T>, txs: Map<TxKey, PooledTx>, ready: Set<TxKey>) -> bool {
+spec fn is_pooled<T>(ranked: Ranked<T>, txs: Map<TxKey, PooledTx>, ready: Set<TxKey>) -> bool {
     &&& is_ranked(txs, ranked)
     &&& ranked.ready == ready.contains(ranked.stored@.tx.key)
 }
 
 /// It is there with its rank, and can pay the base fee.
-spec fn is_at_rank<T: PoolTx>(entry: (Rank, &Ranked<T>), base_fee: u64) -> bool {
+spec fn is_at_rank<T>(entry: (Rank, &Ranked<T>), base_fee: u64) -> bool {
     entry.0 == rank(entry.1.stored@, base_fee) && entry.0.0 is Some
 }
 
 /// What `unlock` does.
-spec fn with_unlocked<T: PoolTx>(
+spec fn with_unlocked<T>(
     unlocked: Unlocked<T>,
     waiting: Waiting<T>,
     n: u64,
@@ -308,7 +308,7 @@ spec fn with_unlocked<T: PoolTx>(
 }
 
 /// What `lock` does.
-spec fn without_unlocked<T: PoolTx>(
+spec fn without_unlocked<T>(
     unlocked: Unlocked<T>,
     waiting: Waiting<T>,
     next: Next,
@@ -322,19 +322,19 @@ spec fn without_unlocked<T: PoolTx>(
 }
 
 /// Its place in `unlocked`, or None if it can't pay the base fee.
-fn place_of<T: PoolTx>(stored: &Stored<T>, base_fee: u64) -> (place: Option<Place>)
+fn place_of<T>(stored: &Stored<T>, base_fee: u64) -> (place: Option<Place>)
     ensures
         place == place_in(stored@, base_fee),
 {
     let tx = &stored.tx;
-    let (tip, _) = rank_of(stored.id, tx.max_fee(), tx.max_priority_fee(), base_fee);
+    let (tip, _) = rank_of(stored.id, tx.facts.max_fee, tx.facts.max_priority_fee, base_fee);
     match tip {
         Some(tip) => Some((u64::MAX - tip, stored.id)),
         None => None,
     }
 }
 
-impl<T: PoolTx> IndexedBest<T> {
+impl<T> IndexedBest<T> {
     pub closed spec fn wf(self) -> bool {
         &&& keys_are_lawful()
         &&& hash_map_inv(&self.lanes)
@@ -550,7 +550,7 @@ impl<T: PoolTx> IndexedBest<T> {
                 ),
         {
             let tx = &all[i].stored.tx;
-            let rank = rank_of(all[i].stored.id, tx.max_fee(), tx.max_priority_fee(), base_fee);
+            let rank = rank_of(all[i].stored.id, tx.facts.max_fee, tx.facts.max_priority_fee, base_fee);
             if rank.0.is_some() {
                 let ghost before = payable@;
                 payable.push((rank, all[i]));
@@ -682,7 +682,7 @@ impl<T: PoolTx> IndexedBest<T> {
                     lemma_best(model, added, sorted, unlocked, lanes, stored@.tx.key);
                     lemma_next(model, stored@.tx.key);
                 }
-                match stored.tx.key() {
+                match stored.tx.facts.key {
                     TxKey::Lane(l, nonce) => {
                         let turn = self.lanes.remove(&l).unwrap();
                         self.advance(l, turn, nonce);
@@ -727,7 +727,7 @@ impl<T: PoolTx> IndexedBest<T> {
                 assert(sorted[sorted.len() - 1] == listed);
                 assert(self.sorted@ =~= sorted.drop_last());
             }
-            if let TxKey::Expiring(id) = listed.stored.tx.key() {
+            if let TxKey::Expiring(id) = listed.stored.tx.facts.key {
                 if self.added.contains_key(&id) {
                     proof {
                         lemma_overridden(model, added, sorted, unlocked, lanes);
@@ -735,7 +735,7 @@ impl<T: PoolTx> IndexedBest<T> {
                     continue ;
                 }
             }
-            if let TxKey::Lane(l, nonce) = listed.stored.tx.key() {
+            if let TxKey::Lane(l, nonce) = listed.stored.tx.facts.key {
                 assert(lane_agrees(model, sorted, unlocked, lanes, l));
                 let mut turn = match self.lanes.remove(&l) {
                     Some(turn) => turn,
@@ -943,7 +943,7 @@ impl<T: PoolTx> IndexedBest<T> {
             (Some(place), Some(last)) => u64::MAX - place.0 > last,
             _ => false,
         };
-        let (l, nonce) = match stored.tx.key() {
+        let (l, nonce) = match stored.tx.facts.key {
             TxKey::Lane(l, nonce) => (l, nonce),
             TxKey::Expiring(id) => {
                 let place = if late { None } else { place };
@@ -1002,7 +1002,7 @@ impl<T: PoolTx> IndexedBest<T> {
 }
 
 /// The entry of pending, as listed.
-spec fn is_copy<T: PoolTx>(
+spec fn is_copy<T>(
     listed: Listed<T>,
     rank: Rank,
     ranked: Ranked<T>,
@@ -1018,7 +1018,7 @@ spec fn after(nonce: u64) -> Next {
 }
 
 /// A transaction that can be taken now is where `next` looks for it.
-proof fn lemma_located<T: PoolTx>(
+proof fn lemma_located<T>(
     model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
@@ -1059,7 +1059,7 @@ proof fn lemma_located<T: PoolTx>(
 }
 
 /// A ready transaction is the best one if everything it is compared with ranks below it.
-proof fn lemma_best<T: PoolTx>(
+proof fn lemma_best<T>(
     model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
@@ -1081,7 +1081,7 @@ proof fn lemma_best<T: PoolTx>(
 }
 
 /// An operation on one lane, or on none, leaves the others alone.
-proof fn lemma_untouched<T: PoolTx>(
+proof fn lemma_untouched<T>(
     before: Candidates,
     after: Candidates,
     sorted: Seq<Listed<T>>,
@@ -1155,7 +1155,7 @@ proof fn lemma_untouched<T: PoolTx>(
 }
 
 /// The last listed transaction waits for its turn, or is dropped if it was overridden.
-proof fn lemma_deferred<T: PoolTx>(
+proof fn lemma_deferred<T>(
     model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
@@ -1239,7 +1239,7 @@ proof fn lemma_deferred<T: PoolTx>(
 }
 
 /// The last listed transaction was added again since, so it is dropped.
-proof fn lemma_overridden<T: PoolTx>(
+proof fn lemma_overridden<T>(
     model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
@@ -1270,7 +1270,7 @@ proof fn lemma_overridden<T: PoolTx>(
 
 /// A ready transaction is taken, from `sorted` or from `unlocked`, and its lane advanced.
 #[verifier::spinoff_prover]
-proof fn lemma_taken<T: PoolTx>(
+proof fn lemma_taken<T>(
     model: Candidates,
     added: Places,
     added_after: Places,
@@ -1395,7 +1395,7 @@ spec fn is_taken(
     }
 }
 
-proof fn lemma_taken_txs<T: PoolTx>(
+proof fn lemma_taken_txs<T>(
     model: Candidates,
     added: Places,
     added_after: Places,
@@ -1478,7 +1478,7 @@ proof fn lemma_taken_txs<T: PoolTx>(
     }
 }
 
-proof fn lemma_skipped<T: PoolTx>(
+proof fn lemma_skipped<T>(
     model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
@@ -1509,7 +1509,7 @@ proof fn lemma_skipped<T: PoolTx>(
 }
 
 /// An operation on a lane leaves the expiring nonce transactions alone.
-proof fn lemma_expiring_kept<T: PoolTx>(
+proof fn lemma_expiring_kept<T>(
     model: Candidates,
     after: Candidates,
     added: Places,
@@ -1565,7 +1565,7 @@ proof fn lemma_expiring_kept<T: PoolTx>(
 }
 
 /// Locking a lane removes its transaction from `unlocked`, and no other.
-proof fn lemma_locked<T: PoolTx>(
+proof fn lemma_locked<T>(
     model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
@@ -1607,7 +1607,7 @@ proof fn lemma_locked<T: PoolTx>(
 }
 
 /// A lane takes the pool's nonce, which unlocks the transaction with it.
-proof fn lemma_known<T: PoolTx>(
+proof fn lemma_known<T>(
     model: Candidates,
     added: Places,
     sorted: Seq<Listed<T>>,
@@ -1669,7 +1669,7 @@ proof fn lemma_known<T: PoolTx>(
 
 /// A transaction is added to a lane whose next nonce is settled.
 #[verifier::spinoff_prover]
-proof fn lemma_added<T: PoolTx>(
+proof fn lemma_added<T>(
     model: Candidates,
     added: Places,
     result: Candidates,
@@ -1781,7 +1781,7 @@ proof fn lemma_added<T: PoolTx>(
     }
 }
 
-proof fn lemma_added_expiring<T: PoolTx>(
+proof fn lemma_added_expiring<T>(
     model: Candidates,
     added: Places,
     added_after: Places,
