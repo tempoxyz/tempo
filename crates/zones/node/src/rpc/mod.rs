@@ -988,19 +988,21 @@ where
         Ok(
             read_access::readable_accounts(api.provider(), caller, block.senders().iter().copied())
                 .map_err(eyre_internal)
-                .and_then(|readable| redact_block(&api, block.as_ref(), full, &readable)),
+                .and_then(|readable| redact_block(&api, block.as_ref(), full, caller, &readable)),
         )
     })
     .await?
     .map(Some)
 }
 
-/// `block` redacted for a caller who may read the senders in `readable`: activity header fields
-/// cleared and other senders' transactions dropped (see [`filter_block`]).
+/// `block` redacted for a `caller` who may read the senders in `readable`: activity header fields
+/// cleared and transactions dropped unless one of those senders sent them or `caller` is their fee
+/// payer (see [`filter_block`]).
 fn redact_block<Api>(
     api: &Api,
     block: &RecoveredBlock<tempo_primitives::Block>,
     full: bool,
+    caller: Address,
     readable: &alloy_map::AddressHashSet,
 ) -> Result<zone_rpc::block_view::RpcBlock, JsonRpcError>
 where
@@ -1016,7 +1018,13 @@ where
         header,
         block.body(),
         block.senders(),
-        |sender| readable.contains(&sender),
+        |transaction, sender| {
+            // Cached on the shared block, so only its first view recovers fee payers.
+            readable.contains(&sender)
+                || transaction
+                    .as_aa()
+                    .is_some_and(|aa| aa.fee_payer(sender).is_ok_and(|payer| payer == caller))
+        },
         full,
         |transaction, info| {
             // Cached on the shared block before cloning, so the next request reuses it.
@@ -1645,7 +1653,12 @@ where
                 return Ok(raw_null());
             };
 
-            if self.read_access(auth.caller, tx.from())?.is_none() {
+            let is_fee_payer = tx
+                .inner
+                .inner()
+                .fee_payer(tx.from())
+                .is_ok_and(|payer| payer == auth.caller);
+            if !is_fee_payer && self.read_access(auth.caller, tx.from())?.is_none() {
                 return Ok(raw_null());
             }
 
@@ -1664,11 +1677,16 @@ where
                 return Ok(raw_null());
             };
 
-            if self.read_access(auth.caller, receipt.from())?.is_none() {
+            // A fee payer who may not read the sender sees only its own logs.
+            let account = if self.read_access(auth.caller, receipt.from())?.is_some() {
+                receipt.from()
+            } else if receipt.fee_payer == auth.caller {
+                auth.caller
+            } else {
                 return Ok(raw_null());
-            }
+            };
 
-            receipt = zone_rpc::filter::filter_receipt_logs(receipt);
+            receipt = zone_rpc::filter::filter_receipt_logs(receipt, account);
 
             to_raw(&receipt)
         })
@@ -1750,7 +1768,8 @@ where
                 return Err(JsonRpcError::transaction_rejected());
             }
 
-            receipt = zone_rpc::filter::filter_receipt_logs(receipt);
+            let sender = receipt.from();
+            receipt = zone_rpc::filter::filter_receipt_logs(receipt, sender);
 
             to_raw(&receipt)
         })
@@ -1895,7 +1914,7 @@ where
                                     committed
                                         .blocks_iter()
                                         .filter_map(|block| {
-                                            redact_block(&api, block.as_ref(), false, &readable)
+                                            redact_block(&api, block.as_ref(), false, caller, &readable)
                                                 .and_then(|view| to_raw(&view))
                                                 .inspect_err(|err| {
                                                     let hash = block.hash();

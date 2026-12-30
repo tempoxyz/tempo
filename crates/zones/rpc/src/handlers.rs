@@ -101,12 +101,12 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
 
     /// `eth_getTransactionByHash(hash)` — returns a transaction by hash.
     ///
-    /// Returns `null` when `auth.caller` may not read the sender.
+    /// Returns `null` when `auth.caller` may not read the sender and is not the fee payer.
     fn transaction_by_hash(&self, hash: B256, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_getTransactionReceipt(hash)` — returns a transaction receipt.
     ///
-    /// Returns `null` when `auth.caller` may not read the sender.
+    /// Returns `null` when `auth.caller` may not read the sender and is not the fee payer.
     fn transaction_receipt(&self, hash: B256, auth: AuthContext) -> BoxFut<'_>;
 
     /// `eth_call(request, block, state_override)` — executes a call without

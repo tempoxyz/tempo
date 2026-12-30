@@ -251,13 +251,15 @@ pub fn filter_logs(logs: Vec<Log>, scope: LogScope) -> Vec<Log> {
         .collect()
 }
 
-/// Filters a receipt's logs for its sender and recomputes `logsBloom`.
-pub fn filter_receipt_logs(mut receipt: TempoTransactionReceipt) -> TempoTransactionReceipt {
-    let caller = receipt.from();
+/// Filters a receipt's logs to `account`'s and recomputes `logsBloom`.
+pub fn filter_receipt_logs(
+    mut receipt: TempoTransactionReceipt,
+    account: Address,
+) -> TempoTransactionReceipt {
     receipt.inner.transaction_index = Some(0);
     receipt.inner.inner.receipt.cumulative_gas_used = receipt.inner.gas_used;
     let logs = core::mem::take(&mut receipt.inner.inner.receipt.logs);
-    receipt.inner.inner.receipt.logs = filter_logs(logs, LogScope::Account(caller));
+    receipt.inner.inner.receipt.logs = filter_logs(logs, LogScope::Account(account));
     receipt.inner.inner.logs_bloom = receipt.inner.inner.receipt.bloom();
     receipt
 }
@@ -683,7 +685,7 @@ mod tests {
         assert!(is_log_visible(&log, &recovery));
         assert!(!is_log_visible(&log, &outsider));
 
-        let filtered = filter_receipt_logs(make_receipt(originator, vec![log.clone()]));
+        let filtered = filter_receipt_logs(make_receipt(originator, vec![log.clone()]), originator);
         assert_eq!(filtered.inner.logs().len(), 1);
 
         let mut spoofed = log.clone();
@@ -867,8 +869,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn filter_receipt_logs_recomputes_logs_and_bloom() {
+    #[test_case(Address::with_last_byte(1))]
+    #[test_case(Address::with_last_byte(2))]
+    fn filter_receipt_logs_recomputes_logs_and_bloom(sender: Address) {
         let caller = Address::with_last_byte(1);
         let other = Address::with_last_byte(2);
         let third = Address::with_last_byte(3);
@@ -884,14 +887,15 @@ mod tests {
         );
         let hidden_event = make_log(Address::ZERO, vec![hidden_topic, caller.into_word()]);
 
-        let filtered = filter_receipt_logs(make_receipt(
-            caller,
+        let receipt = make_receipt(
+            sender,
             vec![
                 visible.clone(),
                 hidden_transfer.clone(),
                 hidden_event.clone(),
             ],
-        ));
+        );
+        let filtered = filter_receipt_logs(receipt, caller);
 
         let mut expected_visible = visible;
         expected_visible.transaction_index = Some(0);
