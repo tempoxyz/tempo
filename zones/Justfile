@@ -1070,6 +1070,12 @@ demo-blacklist amount="500000" rpc=zone_rpc zone-dir="":
     fi
     cargo zone-xtask demo-blacklist "${ARGS[@]}"
 
+[group('zone')]
+[doc('Tells the story of TIP-1126 (stocks and deposits on Tempo and in a private zone) on local nodes, with a page at http://127.0.0.1:8126. Pass --run-all to run every step and print every check without a page, or --help for more.')]
+demo-tip1126 *args:
+    cargo build --bin tempo --bin tempo-zone --bin tempo-zone-demo
+    ./target/debug/tempo-zone-demo {{args}}
+
 # Solidity contract commands
 [group('contracts')]
 [doc('Run Solidity contract tests')]

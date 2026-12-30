@@ -215,6 +215,7 @@ dependencies = [
  "alloy-eips",
  "alloy-ens",
  "alloy-genesis",
+ "alloy-json-rpc",
  "alloy-network",
  "alloy-provider",
  "alloy-pubsub",
@@ -17209,6 +17210,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "zone-demo"
+version = "0.6.0"
+dependencies = [
+ "alloy",
+ "axum",
+ "clap",
+ "eyre",
+ "futures",
+ "nix 0.30.1",
+ "parking_lot 0.12.5",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tempo-alloy",
+ "tempo-contracts",
+ "test-case",
+ "tokio",
+ "zone-precompiles",
+]
+
+[[package]]
 name = "zone-evm"
 version = "0.6.0"
 dependencies = [
@@ -17390,6 +17413,7 @@ dependencies = [
  "zeroize",
  "zone-chainspec",
  "zone-checker",
+ "zone-demo",
  "zone-evm",
  "zone-l1",
  "zone-node",

@@ -47,6 +47,7 @@ members = [
   "bin/prover/vsock-proxy",
   "crates/zones/chainspec",
   "crates/zones/checker",
+  "crates/zones/demo",
   "crates/zones/evm",
   "crates/zones/exithatch",
   "crates/zones/l1",
@@ -193,6 +194,7 @@ zone-rpc = { path = "crates/zones/rpc" }
 zone-sequencer = { path = "crates/zones/sequencer" }
 zone-spf = { path = "crates/zones/spf" }
 zone-checker = { path = "crates/zones/checker" }
+zone-demo = { path = "crates/zones/demo" }
 aws-nitro-enclaves-nsm-api = "0.5.2"
 rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs"] }
