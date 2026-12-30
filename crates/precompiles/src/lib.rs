@@ -29,6 +29,7 @@ pub mod tip_fee_manager;
 pub mod validator_config;
 pub mod validator_config_v2;
 pub mod zone_factory;
+pub mod zone_issuer_actions;
 pub mod zone_verifier;
 
 #[cfg(any(test, feature = "test-utils"))]

@@ -57,6 +57,8 @@ impl DepositQueuePosition {
                     WithdrawalBounceBack::SIGNATURE_HASH,
                     VirtualDepositMade::SIGNATURE_HASH,
                     SymmetricDepositMade::SIGNATURE_HASH,
+                    DistributionQueued::SIGNATURE_HASH,
+                    ForcedWithdrawalQueued::SIGNATURE_HASH,
                 ])
                 .select(from..=to)
                 .chunked()
@@ -70,7 +72,8 @@ impl DepositQueuePosition {
                     ZonePortalEvents::WithdrawalBounceBack(event) => event.depositNumber,
                     ZonePortalEvents::VirtualDepositMade(event) => event.depositNumber,
                     ZonePortalEvents::SymmetricDepositMade(event) => event.depositNumber,
-                    // TODO: match against forced exits when added
+                    ZonePortalEvents::DistributionQueued(event) => event.id.try_into()?,
+                    ZonePortalEvents::ForcedWithdrawalQueued(event) => event.id.try_into()?,
                     _ => continue,
                 };
                 entries.push((log.block_number.ok_or_eyre("missing block number")?, entry));
@@ -136,8 +139,10 @@ pub fn range_len(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::queue_entry_logs;
     use alloy_primitives::Bytes;
     use alloy_provider::ProviderBuilder;
+    use alloy_rpc_types_eth::Filter;
     use alloy_sol_types::SolCall as _;
     use alloy_transport::mock::Asserter;
     use test_case::test_case;
@@ -242,5 +247,38 @@ mod tests {
                 entries_in_block: 2
             }
         );
+    }
+
+    /// Recovery stops at an entry it does not request or count, whatever its type.
+    #[tokio::test]
+    async fn find_requests_and_counts_every_entry_type() {
+        for log in queue_entry_logs(8) {
+            let asserter = Asserter::new();
+            asserter.push_success(&Bytes::from(
+                ZonePortal::depositCountCall::abi_encode_returns(&8),
+            ));
+            asserter.push_success(&[&log]);
+            let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+                .connect_mocked_client(asserter.clone());
+
+            assert_eq!(
+                DepositQueuePosition::find(&provider, Address::ZERO, 5, Some(7))
+                    .await
+                    .unwrap(),
+                DepositQueuePosition {
+                    block_number: 3,
+                    entries_in_block: 0
+                }
+            );
+            let requests = asserter.requests();
+            assert_eq!(requests[1].method(), "eth_getLogs");
+            let (filter,) =
+                serde_json::from_str::<(Filter,)>(requests[1].params().unwrap().get()).unwrap();
+            assert!(
+                filter.matches(&log.inner),
+                "{:?} is not requested",
+                log.topic0()
+            );
+        }
     }
 }

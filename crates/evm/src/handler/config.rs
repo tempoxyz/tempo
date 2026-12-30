@@ -439,6 +439,13 @@ impl TempoHandlerHooks {
                     })
                     .into()
                 }
+                TempoPrecompileError::TIP20(TIP20Error::ERC7943InsufficientUnfrozenBalance(
+                    error,
+                )) => TempoInvalidTransaction::from(FeePaymentError::InsufficientFeeTokenBalance {
+                    fee: context.collected,
+                    balance: error.unfrozen,
+                })
+                .into(),
                 TempoPrecompileError::TIP20(TIP20Error::ContractPaused(_)) => {
                     TempoInvalidTransaction::FeeTokenPaused {
                         address: context.fee_token,

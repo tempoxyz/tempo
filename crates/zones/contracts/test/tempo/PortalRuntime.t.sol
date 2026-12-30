@@ -6,6 +6,7 @@ import { Verifier } from "../../src/runtime/tempo/Verifier.sol";
 import { ZoneMessenger } from "../../src/runtime/tempo/ZoneMessenger.sol";
 import { ZonePortal } from "../../src/runtime/tempo/ZonePortal.sol";
 import { PortalRuntimeTest } from "../PortalRuntimeTest.sol";
+import { VmSafe } from "forge-std/Vm.sol";
 
 contract PortalRuntimeTestCase is PortalRuntimeTest {
 
@@ -13,7 +14,9 @@ contract PortalRuntimeTestCase is PortalRuntimeTest {
     ///      catch accidental bytecode growth. This is a Tempo policy limit, not an EVM limit.
     uint256 internal constant MAX_PROTOCOL_RUNTIME_SIZE = 64 * 1024;
 
-    function test_protocolInstalledRuntimesStayWithinSizeBudget() public view {
+    function test_protocolInstalledRuntimesStayWithinSizeBudget() public {
+        // No fork installs the barely optimized code that coverage runs on.
+        vm.skip(vm.isContext(VmSafe.ForgeContext.Coverage));
         assertLe(
             vm.getDeployedCode("ZonePortal.sol:ZonePortal").length,
             MAX_PROTOCOL_RUNTIME_SIZE,

@@ -21,6 +21,8 @@ mod restart_e2e;
 mod spf;
 mod stepping_e2e;
 mod symmetric_deposit_e2e;
+mod tip1126_demo_e2e;
+mod tip1126_e2e;
 mod tip403_policy;
 mod tip403_transfers;
 mod utils;

@@ -8,10 +8,12 @@
 //!
 //! Checking calldata is enough on Zones: contract creation and authorization lists are disabled,
 //! and T15, which enables transfers, removes the Multicall3 and Permit2 predeploys. Funds can only
-//! move through the TIP-20 calls screened here, the outbox, and fees. `ReceivePolicyGuard` claims
-//! need no screen: from T15 zone precompiles revert blocked inbounds instead of diverting them to
-//! the guard, and earlier the inbox reverts a mint the receive policy blocks, so the guard never
-//! holds funds on a zone.
+//! move through the TIP-20 calls screened here, the outbox, fees, claims at `ZoneIssuerActions`,
+//! and refunds of the inbox. `ReceivePolicyGuard` claims need no screen: from T15 zone precompiles
+//! revert blocked inbounds instead of diverting them to the guard, and earlier the inbox reverts a
+//! mint the receive policy blocks, so the guard never holds funds on a zone. Claims at
+//! `ZoneIssuerActions` and refunds need none either: they pay the caller what it is owed, and
+//! nobody else.
 
 use alloy_primitives::{Address, TxKind};
 use alloy_sol_types::SolCall as _;

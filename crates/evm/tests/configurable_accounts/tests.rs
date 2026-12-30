@@ -371,6 +371,7 @@ fn activation_config() -> TempoEvmConfig {
         ("t14Time", 10),
         ("t15Time", 1_000),
         ("t16Time", 1_000),
+        ("t17Time", 1_000),
     ] {
         genesis
             .config

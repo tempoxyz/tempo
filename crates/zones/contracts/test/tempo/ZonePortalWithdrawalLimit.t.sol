@@ -91,6 +91,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     bytes32 internal constant DEPOSIT_COUNTERS_SLOT = bytes32(uint256(4));
     uint256 internal constant WITHDRAWAL_LIMITS_SLOT = 31;
     uint256 internal constant QUEUED_WITHDRAWALS_SLOT = 32;
+    uint256 internal constant ISSUER_PAYEES_SLOT = 34;
     uint128 internal constant MAX = 1000e6;
     uint64 internal constant PERIOD = 1000; // refills 1e6 units per second
     uint64 internal constant CALLBACK_GAS = 200_000;
@@ -739,7 +740,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     }
 
     /// A queued plain withdrawal pays every installment with its memo, so the recipient sees it in
-    /// each TransferWithMemo event.
+    /// each TransferWithMemo event. The memo does not make it an issuer payout.
     function test_queuedWithdrawal_paysEachInstallmentWithMemo() public {
         _setLimit(address(pathUSD), MAX, PERIOD);
         Withdrawal memory w = _plain(address(pathUSD), bob, 1500e6);
@@ -750,12 +751,16 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         vm.expectEmit(true, true, true, true, address(pathUSD));
         emit ITIP20.TransferWithMemo(address(portal), bob, MAX, w.memo);
         vm.expectEmit(address(portal));
+        emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), MAX, true);
+        vm.expectEmit(address(portal));
         emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, MAX, 500e6);
         assertEq(_processQueued(address(pathUSD)), 0);
 
         _skip(PERIOD);
         vm.expectEmit(true, true, true, true, address(pathUSD));
         emit ITIP20.TransferWithMemo(address(portal), bob, 500e6, w.memo);
+        vm.expectEmit(address(portal));
+        emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), 500e6, true);
         assertEq(_processQueued(address(pathUSD)), 1);
         assertEq(pathUSD.balanceOf(bob), 1500e6);
         _assertRecordDeleted(address(pathUSD), 0);
@@ -1070,7 +1075,11 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         // A deposit bounce-back paying a fee to the admin and parking the rest in refunds.
         RefundParked,
         // A plain withdrawal whose payout fails and bounces back to the zone.
-        Bounced
+        Bounced,
+        // An issuer payout paid to a recipient holding no tokens and no zone role.
+        IssuerPaid,
+        // An issuer payout whose transfer fails, parked for claimIssuerPayout.
+        IssuerParked
     }
 
     /// @dev Cools every account a payout of ws touches, so each call is charged as its own
@@ -1109,6 +1118,12 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         return uint256(vm.load(address(portal), DEPOSIT_BUCKETS_SLOT));
     }
 
+    /// @dev Lets the zone send amount of token to `to` as issuer payouts, as an issuer action does.
+    function _expectIssuerPayout(address token, address to, uint128 amount) internal {
+        bytes32 slot = keccak256(abi.encode(to, keccak256(abi.encode(token, ISSUER_PAYEES_SLOT))));
+        vm.store(address(portal), slot, bytes32(uint256(amount)));
+    }
+
     /// @dev Queues one token1 record per entry of kinds behind an empty limit, then returns the
     ///      gas of one drain that completes them all, with cold accounts.
     function _drainGas(DrainedRecord[] memory kinds) internal returns (uint256 gasUsed) {
@@ -1138,10 +1153,15 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         for (uint256 i; i < kinds.length; ++i) {
             ws[i] = _plain(address(token1), address(uint160(0x6000 + i)), MAX / 10);
             ws[i].memo = keccak256(abi.encode("memo", i));
-            if (kinds[i] == DrainedRecord.RefundPaid || kinds[i] == DrainedRecord.RefundParked) {
+            if (kinds[i] != DrainedRecord.Paid && kinds[i] != DrainedRecord.Bounced) {
                 ws[i].fallbackNonce = 0;
             }
-            accounts[i] = ws[i].to;
+            if (kinds[i] == DrainedRecord.IssuerPaid || kinds[i] == DrainedRecord.IssuerParked) {
+                // Queuing uses up the amount and frees its slot, which parking then creates again.
+                _expectIssuerPayout(address(token1), ws[i].to, ws[i].amount);
+            }
+            // An unlisted recipient fails token1's transfer policy.
+            if (kinds[i] != DrainedRecord.IssuerParked) accounts[i] = ws[i].to;
             vm.prank(ws[i].to);
             registry.setReceivePolicy(senders, tokens, address(0));
         }
@@ -1222,6 +1242,12 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         plain.memo = keccak256("memo");
         Withdrawal memory bounceBack = _plain(address(token1), charlie, 2 * MAX);
         bounceBack.fallbackNonce = 0;
+        // An issuer payout is planned like a deposit bounce-back, and its record also has a memo.
+        // More than this payout is expected, so its slot is not freed for the record's.
+        Withdrawal memory payout = _plain(address(token1), anyone, 2 * MAX);
+        payout.fallbackNonce = 0;
+        payout.memo = bytes32(uint256(1));
+        _expectIssuerPayout(address(token1), anyone, 2 * MAX + 1);
 
         uint256 snapshot = vm.snapshotState();
         uint256 firstAlone = _processWithdrawalsGas(_one(first));
@@ -1233,6 +1259,11 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         uint256 withBounceBack = _processWithdrawalsGas(_two(first, bounceBack));
         (, uint64 tail) = _queue(address(token1));
         assertEq(tail, 1);
+        vm.revertToState(snapshot);
+        uint256 payoutAlone = _processWithdrawalsGas(_one(payout));
+        vm.revertToState(snapshot);
+        uint256 withPayout = _processWithdrawalsGas(_two(first, payout));
+        assertEq(_record(address(token1), 0).memo, payout.memo);
 
         assertLe(INTRINSIC_GAS + ITEM_CALLDATA_GAS + firstAlone, TX_OVERHEAD_GAS + SIMPLE_ITEM_GAS);
         assertLe(
@@ -1241,6 +1272,10 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         );
         assertLe(ITEM_CALLDATA_GAS + withPlain - firstAlone, SIMPLE_ITEM_GAS);
         assertLe(ITEM_CALLDATA_GAS + withBounceBack - firstAlone, BOUNCEBACK_ITEM_GAS);
+        assertLe(
+            INTRINSIC_GAS + ITEM_CALLDATA_GAS + payoutAlone, TX_OVERHEAD_GAS + BOUNCEBACK_ITEM_GAS
+        );
+        assertLe(ITEM_CALLDATA_GAS + withPayout - firstAlone, BOUNCEBACK_ITEM_GAS);
     }
 
     /// @notice Drains fit what the sequencer reserves for them, with cold accounts, no storage
@@ -1252,14 +1287,18 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         _assertDrainFits(_kinds(DrainedRecord.RefundPaid), false);
         _assertDrainFits(_kinds(DrainedRecord.RefundParked), false);
         _assertDrainFits(_kinds(DrainedRecord.Bounced), true);
+        _assertDrainFits(_kinds(DrainedRecord.IssuerPaid), false);
+        _assertDrainFits(_kinds(DrainedRecord.IssuerParked), false);
         _assertDrainFits(_kinds(DrainedRecord.Paid, DrainedRecord.RefundPaid), false);
         _assertDrainFits(_kinds(DrainedRecord.Paid, DrainedRecord.RefundParked), false);
         _assertDrainFits(_kinds(DrainedRecord.Bounced, DrainedRecord.RefundPaid), true);
         _assertDrainFits(_kinds(DrainedRecord.Paid, DrainedRecord.Bounced), true);
+        _assertDrainFits(_kinds(DrainedRecord.Paid, DrainedRecord.IssuerPaid), false);
+        _assertDrainFits(_kinds(DrainedRecord.Paid, DrainedRecord.IssuerParked), false);
 
         DrainedRecord[] memory many = new DrainedRecord[](10);
         for (uint256 i; i < many.length; ++i) {
-            many[i] = DrainedRecord(i % 4);
+            many[i] = DrainedRecord(i % 6);
         }
         _assertDrainFits(many, true);
     }

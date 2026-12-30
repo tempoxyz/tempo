@@ -44,7 +44,7 @@
             "type": "t_string_storage"
           },
           {
-            "astId": 40,
+            "astId": 41,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "logoUri",
             "offset": 0,
@@ -52,7 +52,7 @@
             "type": "t_string_storage"
           },
           {
-            "astId": 42,
+            "astId": 43,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "quoteToken",
             "offset": 0,
@@ -60,7 +60,7 @@
             "type": "t_address"
           },
           {
-            "astId": 44,
+            "astId": 45,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "nextQuoteToken",
             "offset": 0,
@@ -68,7 +68,7 @@
             "type": "t_address"
           },
           {
-            "astId": 46,
+            "astId": 47,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "transferPolicyId",
             "offset": 20,
@@ -76,7 +76,7 @@
             "type": "t_uint64"
           },
           {
-            "astId": 48,
+            "astId": 49,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "totalSupply",
             "offset": 0,
@@ -84,7 +84,7 @@
             "type": "t_uint256"
           },
           {
-            "astId": 52,
+            "astId": 53,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "balances",
             "offset": 0,
@@ -92,7 +92,7 @@
             "type": "t_mapping(t_address,t_uint256)"
           },
           {
-            "astId": 58,
+            "astId": 59,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "allowances",
             "offset": 0,
@@ -100,7 +100,7 @@
             "type": "t_mapping(t_address,t_mapping(t_address,t_uint256))"
           },
           {
-            "astId": 62,
+            "astId": 63,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "permitNonces",
             "offset": 0,
@@ -108,7 +108,7 @@
             "type": "t_mapping(t_address,t_uint256)"
           },
           {
-            "astId": 64,
+            "astId": 65,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "paused",
             "offset": 0,
@@ -116,7 +116,7 @@
             "type": "t_bool"
           },
           {
-            "astId": 66,
+            "astId": 67,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "supplyCap",
             "offset": 0,
@@ -124,7 +124,7 @@
             "type": "t_uint256"
           },
           {
-            "astId": 70,
+            "astId": 71,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "salts",
             "offset": 0,
@@ -132,7 +132,7 @@
             "type": "t_mapping(t_bytes32,t_bool)"
           },
           {
-            "astId": 72,
+            "astId": 73,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "globalRewardPerToken",
             "offset": 0,
@@ -140,7 +140,7 @@
             "type": "t_uint256"
           },
           {
-            "astId": 74,
+            "astId": 75,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "optedInSupply",
             "offset": 0,
@@ -148,12 +148,68 @@
             "type": "t_uint128"
           },
           {
-            "astId": 80,
+            "astId": 81,
             "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
             "label": "userRewardInfo",
             "offset": 0,
             "slot": "17",
             "type": "t_mapping(t_address,t_struct(UserRewardInfo)20_storage)"
+          },
+          {
+            "astId": 84,
+            "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
+            "label": "decimals",
+            "offset": 0,
+            "slot": "18",
+            "type": "t_uint8"
+          },
+          {
+            "astId": 88,
+            "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
+            "label": "frozen",
+            "offset": 0,
+            "slot": "19",
+            "type": "t_mapping(t_address,t_uint256)"
+          },
+          {
+            "astId": 90,
+            "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
+            "label": "uiMultiplier",
+            "offset": 0,
+            "slot": "20",
+            "type": "t_uint256"
+          },
+          {
+            "astId": 92,
+            "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
+            "label": "newUiMultiplier",
+            "offset": 0,
+            "slot": "21",
+            "type": "t_uint256"
+          },
+          {
+            "astId": 94,
+            "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
+            "label": "effectiveAt",
+            "offset": 0,
+            "slot": "22",
+            "type": "t_uint64"
+          },
+          {
+            "astId": 96,
+            "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
+            "label": "contractUri",
+            "offset": 0,
+            "slot": "23",
+            "type": "t_string_storage"
+          },
+          {
+            "astId": 100,
+            "contract": "tests/storage_tests/solidity/testdata/tip20.sol:TIP20",
+            "label": "extraMetadata",
+            "offset": 0,
+            "slot": "24",
+            "type": "t_mapping(t_string_memory_ptr,t_string_storage)"
           }
         ],
         "types": {
@@ -214,6 +270,18 @@
             "numberOfBytes": "32",
             "value": "t_bytes32"
           },
+          "t_mapping(t_string_memory_ptr,t_string_storage)": {
+            "encoding": "mapping",
+            "key": "t_string_memory_ptr",
+            "label": "mapping(string => string)",
+            "numberOfBytes": "32",
+            "value": "t_string_storage"
+          },
+          "t_string_memory_ptr": {
+            "encoding": "bytes",
+            "label": "string",
+            "numberOfBytes": "32"
+          },
           "t_string_storage": {
             "encoding": "bytes",
             "label": "string",
@@ -264,6 +332,11 @@
             "encoding": "inplace",
             "label": "uint64",
             "numberOfBytes": "8"
+          },
+          "t_uint8": {
+            "encoding": "inplace",
+            "label": "uint8",
+            "numberOfBytes": "1"
           }
         }
       }

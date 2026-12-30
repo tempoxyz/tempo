@@ -2,7 +2,7 @@
 use super::*;
 use tempo_precompiles::{
     storage::{PrecompileStorageProvider, evm::EvmPrecompileStorageProvider},
-    tip20::slots as tip20_slots,
+    tip20::{FREEZE_ROLE, ITIP20, slots as tip20_slots},
 };
 
 #[test_case::test_case(TempoHardfork::T1, false, 0)]
@@ -169,6 +169,57 @@ fn test_collect_fee_pre_tx_requires_max_fee_balance() {
         ),
         "fee payer must afford max_fee_per_gas, got: {result:?}"
     );
+}
+
+/// Frozen fee tokens (TIP-1126) count as missing, both when the maximum fee is checked and when the
+/// fee is collected.
+#[test]
+fn test_fee_payment_reports_the_unfrozen_balance() {
+    let fee_payer = Address::random();
+    let gas_limit = 100_000;
+    let gas_price = 1_000_000_000_000_u128;
+    let fee = calc_gas_balance_spending(gas_limit, gas_price);
+    let mut evm = storage_evm(TempoHardfork::T17);
+    StorageCtx::enter_evm_without_tip1060_accounting(&mut evm, || {
+        TIP20Setup::path_usd(fee_payer)
+            .with_issuer(fee_payer)
+            .with_role(fee_payer, FREEZE_ROLE)
+            .with_mint(fee_payer, fee)
+            .apply()?
+            .set_frozen_tokens(
+                fee_payer,
+                ITIP20::setFrozenTokensCall {
+                    account: fee_payer,
+                    amount: U256::ONE,
+                },
+            )
+    })
+    .expect("pathUSD setup succeeds");
+
+    let tx = fee_tx_env(fee_payer, PATH_USD_ADDRESS, gas_limit, gas_price);
+    let checked = TempoHandlerHooks::resolve_fee_context(&mut evm, &tx).map(drop);
+    let collected = TempoHandlerHooks::collect_fee(
+        &mut evm,
+        TempoFeeContext {
+            fee_payer,
+            fee_token: PATH_USD_ADDRESS,
+            collected: fee,
+        },
+        None,
+    );
+    for result in [checked, collected] {
+        assert_eq!(
+            result
+                .unwrap_err()
+                .external_ref::<TempoInvalidTransaction>(),
+            Some(&TempoInvalidTransaction::CollectFeePreTx(
+                FeePaymentError::InsufficientFeeTokenBalance {
+                    fee,
+                    balance: fee - U256::ONE,
+                }
+            ))
+        );
+    }
 }
 
 #[test_case::test_matrix([TempoHardfork::Genesis, TempoHardfork::T0, TempoHardfork::T1], [false, true])]

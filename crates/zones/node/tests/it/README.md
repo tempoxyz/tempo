@@ -73,7 +73,15 @@ Starts an in-process Tempo L1 dev node via `L1TestNode::start()`, then connects
 a zone node via `ZoneTestNode::start_from_l1()`. The `L1Subscriber` receives
 real blocks over WebSocket.
 
-The default L1 starts at T13. Its genesis copies the bundled Solidity verifier
+**Fork:** every fork through T15 is active from genesis, on the L1 and in its zones:
+a zone inherits the L1's schedule for every fork its own genesis does not name.
+Run the whole suite at another fork with `ZONE_TEST_FORK`, for example
+`ZONE_TEST_FORK=T17 cargo nextest run -p zone-node`. A test that needs a particular
+fork names it: `Network::fork(fork)`, `L1TestNode::start_at(fork)`, or
+`start_local_zone_with_fixture_at(fork, seed_blocks)` for an injected L1. A test of a
+transition gives the zone a genesis with its own schedule (`set_tempo_fork`).
+
+The L1's genesis copies the bundled Solidity verifier
 stub to `0xBEEF` and patches the shared portal bytecode's proof-call target to use
 that address. The patch preserves code length and requires a unique matching
 instruction sequence. Portal state, certificate domains, native precompiles, and
@@ -129,7 +137,14 @@ template (`crates/zones/chainspec/assets/zone-dev-genesis.json`, via `zone_chain
 
 - **`ZoneTestNode`** — In-process zone L2 node with RPC endpoint. Fields are
   private; use `http_url()`, `deposit_queue()`, `l1_state_cache()` getters.
-  Constructed via `start_local()`, `start_from_l1()`, or `launch(ZoneLaunch { .. })`.
+  Constructed via `start_local(fork)`, `start_from_l1()`, or `launch(ZoneLaunch { .. })`.
+  `l1_call()` sends a call on the L1 and waits for its import, `issuer_call()` does the
+  same for an issuer action (TIP-1126) and waits until the zone applied it.
+  `ZoneLaunch::checkers` installs the zone checker.
+- **`TestChecker`** — The zone checker inside a test zone, on the blocks as they are or
+  with one receipt falsified. `assert_imports()` waits until it accounted for an L1
+  block without a finding, `assert_rejects()` until it reports a zone block. The zone's
+  genesis has to be from before the portal.
 - **`L1TestNode`** — In-process Tempo L1 dev node. Fields are private; use
   `http_url()` and `ws_url()` getters. Constructed via `start()`.
 - **`Network`** — A dev L1 with zones and funded accounts:

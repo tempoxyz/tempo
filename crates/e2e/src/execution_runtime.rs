@@ -169,11 +169,13 @@ impl Builder {
                 .extra_fields
                 .insert_value("t15Time".to_string(), t15_time)
                 .unwrap();
-            // Keep T16 from activating before the overridden T15.
-            genesis
-                .config
-                .extra_fields
-                .insert("t16Time".to_string(), serde_json::Value::Null);
+            // Keep later forks from activating before the overridden T15.
+            for fork in ["t16Time", "t17Time"] {
+                genesis
+                    .config
+                    .extra_fields
+                    .insert(fork.to_string(), serde_json::Value::Null);
+            }
         }
 
         genesis.extra_data = initial_dkg_outcome.encode().into();
@@ -592,10 +594,12 @@ impl ExecutionRuntime {
                                 .extra_fields
                                 .insert_value("t15Time".to_string(), t15_time)
                                 .unwrap();
-                            genesis
-                                .config
-                                .extra_fields
-                                .insert("t16Time".to_string(), serde_json::Value::Null);
+                            for fork in ["t16Time", "t17Time"] {
+                                genesis
+                                    .config
+                                    .extra_fields
+                                    .insert(fork.to_string(), serde_json::Value::Null);
+                            }
                             chain_spec = TempoChainSpec::from_genesis(genesis);
                         }
                         Message::RunAsync(fut) => {

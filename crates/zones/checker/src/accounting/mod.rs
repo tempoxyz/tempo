@@ -25,11 +25,12 @@ impl AccountKey {
 pub(crate) struct TokenState {
     /// Sum of all nonzero account entitlements.
     pub(crate) account_total: U256,
-    /// Liability from deposits authenticated on Tempo but not yet reflected on the Zone.
+    /// Liability from deposits and distribution funding authenticated on Tempo but not yet
+    /// reflected on the Zone, and from what the Zone sent back itself but Tempo has not paid yet.
     pub(crate) pending_deposits: U256,
     /// Liability from withdrawals accepted on the Zone but not yet settled on Tempo.
     pub(crate) pending_withdrawals: U256,
-    /// Liability from refunds parked on Tempo.
+    /// Liability from refunds and issuer payouts parked on Tempo.
     pub(crate) pending_tempo_refunds: U256,
     /// Liability from withdrawal bounce-backs queued to or parked on the Zone.
     pub(crate) pending_zone_refunds: U256,
@@ -95,6 +96,11 @@ pub(crate) enum Effect {
         token: Address,
         kind: LiabilityKind,
         change: BalanceChange,
+    },
+    /// Empty every account of a cancelled asset, whose whole supply was `supply`.
+    CancelAsset {
+        token: Address,
+        supply: U256,
     },
 }
 
@@ -258,6 +264,9 @@ impl State {
                 kind,
                 change,
             } => self.change_liability(token, kind, change, tokens),
+            Effect::CancelAsset { token, supply } => {
+                self.cancel_asset(token, supply, accounts, tokens)
+            }
         }
     }
 
@@ -305,6 +314,35 @@ impl State {
 
         previous.entry(token).or_insert(Some(previous_state));
         self.tokens.insert(token, state);
+        Ok(())
+    }
+
+    fn cancel_asset(
+        &mut self,
+        token: Address,
+        supply: U256,
+        accounts: &mut BTreeMap<AccountKey, Option<U256>>,
+        tokens: &mut BTreeMap<Address, Option<TokenState>>,
+    ) -> Result<(), AccountingError> {
+        let state = self
+            .tokens
+            .get_mut(&token)
+            .ok_or(AccountingError::UnknownToken { token })?;
+        if state.account_total != supply {
+            return Err(AccountingError::SupplyMismatch {
+                token,
+                expected: state.account_total,
+                actual: supply,
+            });
+        }
+
+        tokens.entry(token).or_insert(Some(*state));
+        state.account_total = U256::ZERO;
+        let start = AccountKey::new(token, Address::ZERO);
+        let end = AccountKey::new(token, Address::repeat_byte(0xff));
+        for (key, balance) in self.accounts.extract_if(start..=end, |_, _| true) {
+            accounts.entry(key).or_insert(Some(balance));
+        }
         Ok(())
     }
 

@@ -32,7 +32,7 @@ use crate::{
 #[cfg(any(test, feature = "test-utils"))]
 use crate::{
     STABLECOIN_DEX_ADDRESS, error::TempoPrecompileError, stablecoin_dex::StablecoinDEX,
-    tip_fee_manager::TipFeeManager,
+    tip_fee_manager::TipFeeManager, tip403_registry::ALLOW_ALL_POLICY_ID,
 };
 #[cfg(test)]
 use alloy::primitives::Bytes;
@@ -174,6 +174,7 @@ enum Action {
 pub struct TIP20Setup {
     action: Action,
     quote_token: Option<Address>,
+    decimals: Option<u8>,
     admin: Option<Address>,
     salt: Option<B256>,
     roles: Vec<(Address, B256)>,
@@ -240,6 +241,13 @@ impl TIP20Setup {
     /// Set a custom quote token (default: pathUSD).
     pub fn quote_token(mut self, token: Address) -> Self {
         self.quote_token = Some(token);
+        self
+    }
+
+    /// Create the token through the factory overload that takes decimals (T17+). Only applies to new
+    /// tokens.
+    pub fn with_decimals(mut self, decimals: u8) -> Self {
+        self.decimals = Some(decimals);
         self
     }
 
@@ -330,17 +338,19 @@ impl TIP20Setup {
                 let admin = self.admin.expect("initializing a token requires an admin");
                 let quote = self.quote_token.unwrap_or(PATH_USD_ADDRESS);
                 let salt = self.salt.unwrap_or_else(B256::random);
-                let token_address = factory.create_token(
+                let create = tip20_factory::createTokenCall {
+                    name: name.to_string(),
+                    symbol: symbol.to_string(),
+                    currency,
+                    quoteToken: quote,
                     admin,
-                    tip20_factory::createTokenCall {
-                        name: name.to_string(),
-                        symbol: symbol.to_string(),
-                        currency,
-                        quoteToken: quote,
-                        admin,
-                        salt,
-                    },
-                )?;
+                    salt,
+                };
+                let token_address = match self.decimals {
+                    Some(decimals) => factory
+                        .create_token_with_decimals(admin, with_decimals(create, decimals))?,
+                    None => factory.create_token(admin, create)?,
+                };
                 TIP20Token::from_address(token_address)?
             }
             Action::ConfigureToken { address } => {
@@ -404,6 +414,26 @@ impl TIP20Setup {
     pub fn expect_tip20_err(self, expected: TIP20Error) {
         let result = self.apply();
         assert!(result.is_err_and(|err| err == TempoPrecompileError::TIP20(expected)));
+    }
+}
+
+/// Extends `create` to the factory overload that takes decimals, without a logo and with the policy
+/// an ordinary token starts with.
+#[cfg(any(test, feature = "test-utils"))]
+fn with_decimals(
+    create: tip20_factory::createTokenCall,
+    decimals: u8,
+) -> tip20_factory::createTokenWithDecimalsCall {
+    tip20_factory::createTokenWithDecimalsCall {
+        name: create.name,
+        symbol: create.symbol,
+        currency: create.currency,
+        quoteToken: create.quoteToken,
+        admin: create.admin,
+        salt: create.salt,
+        logoURI: String::new(),
+        decimals,
+        transferPolicyId: ALLOW_ALL_POLICY_ID,
     }
 }
 

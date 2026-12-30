@@ -1,7 +1,7 @@
 //! Configurable accounts across a real Tempo L1 and a zone: Tempo owns every configuration change,
 //! and the zone applies it once its anchor includes the Tempo block (TIP-1154).
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use alloy::{
     eips::BlockId,
@@ -36,7 +36,6 @@ use tempo_primitives::{
     transaction::{Call, KeyAuthorization, TempoSignature, TempoTransaction},
 };
 use test_case::test_case;
-use zone_chainspec::{ZoneChainSpec, genesis_template};
 use zone_node::rpc::auth::build_token_fields;
 use zone_spf::{SpfConfig, prove_zone_batch};
 
@@ -584,9 +583,7 @@ async fn test_batch_with_a_changed_account_proves(change: Change) -> eyre::Resul
         },
     )
     .await?;
-    let mut genesis = genesis_template()?;
-    genesis.config.chain_id = env.zone_chain.chain_id;
-    let config = SpfConfig::new(Arc::new(ZoneChainSpec::from_genesis(genesis)?));
+    let config = SpfConfig::new(zone.chain_spec());
     let witness = batch_witness(l1, zone, portal, from, to).await?;
 
     let output = prove_zone_batch(&config, witness.clone())?;

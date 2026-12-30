@@ -46,6 +46,8 @@ fn zone_portal_slot_constants_match_solidity() {
         ("depositBuckets", portal::slots::DEPOSIT_BUCKETS),
         ("_withdrawalLimits", portal::slots::WITHDRAWAL_LIMITS),
         ("_queuedWithdrawals", portal::slots::QUEUED_WITHDRAWALS),
+        ("_issuerActions", portal::slots::ISSUER_ACTIONS),
+        ("_issuerPayees", portal::slots::ISSUER_PAYEES),
     ]
     .map(|(name, slot)| RustStorageSlot::new(name, slot));
     let packed = [
@@ -108,6 +110,31 @@ fn zone_portal_withdrawal_limit_structs_match_solidity() {
     };
     if let Err(errors) = compare_nested_struct_type(&solidity, "struct QueuedWithdrawal", &record) {
         panic!("QueuedWithdrawal layout mismatch:\n{}", errors.join("\n"));
+    }
+}
+
+#[test]
+fn zone_portal_issuer_action_structs_match_solidity() {
+    let path = artifact("ZonePortal");
+    let solidity = load_foundry_layout(&path).expect("ZonePortal artifact");
+    let actions = {
+        use portal::__packing_portal_issuer_actions::*;
+        struct_fields!(
+            portal::slots::ISSUER_ACTIONS,
+            cancelled,
+            payout_token_count,
+            is_payout_token
+        )
+    };
+    if let Err(errors) = compare_struct_members(&solidity, "_issuerActions", &actions) {
+        panic!("IssuerActions layout mismatch:\n{}", errors.join("\n"));
+    }
+    let payee = {
+        use portal::__packing_portal_issuer_payee::*;
+        struct_fields!(alloy::primitives::U256::ZERO, expected, owed)
+    };
+    if let Err(errors) = compare_nested_struct_type(&solidity, "struct IssuerPayee", &payee) {
+        panic!("IssuerPayee layout mismatch:\n{}", errors.join("\n"));
     }
 }
 

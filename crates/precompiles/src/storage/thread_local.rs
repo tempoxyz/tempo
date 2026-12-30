@@ -307,6 +307,26 @@ impl StorageCtx {
         Self::with_storage(|s| s.set_tip1060_storage_credits(enabled))
     }
 
+    /// Runs `f` with TIP-1060 storage-credit accounting off, and then restores the setting it found.
+    ///
+    /// For slots the protocol writes on behalf of an account that did not ask for them: it pays the
+    /// plain storage price instead of the one of a new storage credit.
+    pub fn without_tip1060_storage_credits<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let previous = self.0;
+                StorageCtx::with_storage(|s| s.set_tip1060_storage_credits(previous));
+            }
+        }
+        let _restore = Restore(Self::with_storage(|s| {
+            let previous = s.tip1060_storage_credits();
+            s.set_tip1060_storage_credits(false);
+            previous
+        }));
+        f()
+    }
+
     /// Enables or disables minting new TIP-1060 storage credits for subsequent storage clears.
     pub fn set_tip1060_storage_credit_minting(&mut self, enabled: bool) {
         Self::with_storage(|s| s.set_tip1060_storage_credit_minting(enabled))
@@ -685,6 +705,22 @@ mod tests {
             }
             assert_eq!(ctx.sload(addr, key).unwrap(), U256::from(99));
         });
+    }
+
+    #[test]
+    fn test_scope_without_storage_credits_restores_the_setting() {
+        for enabled in [true, false] {
+            let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T7);
+            storage.set_tip1060_storage_credits(enabled);
+            let result = StorageCtx::enter(&mut storage, || {
+                StorageCtx.without_tip1060_storage_credits(|| {
+                    assert!(!StorageCtx::with_storage(|s| s.tip1060_storage_credits()));
+                    Err::<(), _>(TempoPrecompileError::OutOfGas)
+                })
+            });
+            assert_eq!(result, Err(TempoPrecompileError::OutOfGas));
+            assert_eq!(storage.tip1060_storage_credits(), enabled);
+        }
     }
 
     #[test]

@@ -5,6 +5,8 @@ import {
     Deposit,
     DepositPayload,
     DepositType,
+    Distribution,
+    ForcedWithdrawal,
     WithdrawalBounceBackDeposit
 } from "../../src/runtime/interfaces/IZone.sol";
 import { DepositQueueLib } from "../../src/runtime/libraries/DepositQueueLib.sol";
@@ -30,6 +32,7 @@ contract DepositQueueLibTest is Test {
     using stdJson for string;
 
     string internal constant DEPOSIT_HASH_FIXTURE_PATH = "/test/fixtures/depositHashChain.json";
+    string internal constant ISSUER_ACTION_FIXTURE_PATH = "/test/fixtures/issuerActionHashes.json";
 
     address public alice = address(0x200);
     address public bob = address(0x300);
@@ -183,6 +186,37 @@ contract DepositQueueLibTest is Test {
         bytes32 newHash = DepositQueueLib.enqueueDeposit(previousHash, ed);
 
         assertEq(newHash, expectedHash);
+    }
+
+    /// @notice The Rust side checks its hashes against the same file, in
+    ///         crates/contracts/src/zones/tests.rs.
+    function test_enqueueIssuerActions_matchSharedFixture() public view {
+        string memory json =
+            vm.readFile(string.concat(vm.projectRoot(), ISSUER_ACTION_FIXTURE_PATH));
+
+        bytes32 distributionHash = DepositQueueLib.enqueueDistribution(
+            json.readBytes32(".previousHash"),
+            Distribution({
+                asset: json.readAddress(".distribution.asset"),
+                payoutToken: json.readAddress(".distribution.payoutToken"),
+                rate: json.readUint(".distribution.rate"),
+                funding: json.readUint(".distribution.funding"),
+                cancelAsset: json.readBool(".distribution.cancelAsset"),
+                refundRecipient: json.readAddress(".distribution.refundRecipient")
+            })
+        );
+        assertEq(distributionHash, json.readBytes32(".distributionHash"));
+
+        bytes32 forcedWithdrawalHash = DepositQueueLib.enqueueForcedWithdrawal(
+            distributionHash,
+            ForcedWithdrawal({
+                asset: json.readAddress(".forcedWithdrawal.asset"),
+                account: json.readAddress(".forcedWithdrawal.account"),
+                amount: json.readUint(".forcedWithdrawal.amount"),
+                to: json.readAddress(".forcedWithdrawal.to")
+            })
+        );
+        assertEq(forcedWithdrawalHash, json.readBytes32(".forcedWithdrawalHash"));
     }
 
     function test_enqueueDeposit_mixedQueue() public pure {

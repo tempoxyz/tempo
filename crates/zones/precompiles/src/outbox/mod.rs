@@ -8,14 +8,15 @@ use alloc::vec::Vec;
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use tempo_contracts::zones::{
-    IZoneOutbox, Withdrawal, ZoneDepositAddress, ZoneOutboxError, ZoneOutboxEvent,
-    ZonePortal::Role, ZonePortalError,
+    IZoneOutbox, Withdrawal, ZoneDepositAddress, ZoneIssuerActionsError, ZoneOutboxError,
+    ZoneOutboxEvent, ZonePortal::Role, ZonePortalError,
 };
 use tempo_precompiles::{
     Result as TempoResult,
     error::TempoPrecompileError,
     storage::{ContractStorage, Handler, Mapping},
     tip20::{ITIP20, TIP20Error, TIP20Token},
+    zone_issuer_actions::ZoneIssuerActions,
 };
 use tempo_precompiles_macros::{Storable, contract};
 use zone_primitives::constants::{
@@ -211,6 +212,12 @@ impl ZoneOutbox {
         if !zone_token.is_initialized()? {
             return Err(TempoPrecompileError::from(TIP20Error::uninitialized()).into());
         }
+        // +T17: Before the policy checks, so that a holder learns why the token can't leave.
+        if self.storage.spec().is_t17()
+            && ZoneIssuerActions::new().is_asset_cancelled(call.token)?
+        {
+            return Err(ZoneIssuerActionsError::asset_cancelled().into());
+        }
         self.validate_withdrawal_policy(l1, call.token, call.to, call.gasLimit)?;
         // The sender's org must allow the Tempo destination, and the bounce-back to the fallback
         // recipient must follow an org edge.
@@ -309,6 +316,35 @@ impl ZoneOutbox {
         }
 
         self.enqueue(PendingWithdrawal::from_bounce_back(call), 0)
+    }
+
+    /// +T17 (TIP-1126): Sends `amount` of `token` to the issuer's recipient on Tempo. Does nothing
+    /// for zero.
+    ///
+    /// The portal tells it from a deposit bounce-back by the memo, the number of the queue entry
+    /// that asked for the payout.
+    pub(crate) fn enqueue_issuer_payout(
+        &mut self,
+        token: Address,
+        to: Address,
+        amount: U256,
+        id: u64,
+    ) -> ZoneResult<()> {
+        if amount.is_zero() {
+            return Ok(());
+        }
+
+        self.enqueue(
+            PendingWithdrawal {
+                token,
+                to,
+                // The portal queues amounts that fit. An error here would stop the zone.
+                amount: amount.saturating_to(),
+                memo: U256::from(id).into(),
+                ..Default::default()
+            },
+            0,
+        )
     }
 
     pub(crate) fn consume_fallback_recipient(

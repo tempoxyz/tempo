@@ -487,10 +487,13 @@ impl ZoneEngine {
                     .filter_map(|deposit| match deposit {
                         L1Deposit::Deposit(deposit) => Some(deposit.sender),
                         // Virtual deposits are rejected through `QueuedDeposit.rejected` and
-                        // symmetric deposits by withholding their opening, both below.
+                        // symmetric deposits by withholding their opening, both below. The zone
+                        // can't reject the other entries.
                         L1Deposit::WithdrawalBounceBack(_)
                         | L1Deposit::ZoneVirtual(_)
-                        | L1Deposit::Symmetric(_) => None,
+                        | L1Deposit::Symmetric(_)
+                        | L1Deposit::Distribution(_)
+                        | L1Deposit::ForcedWithdrawal(_) => None,
                     })
                     .collect::<Vec<_>>()
             });

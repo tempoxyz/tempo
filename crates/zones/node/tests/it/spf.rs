@@ -27,7 +27,7 @@ use tempo_precompiles::{
 };
 use tempo_primitives::TempoHeader;
 use test_case::test_case;
-use zone_chainspec::ZoneChainSpec;
+use zone_chainspec::{ZoneChainSpec, test_utils::set_tempo_fork};
 use zone_rpc::types::ZoneExecutionWitness;
 use zone_spf::{
     BatchWitness, PublicInputs, SpfConfig, TempoImport, TempoStateWitness, ZoneBlock,
@@ -35,7 +35,7 @@ use zone_spf::{
 };
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, TIP20_TX_GAS, alloc_precompile_writes,
+    DEFAULT_TIMEOUT, TIP20_TX_GAS, alloc_precompile_writes, default_fork,
     start_local_zone_with_fixture_and_withdrawal_batch_interval,
 };
 
@@ -416,6 +416,8 @@ fn state_changing_transaction(recipient: Address) -> TransactionRequest {
 
 fn funded_zone_genesis() -> Genesis {
     let mut genesis = zone_chainspec::genesis_template().expect("valid Zone genesis template");
+    // Explicit, so that the running zone and `spf_config` execute at the same fork.
+    set_tempo_fork(&mut genesis, default_fork(), 0);
     let sender = address!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266");
     let fee_balance_slot = sender.mapping_slot(tip20_slots::BALANCES);
     genesis

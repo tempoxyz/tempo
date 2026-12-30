@@ -1280,7 +1280,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_cross_org_deposit_transfer_and_settlement() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
-    let l1 = L1TestNode::start_at_t15().await?;
+    let l1 = L1TestNode::start().await?;
     let portal = l1.deploy_zone().await?;
     let zone = ZoneTestNode::launch(ZoneLaunch {
         dev_org: false,

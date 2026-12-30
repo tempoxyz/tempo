@@ -1,6 +1,7 @@
 use alloy::{
     consensus::Transaction,
     network::ReceiptResponse,
+    providers::ProviderBuilder,
     signers::{SignerSync, local::PrivateKeySigner},
     sol_types::SolCall,
 };
@@ -17,11 +18,11 @@ use reth_transaction_pool::{
 };
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 use tempo_chainspec::spec::TEMPO_T1_BASE_FEE;
-use tempo_contracts::precompiles::{ITIP20, ITIP403Registry, ITIPFeeAMM, OUSD_ADDRESS};
+use tempo_contracts::precompiles::{IRolesAuth, ITIP20, ITIP403Registry, ITIPFeeAMM, OUSD_ADDRESS};
 use tempo_precompiles::{
     DEFAULT_FEE_TOKEN, TIP_FEE_MANAGER_ADDRESS, TIP403_REGISTRY_ADDRESS,
     tip_fee_manager::TipFeeManager,
-    tip20::{TIP20Token, slots},
+    tip20::{FREEZE_ROLE, TIP20Token, slots},
 };
 use tempo_primitives::{
     TempoTransaction, TempoTxEnvelope,
@@ -761,6 +762,96 @@ async fn test_evict_txs_on_transfer_policy_change() -> eyre::Result<()> {
 
     // Whitelisted transaction should still be in the pool
     node1.wait_for_pooled([whitelisted_hash]).await?;
+
+    Ok(())
+}
+
+/// Test that transactions leave the pool when a freeze takes the fee tokens their payer needs, and
+/// that the pool does not accept them again.
+///
+/// The transactions miss a nonce, so no block includes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_evict_txs_of_frozen_fee_payer() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut node = TestNodeBuilder::new().build_with_node_access().await?.node;
+    let sign = |signer: &PrivateKeySigner, nonce, gas_limit, calls| -> eyre::Result<_> {
+        let tx = TempoTransaction {
+            chain_id: 1337,
+            nonce,
+            max_priority_fee_per_gas: TEMPO_T1_BASE_FEE as u128,
+            max_fee_per_gas: TEMPO_T1_BASE_FEE as u128,
+            gas_limit,
+            calls,
+            fee_token: Some(DEFAULT_FEE_TOKEN),
+            ..Default::default()
+        };
+        let signature = signer.sign_hash_sync(&tx.signature_hash())?;
+        let envelope: TempoTxEnvelope = tx.into_signed(signature.into()).into();
+        Ok(envelope.try_into_recovered()?)
+    };
+
+    let admin = test_signer(0);
+    let payer = test_signer(1);
+    let calls = vec![Call::new(Address::ZERO, Bytes::new())];
+    let frozen_tx = sign(&payer, 1, 1_000_000, calls.clone())?;
+    let other_tx = sign(&test_signer(2), 1, 1_000_000, calls)?;
+    for tx in [&frozen_tx, &other_tx] {
+        node.inner
+            .pool
+            .add_consensus_transaction(tx.clone(), TransactionOrigin::Local)
+            .await?;
+    }
+
+    // One base unit less than the fee stays unfrozen.
+    let fee = calc_gas_balance_spending(1_000_000, TEMPO_T1_BASE_FEE as u128);
+    let token = ITIP20::new(
+        DEFAULT_FEE_TOKEN,
+        ProviderBuilder::new().connect_http(node.rpc_url()),
+    );
+    let balance = token.balanceOf(payer.address()).call().await?;
+    let freeze = sign(
+        &admin,
+        0,
+        5_000_000,
+        vec![
+            Call::new(
+                DEFAULT_FEE_TOKEN,
+                IRolesAuth::grantRoleCall {
+                    role: FREEZE_ROLE,
+                    account: admin.address(),
+                }
+                .abi_encode(),
+            ),
+            Call::new(
+                DEFAULT_FEE_TOKEN,
+                ITIP20::setFrozenTokensCall {
+                    account: payer.address(),
+                    amount: balance - fee + U256::ONE,
+                }
+                .abi_encode(),
+            ),
+        ],
+    )?;
+    let mined = node.mine_signed([freeze]).await?;
+    assert!(mined.receipts[0].status());
+    node.wait_for_pool_removal([*frozen_tx.tx_hash()]).await?;
+    assert!(node.inner.pool.contains(other_tx.tx_hash()));
+    assert_eq!(token.balanceOf(payer.address()).call().await?, balance);
+
+    let err = node
+        .inner
+        .pool
+        .add_consensus_transaction(frozen_tx, TransactionOrigin::Local)
+        .await
+        .unwrap_err();
+    let PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Consensus(
+        InvalidTransactionError::InsufficientFunds(err),
+    )) = err.kind
+    else {
+        panic!("expected insufficient funds, got {err:?}");
+    };
+    assert_eq!((err.got, err.expected), (fee - U256::ONE, fee));
 
     Ok(())
 }

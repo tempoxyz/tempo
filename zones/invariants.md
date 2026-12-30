@@ -40,9 +40,9 @@ for auditors, invariant/fuzz test authors, and production monitoring.
 | `TEMPO-ZONE-TOKEN-ENABLEMENT-BINDING` | Every non-genesis `advanceTempo` hashes the exact ordered token-address and metadata delta from `ZoneInbox.processedTokenEnablementHash`, requires equality with `ZonePortal.tokenEnablementHash` at the final imported Tempo state, and initializes all entries before processing deposits | 🔴 | A sequencer can omit or alter an irreversible enablement, causing enabled-token deposits to bounce permanently and locking the asset out of the zone |
 | `TEMPO-ZONE-TOKEN-DEPOSIT-PAUSE-ONLY` | Pausing a token only disables new deposits; withdrawals for enabled tokens remain requestable and processable | 🔴 | Admin can lock users inside the zone by pausing deposits |
 | `TEMPO-ZONE-MESSENGER-AUTH` | The shared messenger only relays when `msg.sender == ZoneFactory.zones(zoneId).portal` | 🟡 | A caller can spoof a source zone or invoke receiver callbacks outside the portal-controlled withdrawal path |
-| `TEMPO-ZONE-SUPPLY-SOLVENCY` | For each token, zone-side total supply equals accepted deposits plus withdrawal bounce-backs minus requested withdrawals minus deposit bounce-backs | 🔴 | The zone can mint unbacked tokens or burn user funds without matching L1 release |
-| `TEMPO-ZONE-PORTAL-SOLVENCY` | Portal token balance plus paid-out/parked refunds is sufficient for all unwithdrawn zone supply and pending withdrawals | 🔴 | Portal cannot honor exits, causing direct loss or insolvency |
-| `TEMPO-ZONE-MINT-BURN-AUTHORITY` | Only `ZoneInbox` can mint zone tokens and only `ZoneOutbox` can burn zone tokens | 🔴 | Unauthorized mint or burn breaks bridge accounting and can steal or destroy funds |
+| `TEMPO-ZONE-SUPPLY-SOLVENCY` | For each token, zone-side total supply equals accepted deposits plus withdrawal bounce-backs minus requested withdrawals minus deposit bounce-backs; from T17 also plus what distributions kept, minus forced withdrawals and minus what a cancellation returned | 🔴 | The zone can mint unbacked tokens or burn user funds without matching L1 release |
+| `TEMPO-ZONE-PORTAL-SOLVENCY` | Portal token balance plus paid-out/parked refunds is sufficient for all unwithdrawn zone supply and pending withdrawals; from T17 also for `issuerPayouts` and queued fundings | 🔴 | Portal cannot honor exits, causing direct loss or insolvency |
+| `TEMPO-ZONE-MINT-BURN-AUTHORITY` | Only `ZoneInbox` can mint zone tokens and only `ZoneOutbox` can burn zone tokens, except that from T17 applying an issuer's queue entry mints payouts to the ledger and burns forced withdrawals and cancelled assets | 🔴 | Unauthorized mint or burn breaks bridge accounting and can steal or destroy funds |
 
 ### Deposits
 
@@ -93,6 +93,23 @@ for auditors, invariant/fuzz test authors, and production monitoring.
 | `TEMPO-ZONE-DEPOSIT-BOUNCEBACK-FEE-NONBLOCKING` | A failed deposit-bounce-back fee transfer never reverts `processWithdrawal`; processing completes and the admin keeps the fee only when its transfer succeeds | 🟡 | A fee-transfer failure can stall the withdrawal queue or block exits |
 | `TEMPO-ZONE-BOUNCEBACK-FUNDS-PRESERVED` | When a bounce-back's final transfer/mint reverts, funds are credited to `_refunds[token][recipient]` (portal-side for deposit bounce-backs, `ZoneInbox`-side for withdrawal bounce-backs) and `claimRefund` zeroes the balance before paying | 🔴 | Funds whose bounce-back fails can be lost, double-claimed, or stuck |
 | `TEMPO-ZONE-BOUNCEBACK-TERMINAL` | Internal withdrawal bounce-backs are the only `DepositType.WithdrawalBounceBack` entries; their canonical payload contains only `token`, the encoded fallback nonce in `to`, and `amount`. Rejected or malformed bounce-back entries revert, and a failed bounce-back routes to the refund registry instead of re-bouncing | 🔴 | A bounce-back can re-bounce indefinitely, looping the deposit/withdrawal queues or stalling processing |
+
+### Issuer Actions (T17, TIP-1126)
+
+| ID | Assertion | Crit | Impact |
+|---|---|---|---|
+| `TEMPO-ZONE-ISSUER-ROLE-ONLY` | `distribute` and `forceWithdraw` succeed only for a caller that holds the required roles on `asset` itself | 🔴 | A stranger can cancel an asset, or seize the balance of a holder |
+| `TEMPO-ZONE-ISSUER-ENTRY-NONBLOCKING` | No content of a `Distribution` or `ForcedWithdrawal` entry makes `advanceTempo` fail or exceed its gas limit with a full bucket | 🔴 | One issuer can stop the zone for everybody |
+| `TEMPO-ZONE-ISSUER-ENTRY-NOT-REJECTABLE` | The sequencer cannot mark an issuer's entry as rejected | 🟡 | The operator of a zone can shield a holder from a court order, or withhold a dividend |
+| `TEMPO-ZONE-DISTRIBUTION-CONSERVATION` | For every distribution, what the zone keeps plus the refund equals the funding, and all payouts together never exceed what the zone keeps | 🔴 | Unbacked payout tokens in the zone, or money lost in the portal |
+| `TEMPO-ZONE-DISTRIBUTION-RECORD-POINT` | An account is paid for exactly the balance it held when the entry was applied, whoever holds the tokens later | 🔴 | A buyer after the record point is paid, or a seller is not |
+| `TEMPO-ZONE-DISTRIBUTION-ONCE` | Each entitlement is settled once and each claimable amount is paid once | 🔴 | Double payment out of other holders' money |
+| `TEMPO-ZONE-LEDGER-SOLVENCY` | The ledger's balance of each token covers all amounts that holders have settled or can still settle | 🔴 | The last holders to claim are not paid |
+| `TEMPO-ZONE-CANCELLED-ASSET-DEAD` | After a cancelling distribution, the zone's supply of the asset is zero, and no transfer, mint, withdrawal request, or deposit of it succeeds | 🔴 | A converted asset keeps circulating next to the money it was exchanged for |
+| `TEMPO-ZONE-ISSUER-PAYOUT-BOUND` | Issuer payouts of a token to a recipient never exceed what issuers' calls made the portal expect for them | 🔴 | A dishonest operator, or the issuer of another token, drains the portal past its access rules |
+| `TEMPO-ZONE-ISSUER-PAYOUT-NONBLOCKING` | An issuer payout that cannot be delivered is kept in `issuerPayouts` and never reverts the batch or bounces back into the zone | 🟡 | One bad recipient stops all withdrawals |
+| `TEMPO-ZONE-PENDING-READ-PRIVACY` | `pendingDistribution(asset, payoutToken, account)` answers only `account` or a caller `ZoneIdentity.canRead` allows for it | 🟡 | Anyone can compute a holder's position from its payout |
+| `TEMPO-ZONE-TOKEN-STATE-MIRROR` | Name, symbol, decimals, UI multiplier, and metadata of a zone token equal Tempo's at the zone's anchor, and no zone transaction writes them | 🟡 | Wallets show another amount or another asset than the issuer published |
 
 ### Batch Submission and Proofs
 

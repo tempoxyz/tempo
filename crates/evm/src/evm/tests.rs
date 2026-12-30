@@ -36,7 +36,7 @@ use tempo_precompiles::{
     storage_credits::{CreditMode, StorageCredits},
     test_util::TIP20Setup,
     tip_fee_manager::TipFeeManager,
-    tip20::{ITIP20, TIP20Token},
+    tip20::{BURN_AT_ROLE, FREEZE_ROLE, ITIP20, TIP20Token},
 };
 use tempo_primitives::{
     AASigned, TempoTransaction, TempoTxEnvelope,
@@ -4441,6 +4441,73 @@ fn test_fee_fallback_skips_underfunded_token() -> eyre::Result<()> {
     )
 }
 
+/// Frozen tokens cannot pay fees, so a token counts with its unfrozen part only (TIP-1126).
+#[test]
+fn test_fee_fallback_skips_frozen_token() -> eyre::Result<()> {
+    let (mut evm, payer, tokens) =
+        create_fee_fallback_evm(TempoHardfork::T17, [2_000_000, 2_000_000], 1)?;
+    with_fee_fallback_storage(&mut evm, || {
+        let mut token = TIP20Token::from_address(tokens[0])?;
+        token.grant_role_internal(payer, FREEZE_ROLE)?;
+        token.set_frozen_tokens(
+            payer,
+            ITIP20::setFrozenTokensCall {
+                account: payer,
+                amount: U256::from(1_000_001),
+            },
+        )
+    })?;
+    let result = evm.transact_commit(fee_fallback_tx(
+        payer,
+        IDENTITY_PRECOMPILE,
+        Bytes::new(),
+        FEE_FALLBACK_GAS_PRICE,
+    ))?;
+    assert!(result.status);
+    assert!(result.tx_gas_used() > 0);
+    assert_fee_fallback_balances(
+        &mut evm,
+        payer,
+        tokens,
+        [2_000_000, 2_000_000 - result.tx_gas_used()],
+    )
+}
+
+/// A freeze reaches what is left after the maximum fee was taken, and what the payer gets back of that
+/// fee stays unfrozen (TIP-1126).
+#[test]
+fn test_fee_refund_after_freeze_is_unfrozen() -> eyre::Result<()> {
+    let (mut evm, payer, [token, _]) =
+        create_fee_fallback_evm(TempoHardfork::T17, [3_000_000, 0], 0)?;
+    with_fee_fallback_storage(&mut evm, || {
+        TIP20Token::from_address(token)?.grant_role_internal(payer, FREEZE_ROLE)
+    })?;
+    let amount = U256::from(2_000_000);
+    let freeze = ITIP20::setFrozenTokensCall {
+        account: payer,
+        amount,
+    };
+    let result = evm.transact_commit(fee_fallback_tx(
+        payer,
+        token,
+        freeze.abi_encode().into(),
+        FEE_FALLBACK_GAS_PRICE,
+    ))?;
+    assert!(result.status);
+
+    with_fee_fallback_storage(&mut evm, || {
+        let token = TIP20Token::from_address(token)?;
+        let refund = U256::from(1_000_000 - result.tx_gas_used());
+        assert_eq!(token.balances[payer].read()?, refund);
+        assert_eq!(
+            token.balance_of(ITIP20::balanceOfCall { account: payer })?,
+            amount + refund
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
 #[test]
 fn test_fee_fallback_exact_balance_is_enough() -> eyre::Result<()> {
     let (mut evm, payer, tokens) =
@@ -4694,5 +4761,74 @@ fn test_fee_fallback_records_affordability_instead_of_exact_balances(
         StorageAction::Sload(token, slot, _) if tokens.contains(token)
             && *slot == TIP20Token::from_address_unchecked(*token).balances[payer].slot()
     )));
+    Ok(())
+}
+
+/// Calls from before TIP-1126 cost what they did unless they take frozen tokens, and even then they
+/// create no storage slot.
+#[test]
+fn test_only_taken_frozen_tokens_cost_gas() -> eyre::Result<()> {
+    let issuer = Address::repeat_byte(0xaa);
+    let holder = Address::repeat_byte(0x11);
+    let amount = U256::from(10);
+    let calls = [
+        ITIP20::transferCall { to: holder, amount }.abi_encode(),
+        ITIP20::transferFromCall {
+            from: holder,
+            to: issuer,
+            amount,
+        }
+        .abi_encode(),
+        ITIP20::mintCall { to: holder, amount }.abi_encode(),
+        ITIP20::burnCall { amount }.abi_encode(),
+        ITIP20::burnAtCall {
+            from: holder,
+            amount,
+        }
+        .abi_encode(),
+    ];
+    let mut costs = Vec::new();
+    for spec in [TempoHardfork::T16, TempoHardfork::T17] {
+        let mut evm = funded_evm(spec, 1_000, issuer);
+        create_storage_credits_account(&mut evm);
+        let token = with_fee_fallback_storage(&mut evm, || {
+            TIP20Setup::path_usd(issuer).apply()?;
+            TIP20Setup::create("Acme Corp", "ACME", issuer)
+                .with_issuer(issuer)
+                .with_role(issuer, BURN_AT_ROLE)
+                .with_role(issuer, FREEZE_ROLE)
+                .with_mint(issuer, U256::from(100))
+                .with_mint(holder, U256::from(100))
+                .with_approval(holder, issuer, U256::from(100))
+                .apply()
+        })?
+        .address();
+        let mut nonce = 0;
+        let mut gas = |input: &[u8]| -> eyre::Result<u64> {
+            let input = Bytes::copy_from_slice(input);
+            let tx = legacy_tx_env(issuer, nonce, token.into(), input, 1_000_000);
+            nonce += 1;
+            let result = evm.transact_commit(tx)?;
+            assert!(result.status, "{result:?}");
+            Ok(result.tx_gas_used())
+        };
+        let spent = calls
+            .iter()
+            .map(|input| gas(input))
+            .collect::<eyre::Result<Vec<_>>>()?;
+
+        if spec.is_t17() {
+            let freeze_all = ITIP20::setFrozenTokensCall {
+                account: holder,
+                amount: U256::from(100),
+            };
+            gas(&freeze_all.abi_encode())?;
+            let [.., burn_at] = &calls;
+            let extra = gas(burn_at)? - spent[calls.len() - 1];
+            assert!((1..5_000).contains(&extra), "{extra}");
+        }
+        costs.push(spent);
+    }
+    assert_eq!(costs[0], costs[1]);
     Ok(())
 }

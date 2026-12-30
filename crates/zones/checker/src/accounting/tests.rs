@@ -186,6 +186,65 @@ fn rejects_unbacked_debits_without_mutating_state() {
 }
 
 #[test]
+fn cancelling_an_asset_empties_only_its_accounts() {
+    let asset = address(2);
+    let holders = [address(0), address(10), address(0xff)];
+    let mut state = state_with_tokens([address(1), asset, address(3)]);
+    let credits = [address(1), asset, address(3)]
+        .into_iter()
+        .flat_map(|token| holders.map(|account| AccountKey::new(token, account)))
+        .map(|key| Effect::Account {
+            key,
+            change: BalanceChange::Credit(U256::from(5)),
+        })
+        .collect::<Vec<_>>();
+    state.apply(&credits).unwrap();
+    let before = state.clone();
+
+    let last_deposit = Effect::Account {
+        key: AccountKey::new(asset, address(11)),
+        change: BalanceChange::Credit(U256::from(5)),
+    };
+    let cancel = |supply| Effect::CancelAsset {
+        token: asset,
+        supply: U256::from(supply),
+    };
+
+    // Neither a wrong supply nor a later failure changes anything.
+    assert_eq!(
+        state.apply(&[last_deposit, cancel(15)]),
+        Err(AccountingError::SupplyMismatch {
+            token: asset,
+            expected: U256::from(20),
+            actual: U256::from(15),
+        })
+    );
+    assert_eq!(state, before);
+    let debit = Effect::Account {
+        key: AccountKey::new(asset, address(10)),
+        change: BalanceChange::Debit(U256::ONE),
+    };
+    assert_eq!(
+        state.apply(&[cancel(15), debit]),
+        Err(AccountingError::Underflow)
+    );
+    assert_eq!(state, before);
+
+    let changes = state.apply(&[last_deposit, cancel(20)]).unwrap();
+    assert_eq!(
+        changes.accounts,
+        [address(0), address(10), address(11), address(0xff)]
+            .map(|account| AccountKey::new(asset, account))
+    );
+    assert_eq!(changes.tokens, vec![asset]);
+    assert_eq!(state.token(asset), Some(TokenState::default()));
+    for token in [address(1), address(3)] {
+        assert_eq!(state.token(token), before.token(token));
+    }
+    assert_eq!(state.accounts().count(), 6);
+}
+
+#[test]
 fn checks_full_portal_liability() {
     let token = address(1);
     let mut state = state_with_tokens([token]);

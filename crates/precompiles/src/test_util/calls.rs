@@ -1,6 +1,6 @@
 //! Lowers test setups to the precompile calls that perform them, so they can run against a node.
 
-use super::{Action, DexSetup, FeeAmmSetup, TIP20Setup, TIP403Setup};
+use super::{Action, DexSetup, FeeAmmSetup, TIP20Setup, TIP403Setup, with_decimals};
 use crate::{
     PATH_USD_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_FACTORY_ADDRESS,
     TIP403_REGISTRY_ADDRESS,
@@ -63,7 +63,14 @@ impl TIP20Setup {
                     admin,
                     salt,
                 };
-                calls.push(SetupCall::new(TIP20_FACTORY_ADDRESS, admin, &create));
+                calls.push(match self.decimals {
+                    Some(decimals) => SetupCall::new(
+                        TIP20_FACTORY_ADDRESS,
+                        admin,
+                        &with_decimals(create, decimals),
+                    ),
+                    None => SetupCall::new(TIP20_FACTORY_ADDRESS, admin, &create),
+                });
                 compute_tip20_address(admin, salt).0
             }
         };
@@ -204,6 +211,11 @@ mod tests {
                 .with_mint(bob, minted)
                 .with_approval(bob, spender, approved)
                 .with_transfer_policy(TIP403Setup::whitelist(admin).with_members([alice, bob])),
+            TIP20Setup::create("Stock", "STK", admin)
+                .with_salt(B256::random())
+                .currency("STK")
+                .with_decimals(18)
+                .with_mint(alice, minted),
         ];
         let compound = TIP403Setup::compound(
             ALLOW_ALL_POLICY_ID,

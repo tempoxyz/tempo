@@ -43,7 +43,8 @@ where
     Node: FullNodeComponents<Types: NodeTypes<Primitives = TempoPrimitives>>,
     <Node::Provider as ChainSpecProvider>::ChainSpec: TempoHardforks,
 {
-    let metrics = CheckerMetrics::default();
+    // `CheckerMetrics::default` is one instance for all checkers of the process.
+    let metrics = CheckerMetrics::new_with_labels(&[] as &[(&str, &str)]);
     metrics.disabled.set(0.0);
     let result = run_inner(config, ctx, &metrics).await;
     metrics.disabled.set(1.0);

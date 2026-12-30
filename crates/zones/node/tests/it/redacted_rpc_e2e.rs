@@ -170,7 +170,7 @@ fn assert_redacted_block(block: &Value) {
     }
 }
 
-type RedactedRpcWs =
+pub(crate) type RedactedRpcWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn redacted_rpc_ws_url(http_url: &url::Url) -> eyre::Result<url::Url> {
@@ -190,7 +190,10 @@ fn jsonrpc_with_params(method: &str, params: Value, id: u64) -> String {
     json!({"jsonrpc":"2.0","method":method,"params":params,"id":id}).to_string()
 }
 
-async fn connect_redacted_rpc_ws(url: &url::Url, auth_token: &str) -> eyre::Result<RedactedRpcWs> {
+pub(crate) async fn connect_redacted_rpc_ws(
+    url: &url::Url,
+    auth_token: &str,
+) -> eyre::Result<RedactedRpcWs> {
     let ws_url = redacted_rpc_ws_url(url)?;
     let mut req = ws_url.as_str().into_client_request()?;
     req.headers_mut().insert(
@@ -203,7 +206,7 @@ async fn connect_redacted_rpc_ws(url: &url::Url, auth_token: &str) -> eyre::Resu
     Ok(ws)
 }
 
-async fn ws_next_json(ws: &mut RedactedRpcWs) -> eyre::Result<Value> {
+pub(crate) async fn ws_next_json(ws: &mut RedactedRpcWs) -> eyre::Result<Value> {
     let Some(msg) = tokio::time::timeout(DEFAULT_TIMEOUT, ws.next())
         .await
         .map_err(|_| eyre::eyre!("timed out waiting for websocket message"))?
@@ -219,7 +222,7 @@ async fn ws_next_json(ws: &mut RedactedRpcWs) -> eyre::Result<Value> {
     }
 }
 
-async fn ws_subscribe(ws: &mut RedactedRpcWs, params: Value) -> eyre::Result<String> {
+pub(crate) async fn ws_subscribe(ws: &mut RedactedRpcWs, params: Value) -> eyre::Result<String> {
     ws.send(Message::Text(
         jsonrpc_with_params("eth_subscribe", params, 1).into(),
     ))

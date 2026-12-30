@@ -37,6 +37,7 @@ ignore = [
     "tempo-zone-prover-utils",
     "zone-chainspec",
     "zone-checker",
+    "zone-demo",
     "zone-evm",
     "zone-l1",
     "zone-node",

@@ -302,6 +302,10 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
         self.tip1060_storage_credits_enabled = self.spec.is_t7() && enabled;
     }
 
+    fn tip1060_storage_credits(&self) -> bool {
+        self.tip1060_storage_credits_enabled
+    }
+
     fn kind(&self) -> TempoEvmKind {
         self.kind
     }

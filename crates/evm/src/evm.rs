@@ -228,7 +228,7 @@ mod runtime_tests {
     use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
-    use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue};
+    use alloy_sol_types::{SolCall, SolError, SolEvent, SolEventInterface, SolValue};
     use evm2::{
         bytecode::Bytecode,
         evm::{
@@ -247,11 +247,13 @@ mod runtime_tests {
         precompiles::{
             IAccountKeychain, IZoneFactory, IZoneVerifier, ZONE_FACTORY_ADDRESS,
             ZONE_MESSENGER_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS, ZONE_VERIFIER_ADDRESS,
+            ZonePortalEvent,
         },
         zones::{
-            BlockTransition, DepositQueueTransition,
+            BlockTransition, DepositQueueTransition, DepositType, Distribution, ForcedWithdrawal,
             SwapAndDepositRouter as TestWithdrawalReceiver, T13_ZONE_VERIFIER_RUNTIME,
-            TokenEnablementTransition, ZONE_MESSENGER_RUNTIME, ZONE_PORTAL_RUNTIME,
+            T15_ZONE_PORTAL_RUNTIME, T17_ZONE_PORTAL_RUNTIME, TokenEnablementTransition,
+            Withdrawal, ZONE_MESSENGER_RUNTIME, ZONE_PORTAL_RUNTIME, ZoneDepositAddress,
             ZoneMessenger as IZoneMessenger, ZonePortal as IZonePortal, legacySubmitBatchCall,
         },
     };
@@ -272,11 +274,11 @@ mod runtime_tests {
             slots as fee_manager_slots,
         },
         tip20::{
-            BURN_AT_ROLE, ITIP20, TIP20Token,
+            BURN_AT_ROLE, ITIP20, PAUSE_ROLE, TIP20Token, UNPAUSE_ROLE,
             rewards::__packing_user_reward_info as user_reward_info_slots, slots as tip20_slots,
         },
         tip403_registry::slots as tip403_registry_slots,
-        zone_factory::{ZONE_CREATION_GAS, ZoneFactory, portal_address},
+        zone_factory::{ZONE_CREATION_GAS, ZoneFactory, portal_address, zone_portal_slots},
     };
     use tempo_primitives::{
         AASigned, TempoAddressExt, TempoTransaction, TempoTxEnvelope,
@@ -648,6 +650,452 @@ mod runtime_tests {
             .unwrap()
             .commit();
         assert!(!result.status);
+    }
+
+    /// The T17 runtime pays what the T15 runtime queued, and its issuer actions work with the token
+    /// precompile and hash like the Rust queue entries.
+    #[test]
+    fn t17_portal_keeps_t15_queue_and_serves_issuer_actions() {
+        let owner = Address::repeat_byte(0x11);
+        let admin = Address::repeat_byte(0x22);
+        let sequencer = Address::repeat_byte(0x33);
+        let issuer = Address::repeat_byte(0x44);
+        let treasury = Address::repeat_byte(0x55);
+        let alice = Address::repeat_byte(0xa1);
+        let runtime = |code: Bytes| AccountInfo::default().with_code(Bytecode::new_raw(code));
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&ZONE_PORTAL_IMPL_ADDRESS, runtime(T15_ZONE_PORTAL_RUNTIME));
+        db.insert_account_info(
+            &STORAGE_CREDITS_ADDRESS,
+            runtime(Bytes::from_static(&[0xef])),
+        );
+        initialize_zone_factory(&mut db, owner);
+        let mut evm = configured_evm(TempoHardfork::T17, 0, false, db);
+
+        let portal = portal_address(1);
+        let cash = PATH_USD_ADDRESS;
+        let asset = StorageCtx::enter_evm(&mut evm, || -> eyre::Result<Address> {
+            TIP20Setup::path_usd(admin)
+                .with_issuer(admin)
+                .with_role(admin, PAUSE_ROLE)
+                .with_role(admin, UNPAUSE_ROLE)
+                .with_role(issuer, keccak256("FORCED_TRANSFER_ROLE"))
+                .with_mint(portal, U256::from(150))
+                .with_mint(issuer, U256::from(50))
+                .with_approval(issuer, portal, U256::from(50))
+                .apply()?;
+            let asset = TIP20Setup::create("Stock", "STK", admin)
+                .with_issuer(admin)
+                .with_role(issuer, keccak256("CORPORATE_ACTION_ROLE"))
+                .with_role(issuer, BURN_AT_ROLE)
+                .with_mint(portal, U256::from(1_000))
+                .with_mint(alice, U256::from(5))
+                .apply()?;
+            Ok(asset.address())
+        })
+        .unwrap();
+
+        let call = |evm: &mut TempoEvm<'static>, to: Address, caller: Address, input: Vec<u8>| {
+            let result = evm
+                .system_call(SystemTx::new(to, input.into()).with_caller(caller))
+                .unwrap()
+                .commit();
+            assert!(result.status, "call failed: {result:?}");
+            result
+        };
+        let balance = |evm: &mut TempoEvm<'static>, token, account| {
+            StorageCtx::enter_evm(evm, || {
+                TIP20Token::from_address(token)?.balance_of(ITIP20::balanceOfCall { account })
+            })
+            .unwrap()
+        };
+        // Processes a system withdrawal as if the zone's next batch had sent it.
+        let mut batches = 0;
+        let mut process = |evm: &mut TempoEvm<'static>, token, to, amount, memo| {
+            let withdrawal = Withdrawal {
+                token,
+                senderTag: Withdrawal::sender_tag(Address::ZERO, B256::ZERO, 0),
+                to,
+                amount,
+                memo,
+                gasLimit: 0,
+                fallbackNonce: 0,
+                callbackData: Bytes::new(),
+                encryptedSender: Bytes::new(),
+                senderOrg: 0,
+            };
+            let queue_slot = zone_portal_slots::WITHDRAWAL_QUEUE;
+            let head = U256::from(batches);
+            batches += 1;
+            StorageCtx::enter_evm(evm, || {
+                StorageCtx.sstore(portal, queue_slot + U256::ONE, U256::from(batches))?;
+                StorageCtx.sstore(
+                    portal,
+                    head.mapping_slot(queue_slot + U256::from(2)),
+                    Withdrawal::queue_hash(std::slice::from_ref(&withdrawal)).into(),
+                )
+            })
+            .unwrap();
+            let input = IZonePortal::processWithdrawalsCall {
+                withdrawals: vec![withdrawal],
+                remainingQueue: B256::ZERO,
+            };
+            call(evm, portal, sequencer, input.abi_encode())
+        };
+        let events = |result: &evm2::TxResult<TempoEvmTypes>| {
+            result
+                .logs
+                .iter()
+                .filter(|log| log.address == portal)
+                .map(|log| ZonePortalEvent::decode_log(log).unwrap().data)
+                .collect::<Vec<_>>()
+        };
+
+        // The zone is closed: the issuer's treasury has no role in it.
+        let create_zone = IZoneFactory::createZoneCall {
+            params: IZoneFactory::CreateZoneParams {
+                initialToken: cash,
+                accessMode: true,
+                gatewayMode: false,
+                allowedAccounts: vec![alice],
+                zoneGateways: vec![],
+                admin,
+                sequencers: vec![sequencer],
+                threshold: 1,
+                rpcUrl: "https://zone.example".to_string(),
+            },
+        };
+        let _ = call(
+            &mut evm,
+            ZONE_FACTORY_ADDRESS,
+            owner,
+            create_zone.abi_encode(),
+        );
+        for input in [
+            IZonePortal::enableTokenCall { token: asset }.abi_encode(),
+            IZonePortal::setWithdrawalLimitCall {
+                token: cash,
+                maxAmount: 100,
+                period: 100,
+            }
+            .abi_encode(),
+        ] {
+            let _ = call(&mut evm, portal, admin, input);
+        }
+
+        // The T15 runtime queues a refund without its memo, whatever the zone sent, so T17 cannot take
+        // the record for an issuer payout.
+        let result = process(&mut evm, cash, alice, 150, B256::with_last_byte(1));
+        assert_eq!(
+            events(&result),
+            [ZonePortalEvent::WithdrawalQueued(
+                IZonePortal::WithdrawalQueued {
+                    token: cash,
+                    queueIndex: U256::ZERO,
+                    to: alice,
+                    amount: 150,
+                    senderTag: B256::ZERO,
+                    fallbackNonce: 0,
+                }
+            )]
+        );
+
+        evm.overlay_db_mut()
+            .insert_account_info(&ZONE_PORTAL_IMPL_ADDRESS, runtime(T17_ZONE_PORTAL_RUNTIME));
+
+        // It is paid as a refund, in two installments.
+        for (timestamp, amount, remaining) in [(0, 100, 50), (100, 50, 0)] {
+            evm.set_block(TempoBlockEnv {
+                timestamp: U256::from(timestamp),
+                gas_limit: U256::from(30_000_000),
+                ..Default::default()
+            });
+            let input = IZonePortal::processQueuedWithdrawalsCall {
+                token: cash,
+                maxEntries: U256::ONE,
+            };
+            let result = call(&mut evm, portal, alice, input.abi_encode());
+            assert_eq!(
+                events(&result),
+                [
+                    ZonePortalEvent::DepositBounceBack(IZonePortal::DepositBounceBack {
+                        tempoRefundRecipient: alice,
+                        token: cash,
+                        amount,
+                        bouncebackFee: 0,
+                    }),
+                    ZonePortalEvent::QueuedWithdrawalPaid(IZonePortal::QueuedWithdrawalPaid {
+                        token: cash,
+                        queueIndex: U256::ZERO,
+                        paid: amount,
+                        remaining,
+                    }),
+                ]
+            );
+        }
+
+        // A merger at 0.05 per unit, and a forced withdrawal of the token it pays in.
+        let distribution = Distribution {
+            asset,
+            payoutToken: cash,
+            rate: U256::from(50_000_000_000_000_000u64),
+            funding: U256::from(50),
+            cancelAsset: true,
+            refundRecipient: treasury,
+        };
+        let input = IZonePortal::distributeCall {
+            asset,
+            payoutToken: cash,
+            rate: distribution.rate,
+            cancelAsset: true,
+            refundRecipient: treasury,
+        };
+        let result = call(&mut evm, portal, issuer, input.abi_encode());
+        assert_eq!(
+            events(&result),
+            [ZonePortalEvent::DistributionQueued(
+                IZonePortal::DistributionQueued {
+                    id: U256::ONE,
+                    asset,
+                    payoutToken: cash,
+                    distributor: issuer,
+                    rate: distribution.rate,
+                    funding: distribution.funding,
+                    cancelAsset: true,
+                    refundRecipient: treasury,
+                }
+            )]
+        );
+        assert_eq!(balance(&mut evm, cash, issuer), U256::ZERO);
+        assert_eq!(balance(&mut evm, cash, portal), U256::from(50));
+
+        // A transfer to a zone deposit address asks the portal after it moved the tokens, so the
+        // refusal of the cancelled asset has to undo the whole transfer.
+        let destination = ZoneDepositAddress {
+            zone_id: 1,
+            version: 1,
+            ciphertext: [1, 2, 3, 4, 5, 6].into(),
+        }
+        .encode();
+        let input = ITIP20::transferCall {
+            to: destination,
+            amount: U256::from(5),
+        };
+        let result = evm
+            .system_call(SystemTx::new(asset, input.abi_encode().into()).with_caller(alice))
+            .unwrap()
+            .commit();
+        assert!(!result.status);
+        assert_eq!(
+            result.output.as_ref(),
+            IZonePortal::AssetCancelled {}.abi_encode()
+        );
+        assert_eq!(balance(&mut evm, asset, alice), U256::from(5));
+        assert_eq!(balance(&mut evm, asset, portal), U256::from(1_000));
+
+        let forced = ForcedWithdrawal {
+            asset: cash,
+            account: alice,
+            amount: U256::from(30),
+            to: treasury,
+        };
+        let input = IZonePortal::forceWithdrawCall {
+            asset: cash,
+            account: alice,
+            amount: forced.amount,
+            to: treasury,
+        };
+        let result = call(&mut evm, portal, issuer, input.abi_encode());
+        assert_eq!(
+            events(&result),
+            [ZonePortalEvent::ForcedWithdrawalQueued(
+                IZonePortal::ForcedWithdrawalQueued {
+                    id: U256::from(2),
+                    asset: cash,
+                    account: alice,
+                    amount: forced.amount,
+                    to: treasury,
+                }
+            )]
+        );
+
+        let hash =
+            keccak256((DepositType::Distribution, distribution, B256::ZERO).abi_encode_params());
+        let hash = keccak256((DepositType::ForcedWithdrawal, forced, hash).abi_encode_params());
+        let result = call(
+            &mut evm,
+            portal,
+            alice,
+            IZonePortal::currentDepositQueueHashCall {}.abi_encode(),
+        );
+        assert_eq!(result.output.as_ref(), hash.as_slice());
+
+        // The returned supply and the forced withdrawal reach the treasury with their ids.
+        for (token, id, amount) in [(asset, 1, 1_000), (cash, 2, 30)] {
+            let result = process(&mut evm, token, treasury, amount, B256::with_last_byte(id));
+            assert_eq!(
+                events(&result),
+                [ZonePortalEvent::IssuerPayout(IZonePortal::IssuerPayout {
+                    id: U256::from(id),
+                    token,
+                    to: treasury,
+                    amount,
+                    paid: true,
+                })]
+            );
+            assert!(result.logs.iter().any(|log| {
+                ITIP20::TransferWithMemo::decode_log(log).is_ok_and(|transfer| {
+                    transfer.to == treasury && transfer.memo == B256::with_last_byte(id)
+                })
+            }));
+        }
+
+        // A refund that fails while the token is paused waits for a claim, which anyone can make.
+        let _ = call(&mut evm, cash, admin, ITIP20::pauseCall {}.abi_encode());
+        let result = process(&mut evm, cash, treasury, 7, B256::with_last_byte(1));
+        assert_eq!(
+            events(&result),
+            [ZonePortalEvent::IssuerPayout(IZonePortal::IssuerPayout {
+                id: U256::ONE,
+                token: cash,
+                to: treasury,
+                amount: 7,
+                paid: false,
+            })]
+        );
+        let _ = call(&mut evm, cash, admin, ITIP20::unpauseCall {}.abi_encode());
+        let input = IZonePortal::claimIssuerPayoutCall {
+            token: cash,
+            to: treasury,
+        };
+        let result = call(&mut evm, portal, alice, input.abi_encode());
+        assert_eq!(
+            events(&result),
+            [ZonePortalEvent::IssuerPayoutClaimed(
+                IZonePortal::IssuerPayoutClaimed {
+                    token: cash,
+                    to: treasury,
+                    amount: 7,
+                }
+            )]
+        );
+        assert_eq!(balance(&mut evm, cash, treasury), U256::from(37));
+        assert_eq!(balance(&mut evm, asset, treasury), U256::from(1_000));
+        assert_eq!(balance(&mut evm, asset, portal), U256::ZERO);
+    }
+
+    /// The deposit gas floor holds for issuer actions when the portal has storage credits. They would
+    /// refund the slots that a call creates after the floor has counted them.
+    #[test]
+    fn t17_portal_issuer_actions_pay_the_deposit_gas_floor() {
+        const DEPOSIT_GAS_FLOOR: u64 = 900_000;
+
+        let owner = Address::repeat_byte(0x11);
+        let issuer = Address::repeat_byte(0x44);
+        let treasury = Address::repeat_byte(0x55);
+        let cash = PATH_USD_ADDRESS;
+        let portal = portal_address(1);
+        let runtime = |code: Bytes| AccountInfo::default().with_code(Bytecode::new_raw(code));
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&ZONE_PORTAL_IMPL_ADDRESS, runtime(T17_ZONE_PORTAL_RUNTIME));
+        db.insert_account_info(
+            &STORAGE_CREDITS_ADDRESS,
+            runtime(Bytes::from_static(&[0xef])),
+        );
+        // A first transaction costs more, which would hide a shortfall.
+        db.insert_account_info(
+            &issuer,
+            AccountInfo {
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+        initialize_zone_factory(&mut db, owner);
+        let mut evm = configured_evm(TempoHardfork::T17, 0, false, db);
+        StorageCtx::enter_evm(&mut evm, || {
+            TIP20Setup::path_usd(owner)
+                .with_issuer(owner)
+                .with_role(issuer, keccak256("CORPORATE_ACTION_ROLE"))
+                .with_role(issuer, keccak256("FORCED_TRANSFER_ROLE"))
+                .with_mint(portal, U256::from(1_000))
+                .with_mint(issuer, U256::from(1_000))
+                .with_approval(issuer, portal, U256::from(1_000))
+                .apply()
+        })
+        .unwrap();
+        let create_zone = IZoneFactory::createZoneCall {
+            params: IZoneFactory::CreateZoneParams {
+                initialToken: cash,
+                accessMode: false,
+                gatewayMode: false,
+                allowedAccounts: vec![],
+                zoneGateways: vec![],
+                admin: owner,
+                sequencers: vec![Address::repeat_byte(0x33)],
+                threshold: 1,
+                rpcUrl: "https://zone.example".to_string(),
+            },
+        };
+        let result = evm
+            .system_call(
+                SystemTx::new(ZONE_FACTORY_ADDRESS, create_zone.abi_encode().into())
+                    .with_caller(owner),
+            )
+            .unwrap()
+            .commit();
+        assert!(result.status);
+
+        let force_withdraw = |amount: u64, to| {
+            IZonePortal::forceWithdrawCall {
+                asset: cash,
+                account: treasury,
+                amount: U256::from(amount),
+                to,
+            }
+            .abi_encode()
+        };
+        let distribute = IZonePortal::distributeCall {
+            asset: cash,
+            payoutToken: cash,
+            rate: U256::from(50_000_000_000_000_000u64),
+            cancelAsset: false,
+            refundRecipient: treasury,
+        }
+        .abi_encode();
+        let mut nonce = 0;
+        let mut send = |evm: &mut TempoEvm<'static>, input: Vec<u8>| {
+            nonce += 1;
+            let result = evm
+                .transact_commit(legacy_tx_env(
+                    issuer,
+                    nonce,
+                    TxKind::Call(portal),
+                    input.into(),
+                    3_000_000,
+                ))
+                .unwrap();
+            assert!(result.status, "call failed: {result:?}");
+            result.tx_gas_used()
+        };
+
+        // The first entry starts the queue's checkpoints, which do spend credits.
+        send(&mut evm, force_withdraw(0, treasury));
+        let credits_slot = StorageCredits::slot(portal);
+        StorageCtx::enter_evm(&mut evm, || {
+            StorageCtx.sstore(STORAGE_CREDITS_ADDRESS, credits_slot, U256::from(10))
+        })
+        .unwrap();
+
+        // The distribution creates three slots, the forced withdrawal one.
+        for input in [distribute, force_withdraw(5, issuer)] {
+            let used = send(&mut evm, input);
+            assert!(used >= DEPOSIT_GAS_FLOOR, "used only {used} gas");
+            let credits = StorageCtx::enter_evm(&mut evm, || {
+                StorageCtx.sload(STORAGE_CREDITS_ADDRESS, credits_slot)
+            })
+            .unwrap();
+            assert_eq!(credits, U256::from(10));
+        }
     }
 
     #[test]

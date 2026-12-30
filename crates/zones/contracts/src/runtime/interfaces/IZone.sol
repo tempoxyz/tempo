@@ -105,7 +105,9 @@ enum DepositType {
     WithdrawalBounceBack, // Internal withdrawal bounce-back entry
     Deposit, // User deposit with hidden recipient and memo
     ZoneVirtual, // TIP-1094 TIP-20 transfer to a zone deposit address (T15)
-    SymmetricDeposit // TIP-1196 deposit with a symmetric encrypted payload (T15)
+    SymmetricDeposit, // TIP-1196 deposit with a symmetric encrypted payload (T15)
+    Distribution, // TIP-1126 payout to every zone holder of an asset (T17)
+    ForcedWithdrawal // TIP-1126 withdrawal of a holder's tokens by the issuer (T17)
 }
 
 /// @notice TIP-1196 hidden payload: AES-256-CBC ciphertext of `salt || recipient || memo` and a
@@ -145,6 +147,26 @@ struct VirtualDeposit {
     address destination; // The 20-byte zone deposit address
     bool hasMemo; // True only for memo-bearing transfer entrypoints
     bytes32 memo; // Zero when hasMemo is false
+}
+
+/// @notice TIP-1126 queue entry for a payout to every zone holder of `asset`
+/// @dev The zone cannot refuse it: what it does not hand out goes back to `refundRecipient`.
+struct Distribution {
+    address asset;
+    address payoutToken; // Zero exactly when rate is zero
+    uint256 rate; // Payout base units for each asset base unit, scaled by 1e18
+    uint256 funding; // Payout tokens the portal pulled from the issuer
+    bool cancelAsset; // Whether the zone retires `asset` after the payout
+    address refundRecipient; // Receives unused funding and the supply of a cancelled asset
+}
+
+/// @notice TIP-1126 queue entry for up to `amount` of the zone balance of `account`
+/// @dev The zone cannot refuse it: it pays what `account` holds, up to `amount`, to `to` on Tempo.
+struct ForcedWithdrawal {
+    address asset;
+    address account;
+    uint256 amount;
+    address to;
 }
 
 struct WithdrawalBounceBackDeposit {
@@ -348,6 +370,8 @@ address constant ZONE_OUTBOX = 0x1c00000000000000000000000000000000000002;
 //   slot 30: depositBucketBase (uint64) + nextDepositBucketToPrune (uint64) [packed]
 //   slot 31: _withdrawalLimits (mapping(address => WithdrawalLimit))
 //   slot 32: _queuedWithdrawals (mapping(address => QueuedWithdrawals))
+//   slot 33: _issuerActions (mapping(address => IssuerActions))
+//   slot 34: _issuerPayees (mapping(address => mapping(address => IssuerPayee)))
 //
 // These constants are the single source of truth for cross-domain reads.
 // ZoneInbox and ZoneOutbox use them to read portal state via
@@ -500,15 +524,15 @@ struct WithdrawalLimit {
     uint64 updatedAt; // last refill, Tempo seconds
 }
 
-/// @notice A plain withdrawal or deposit bounce-back waiting in its token queue: what its payout
-///         reads. Four slots; zero ones are never written.
+/// @notice A plain withdrawal, deposit bounce-back or TIP-1126 issuer payout waiting in its token
+///         queue: what its payout reads. Four slots; zero ones are never written.
 struct QueuedWithdrawal {
     address to; // Tempo recipient
-    uint64 fallbackNonce; // 0 for a deposit bounce-back
-    bool partlyPaid; // a deposit bounce-back's first payment was made and its fee attempted
-    bytes32 senderTag; // 0 for a deposit bounce-back
+    uint64 fallbackNonce; // 0 for a deposit bounce-back or issuer payout
+    bool partlyPaid; // the first payment was made and a deposit bounce-back's fee attempted
+    bytes32 senderTag; // 0 for a deposit bounce-back or issuer payout
     uint128 remaining; // amount not yet paid
-    bytes32 memo; // the plain withdrawal's memo, paid with each installment; 0 for a bounce-back
+    bytes32 memo; // paid with each installment; an issuer payout's id, 0 for a deposit bounce-back
 }
 
 /// @notice Per-token queue of withdrawals waiting for withdrawal-limit capacity.
@@ -517,6 +541,19 @@ struct QueuedWithdrawals {
     uint64 head; // index of the next record to pay
     uint64 tail; // index the next queued record takes
     mapping(uint256 => QueuedWithdrawal) entries;
+}
+
+/// @notice TIP-1126 per-asset record of what its issuer did to the zone's holders.
+struct IssuerActions {
+    bool cancelled; // a distribution retired the asset in this zone; permanent
+    uint8 payoutTokenCount; // distinct payout tokens so far, without a cancelling distribution's
+    mapping(address payoutToken => bool) isPayoutToken;
+}
+
+/// @notice TIP-1126 per-token record of an account that an issuer named as a recipient.
+struct IssuerPayee {
+    uint128 expected; // most that queued issuer actions can still send; no issuer payout exceeds it
+    uint128 owed; // payouts whose transfer failed, paid by claimIssuerPayout
 }
 
 /// @title IZonePortal
@@ -679,7 +716,7 @@ interface IZonePortal {
 
     /// @notice Emitted when a main-queue entry is appended to its token queue as a record.
     /// @dev (token, queueIndex) identifies the record. senderTag is the record's: the entry's for a
-    ///      plain withdrawal, 0 for a deposit bounce-back.
+    ///      plain withdrawal, 0 for a deposit bounce-back or issuer payout.
     event WithdrawalQueued(
         address indexed token,
         uint256 indexed queueIndex,
@@ -691,11 +728,47 @@ interface IZonePortal {
 
     /// @notice Emitted each time processQueuedWithdrawals advances a queued record.
     /// @dev paid is the amount that left escrow in this step: 0 when the record bounced back to
-    ///      the zone, and only the bounce-back fee when a deposit bounce-back's refund was parked.
+    ///      the zone or an issuer payout was parked, and only the bounce-back fee when a deposit
+    ///      bounce-back's refund was parked.
     ///      remaining is what the record still waits for, 0 once it is complete.
     event QueuedWithdrawalPaid(
         address indexed token, uint256 indexed queueIndex, uint128 paid, uint128 remaining
     );
+
+    /// @notice TIP-1126: a payout to the zone's holders of `asset` was queued.
+    /// @param id Deposit number of the queue entry.
+    event DistributionQueued(
+        uint256 indexed id,
+        address indexed asset,
+        address indexed payoutToken,
+        address distributor,
+        uint256 rate,
+        uint256 funding,
+        bool cancelAsset,
+        address refundRecipient
+    );
+
+    /// @notice TIP-1126: an issuer withdrawal from `account` was queued.
+    /// @param id Deposit number of the queue entry.
+    event ForcedWithdrawalQueued(
+        uint256 indexed id,
+        address indexed asset,
+        address indexed account,
+        uint256 amount,
+        address to
+    );
+
+    /// @notice TIP-1126: part or all of the zone's payout for queue entry `id` was sent or parked.
+    /// @dev A payout above the withdrawal limit is sent in installments, so the amounts of one id
+    ///      and token add up to the whole payout.
+    /// @param paid True if `amount` was sent, false if its transfer failed and it waits for
+    ///        claimIssuerPayout.
+    event IssuerPayout(
+        uint256 indexed id, address indexed token, address indexed to, uint128 amount, bool paid
+    );
+
+    /// @notice TIP-1126: `amount` that waited for `to` was sent.
+    event IssuerPayoutClaimed(address indexed token, address indexed to, uint128 amount);
 
     error NotSequencer();
     error NotAdmin();
@@ -748,6 +821,9 @@ interface IZonePortal {
     error AccountNotAllowed(address account);
     error WithdrawalLimitTightened();
     error InvalidWithdrawalLimit();
+    error InvalidDistribution();
+    error TooManyPayoutTokens();
+    error AssetCancelled();
     /// @notice Emitted when an account's portal role is initialized or updated.
     event RoleUpdated(address indexed account, Role prev, Role next);
 
@@ -964,7 +1040,7 @@ interface IZonePortal {
     /// @notice Append-only commitment to enabled token addresses and metadata
     function tokenEnablementHash() external view returns (bytes32);
 
-    /// @notice Whether deposits, withdrawal processing, and refund claims are paused.
+    /// @notice Whether deposits, issuer actions, withdrawal processing, and claims are paused.
     function paused() external view returns (bool);
 
     /// @notice Timestamp at which the current Portal pause expires.
@@ -973,10 +1049,10 @@ interface IZonePortal {
     /// @notice Timestamp at which permanent abdication of a capability takes effect.
     function abdicationEffectiveAt(Capability capability) external view returns (uint64);
 
-    /// @notice Pause deposits, withdrawal processing, and refund claims for 30 days.
+    /// @notice Pause deposits, issuer actions, withdrawal processing, and claims for 30 days.
     function pause() external;
 
-    /// @notice Resume deposits, withdrawal processing, and refund claims before expiry.
+    /// @notice Resume deposits, issuer actions, withdrawal processing, and claims before expiry.
     function resume() external;
 
     /// @notice Schedule permanent abdication of a Portal capability. Only callable by admin.
@@ -1170,9 +1246,10 @@ interface IZonePortal {
     ///      is made only when capacity covers it. Stops without reverting at the first record that
     ///      is not completed. While the token is paused or its transfer policy does not authorize
     ///      the portal as sender, it completes records without capacity: plain withdrawals bounce
-    ///      back to the zone and deposit bounce-backs are parked in refunds.
+    ///      back to the zone, deposit bounce-backs are parked in refunds, and issuer payouts are
+    ///      parked for claimIssuerPayout.
     /// @param maxEntries Most records to complete.
-    /// @return completed Number of records fully paid, bounced back or parked in refunds.
+    /// @return completed Number of records fully paid, bounced back or parked.
     function processQueuedWithdrawals(
         address token,
         uint256 maxEntries
@@ -1188,6 +1265,61 @@ interface IZonePortal {
     ///      most its available capacity and leaves the rest owed.
     /// @return amount Amount paid now.
     function claimRefund(address token) external returns (uint128 amount);
+
+    /// @notice TIP-1126: pay the zone's holders of `asset` (T17+).
+    /// @dev Requires CORPORATE_ACTION_ROLE on `asset`, and BURN_AT_ROLE to cancel it. Pulls the
+    ///      payout for every token the portal holds from the caller, which must have approved the
+    ///      portal. Works while `asset` is paused or its deposits are switched off. An asset takes
+    ///      at most four distinct payout tokens, not counting the one it is cancelled for. Deposits
+    ///      of a cancelled asset revert with AssetCancelled. Consumes at least DEPOSIT_GAS_FLOOR gas,
+    ///      as `deposit` does.
+    /// @param asset Token whose holders are paid.
+    /// @param payoutToken Token they are paid in; zero exactly when `rate` is zero.
+    /// @param rate Base units of `payoutToken` for each base unit of `asset`, scaled by 1e18.
+    /// @param cancelAsset Whether to retire `asset` in this zone after the payout.
+    /// @param refundRecipient Tempo account for unused funding and the supply of a cancelled asset.
+    ///        It must be able to receive each token now, or the call reverts with InvalidRecipient.
+    /// @return id Deposit number of the queue entry.
+    function distribute(
+        address asset,
+        address payoutToken,
+        uint256 rate,
+        bool cancelAsset,
+        address refundRecipient
+    )
+        external
+        returns (uint256 id);
+
+    /// @notice TIP-1126: move up to `amount` of the zone balance of `account` to `to` on Tempo
+    ///         (T17+).
+    /// @dev Requires FORCED_TRANSFER_ROLE on `asset`. `to` must be able to receive `asset` now, or
+    ///      the call reverts with InvalidRecipient. The zone first credits `account` with what it
+    ///      has not claimed of the distributions on `asset`. That is all it does for a cancelled
+    ///      asset, whose policies therefore do not matter for `to`. Consumes at least
+    ///      DEPOSIT_GAS_FLOOR gas, as `deposit` does.
+    /// @return id Deposit number of the queue entry.
+    function forceWithdraw(
+        address asset,
+        address account,
+        uint256 amount,
+        address to
+    )
+        external
+        returns (uint256 id);
+
+    /// @notice TIP-1126: whether a distribution retired `asset` in this zone.
+    function isAssetCancelled(address asset) external view returns (bool);
+
+    /// @notice TIP-1126: pay what the portal owes `to` in `token` after a payout's transfer failed.
+    /// @dev Anyone may call it; the money only ever goes to `to`. Reverts with PortalIsPaused while
+    ///      the portal is paused, and with CallbackRejected if `to` cannot receive `token`. Pays 0
+    ///      while the token's token queue holds a record. Otherwise, for a token with a withdrawal
+    ///      limit, pays at most its available capacity and leaves the rest owed.
+    /// @return amount Amount paid now.
+    function claimIssuerPayout(address token, address to) external returns (uint128 amount);
+
+    /// @notice TIP-1126: what claimIssuerPayout still owes `to` in `token`.
+    function issuerPayouts(address token, address to) external view returns (uint128 amount);
 
     /// @notice Submit a batch with an n-of-m certificate for its zone tip.
     function submitBatch(
@@ -1620,5 +1752,63 @@ interface IZoneOutbox {
     )
         external
         returns (bytes32 withdrawalQueueHash);
+
+}
+
+/// @title IZoneIssuerActions
+/// @notice TIP-1126 interface for the zone's record of issuer payouts and cancelled assets (T17+)
+/// @dev Deployed at 0x1c00000000000000000000000000000000000006. It holds every payout it owes: a
+///      distribution mints what it keeps to this address once, and a claim is a transfer from there.
+interface IZoneIssuerActions {
+
+    /// @notice Emitted for every distribution the zone processes.
+    /// @dev When the zone could not apply it, `supplyAtRecord` is zero and `refund` is the whole
+    ///      funding.
+    /// @param id Deposit number of the queue entry.
+    event DistributionApplied(
+        uint256 indexed id,
+        address indexed asset,
+        address indexed payoutToken,
+        uint256 rate,
+        uint256 supplyAtRecord,
+        uint256 refund
+    );
+
+    /// @notice Emitted for each token a claim pays.
+    /// @param payoutToken The token really paid.
+    event DistributionClaimed(
+        address indexed account, address indexed asset, address indexed payoutToken, uint256 amount
+    );
+
+    /// @notice Emitted for every forced withdrawal the zone processes.
+    /// @param id Deposit number of the queue entry.
+    /// @param debited What `account` lost.
+    event ForcedWithdrawalApplied(
+        address indexed account, address indexed asset, uint256 indexed id, uint256 debited
+    );
+
+    error AssetCancelled();
+    error Unauthorized();
+
+    /// @notice Pay the caller everything it is owed for holding `asset`.
+    function claimDistributions(address asset) external;
+
+    /// @notice What a claim would pay `account` in `payoutToken` now.
+    /// @dev Readable by `account` and by the readers of its organisation.
+    function pendingDistribution(
+        address asset,
+        address payoutToken,
+        address account
+    )
+        external
+        view
+        returns (uint256);
+
+    /// @notice The distinct tokens a claim for `asset` pays now, oldest first. A payout token that
+    /// was cancelled is replaced by the token it was converted to.
+    function payoutTokens(address asset) external view returns (address[] memory);
+
+    /// @notice Whether a distribution retired `asset` in this zone.
+    function isAssetCancelled(address asset) external view returns (bool);
 
 }

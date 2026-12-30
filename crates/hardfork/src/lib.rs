@@ -257,6 +257,10 @@ tempo_hardfork!(
         ///
         /// See <https://docs.tempo.xyz/docs/protocol/upgrades/t16>.
         T16,
+        /// T17 hardfork.
+        ///
+        /// See <https://docs.tempo.xyz/docs/protocol/upgrades/t17>.
+        T17,
     }
 );
 
@@ -416,6 +420,7 @@ impl TempoHardfork {
             Self::T14 => None,
             Self::T15 => None,
             Self::T16 => None,
+            Self::T17 => None,
         }
     }
 
@@ -444,6 +449,7 @@ impl TempoHardfork {
             Self::T14 => Some(MAINNET_T14_TIMESTAMP),
             Self::T15 => Some(MAINNET_T15_TIMESTAMP),
             Self::T16 => None,
+            Self::T17 => None,
         }
     }
 
@@ -472,6 +478,7 @@ impl TempoHardfork {
             Self::T14 => None,
             Self::T15 => None,
             Self::T16 => None,
+            Self::T17 => None,
         }
     }
 
@@ -500,6 +507,7 @@ impl TempoHardfork {
             Self::T14 => Some(MODERATO_T14_TIMESTAMP),
             Self::T15 => Some(MODERATO_T15_TIMESTAMP),
             Self::T16 => None,
+            Self::T17 => None,
         }
     }
 }

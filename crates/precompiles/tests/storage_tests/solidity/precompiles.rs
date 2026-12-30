@@ -193,7 +193,15 @@ fn test_tip20_layout() {
         // TIP20 Rewards
         global_reward_per_token,
         opted_in_supply,
-        user_reward_info
+        user_reward_info,
+        // TIP-1126 asset token extensions
+        decimals,
+        frozen,
+        ui_multiplier,
+        new_ui_multiplier,
+        effective_at,
+        contract_uri,
+        extra_metadata
     );
     if let Err(errors) = compare_layouts(&solc_layout, &rust_layout) {
         panic_layout_mismatch("Layout", errors, &sol_path);

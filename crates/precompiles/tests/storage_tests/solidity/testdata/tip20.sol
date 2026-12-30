@@ -57,4 +57,15 @@ contract TIP20 {
 
     /// Mapping of user address to their reward info
     mapping(address => UserRewardInfo) public userRewardInfo;
+
+    // ========== Asset Token Storage (TIP-1126) ==========
+
+    /// Zero reads as 6
+    uint8 public decimals;
+    mapping(address => uint256) public frozen;
+    uint256 public uiMultiplier;
+    uint256 public newUiMultiplier;
+    uint64 public effectiveAt;
+    string public contractUri;
+    mapping(string => string) public extraMetadata;
 }

@@ -1,3 +1,6 @@
+mod issuer_actions;
+mod issuer_actions_gas;
+
 use super::*;
 
 use alloy_primitives::{B256, Bytes, U256, address, keccak256};
@@ -505,9 +508,28 @@ fn non_canonical_deposits_are_rejected() {
         to: Address::ZERO,
         amount: 0,
     };
+    let distribution = Distribution {
+        asset: Address::ZERO,
+        payoutToken: Address::ZERO,
+        rate: U256::ZERO,
+        funding: U256::ZERO,
+        cancelAsset: false,
+        refundRecipient: Address::ZERO,
+    };
+    let forced_withdrawal = ForcedWithdrawal {
+        asset: Address::ZERO,
+        account: Address::ZERO,
+        amount: U256::ZERO,
+        to: Address::ZERO,
+    };
     for (deposit_type, canonical) in [
         (DepositType::Deposit, deposit.abi_encode()),
         (DepositType::WithdrawalBounceBack, bounce_back.abi_encode()),
+        (DepositType::Distribution, distribution.abi_encode()),
+        (
+            DepositType::ForcedWithdrawal,
+            forced_withdrawal.abi_encode(),
+        ),
     ] {
         let mut non_canonical = canonical.clone();
         non_canonical.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
@@ -519,7 +541,7 @@ fn non_canonical_deposits_are_rejected() {
                     rejected: false,
                     depositData: canonical.into(),
                 }],
-                true,
+                TempoHardfork::T17,
             )
             .is_ok()
         );
@@ -530,7 +552,7 @@ fn non_canonical_deposits_are_rejected() {
                     rejected: false,
                     depositData: non_canonical.into(),
                 }],
-                true,
+                TempoHardfork::T17,
             )
             .is_err()
         );
@@ -1703,6 +1725,68 @@ fn symmetric_deposits_before_t11_keep_legacy_revert_data() -> eyre::Result<()> {
 
     let output = env.advance_tempo(vec![queued], Vec::new(), Vec::new())?;
     assert!(output.is_revert());
+    Ok(())
+}
+
+/// The TIP-1126 entry types were undefined enum values before T17, so naming one must keep giving the
+/// same result for every caller of either `advanceTempo` overload.
+#[test_case(DepositType::Distribution, 6; "distribution")]
+#[test_case(DepositType::ForcedWithdrawal, 4; "forced withdrawal")]
+fn issuer_action_entries_are_undefined_before_t17(
+    entry_type: DepositType,
+    fields: usize,
+) -> eyre::Result<()> {
+    let queued = QueuedDeposit {
+        depositType: entry_type,
+        // An entry that T17 can decode.
+        depositData: vec![0; 32 * fields].into(),
+        rejected: false,
+    };
+    let legacy_calldata = IZoneInbox::advanceTempo_0Call {
+        header: Default::default(),
+        deposits: vec![queued.clone()],
+        decryptions: Vec::new(),
+        enabledTokens: Vec::new(),
+    }
+    .abi_encode();
+    let calldata = IZoneInbox::advanceTempo_1Call {
+        header: Default::default(),
+        deposits: vec![queued.clone()],
+        decryptions: Vec::new(),
+        symmetricOpenings: Vec::new(),
+        enabledTokens: Vec::new(),
+    }
+    .abi_encode();
+
+    // Lenient decoding let the entry reach the caller check and the decoding of deposits.
+    let mut env = symmetric_env(TempoHardfork::T10)?;
+    let output = env.call(ALICE, ZONE_INBOX_ADDRESS, legacy_calldata.clone())?;
+    assert_eq!(output.bytes, IZoneInbox::OnlySequencer {}.abi_encode());
+    let output = env.advance_tempo(vec![queued], Vec::new(), Vec::new())?;
+    assert!(output.is_revert());
+    assert!(output.bytes.is_empty(), "malformed calldata reverts empty");
+
+    for spec in [TempoHardfork::T11, TempoHardfork::T15, TempoHardfork::T16] {
+        let mut env = symmetric_env(spec)?;
+        for caller in [ALICE, Address::ZERO] {
+            let output = env.call(caller, ZONE_INBOX_ADDRESS, legacy_calldata.clone())?;
+            assert!(output.is_revert());
+            assert!(output.bytes.is_empty(), "{spec:?}");
+
+            if spec.is_t15() {
+                let output = env.call(caller, ZONE_INBOX_ADDRESS, calldata.clone())?;
+                assert!(output.is_revert());
+                assert!(output.bytes.is_empty(), "{spec:?}");
+            }
+        }
+    }
+
+    // At T17 the type exists, so other callers reach the caller check.
+    let mut env = symmetric_env(TempoHardfork::T17)?;
+    for calldata in [legacy_calldata, calldata] {
+        let output = env.call(ALICE, ZONE_INBOX_ADDRESS, calldata)?;
+        assert_eq!(output.bytes, IZoneInbox::OnlySequencer {}.abi_encode());
+    }
     Ok(())
 }
 

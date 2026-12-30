@@ -30,7 +30,7 @@ const L1_TIMEOUT: Duration = Duration::from_secs(30);
 async fn test_symmetric_deposit_is_opened_minted_and_proven() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let l1 = L1TestNode::start_at_t15().await?;
+    let l1 = L1TestNode::start().await?;
     let portal_address = l1.deploy_zone().await?;
     let zone_id = ZonePortal::new(portal_address, l1.provider())
         .zoneId()

@@ -3,7 +3,7 @@ use super::*;
 /// Events extracted from the ZonePortal in a single L1 block.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct L1PortalEvents {
-    /// User deposits and internal withdrawal bounce-backs.
+    /// Deposit-queue entries: user deposits, internal withdrawal bounce-backs and issuer actions.
     pub deposits: Vec<L1Deposit>,
     /// Tokens newly enabled for bridging in this block, with metadata.
     pub enabled_tokens: Vec<EnabledToken>,
@@ -88,10 +88,12 @@ impl EnabledToken {
 
 impl L1PortalEvents {
     /// Event signature hashes that this container knows how to decode.
-    const SIGNATURE_HASHES: [B256; 9] = [
+    const SIGNATURE_HASHES: [B256; 11] = [
         DepositMade::SIGNATURE_HASH,
         VirtualDepositMade::SIGNATURE_HASH,
         SymmetricDepositMade::SIGNATURE_HASH,
+        DistributionQueued::SIGNATURE_HASH,
+        ForcedWithdrawalQueued::SIGNATURE_HASH,
         WithdrawalBounceBack::SIGNATURE_HASH,
         TokenEnabled::SIGNATURE_HASH,
         SequencerEncryptionKeyUpdated::SIGNATURE_HASH,
@@ -191,6 +193,44 @@ impl L1PortalEvents {
                 );
                 self.deposits
                     .push(L1Deposit::Symmetric(SymmetricDeposit::from_event(event)));
+            }
+            ZonePortalEvents::DistributionQueued(event) => {
+                info!(
+                    l1_block = block_number,
+                    id = %event.id,
+                    asset = %event.asset,
+                    payout_token = %event.payoutToken,
+                    rate = %event.rate,
+                    funding = %event.funding,
+                    cancel_asset = event.cancelAsset,
+                    "Distribution from L1"
+                );
+                self.deposits
+                    .push(L1Deposit::Distribution(abi::Distribution {
+                        asset: event.asset,
+                        payoutToken: event.payoutToken,
+                        rate: event.rate,
+                        funding: event.funding,
+                        cancelAsset: event.cancelAsset,
+                        refundRecipient: event.refundRecipient,
+                    }));
+            }
+            ZonePortalEvents::ForcedWithdrawalQueued(event) => {
+                info!(
+                    l1_block = block_number,
+                    id = %event.id,
+                    asset = %event.asset,
+                    account = %event.account,
+                    amount = %event.amount,
+                    "Forced withdrawal from L1"
+                );
+                self.deposits
+                    .push(L1Deposit::ForcedWithdrawal(abi::ForcedWithdrawal {
+                        asset: event.asset,
+                        account: event.account,
+                        amount: event.amount,
+                        to: event.to,
+                    }));
             }
             ZonePortalEvents::WithdrawalBounceBack(event) => {
                 info!(

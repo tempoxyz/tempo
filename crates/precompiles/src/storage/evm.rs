@@ -771,6 +771,11 @@ where
     }
 
     #[inline]
+    fn tip1060_storage_credits(&self) -> bool {
+        self.tip1060_storage_credits_enabled
+    }
+
+    #[inline]
     fn set_tip1060_storage_credit_minting(&mut self, enabled: bool) {
         self.tip1060_storage_credit_minting_enabled = enabled;
     }

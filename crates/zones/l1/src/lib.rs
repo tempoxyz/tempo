@@ -7,7 +7,7 @@
 //!
 //! The module is split into:
 //! - `subscriber` — the [`L1Subscriber`] background task and its config.
-//! - `deposit` — deposit value types ([`WithdrawalBounceBackDeposit`], [`Deposit`],
+//! - `deposit` — queue entry types ([`WithdrawalBounceBackDeposit`], [`Deposit`],
 //!   [`L1Deposit`]).
 //! - `event` — portal event types extracted per L1 block.
 //! - `block` — per-block deposit grouping and prepared payload types.
@@ -52,9 +52,9 @@ use crate::abi::{
     Deposit as AbiDeposit, DepositPayload as AbiDepositPayload,
     SymmetricDeposit as AbiSymmetricDeposit, SymmetricPayload as AbiSymmetricPayload,
     ZonePortal::{
-        DepositMade, LeaderUpdated, PortalPaused, PortalResumed, SequencerEncryptionKeyUpdated,
-        SymmetricDepositMade, TokenEnabled, VirtualDepositMade, WithdrawalBounceBack,
-        ZonePortalEvents,
+        DepositMade, DistributionQueued, ForcedWithdrawalQueued, LeaderUpdated, PortalPaused,
+        PortalResumed, SequencerEncryptionKeyUpdated, SymmetricDepositMade, TokenEnabled,
+        VirtualDepositMade, WithdrawalBounceBack, ZonePortalEvents,
     },
 };
 

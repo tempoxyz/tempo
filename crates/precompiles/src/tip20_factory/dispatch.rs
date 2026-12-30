@@ -18,6 +18,8 @@ impl Precompile for TIP20Factory {
                     createToken_0(call) => mutate(call, msg_sender, |sender, c| self.create_token(sender, c)),
                     #[schedule(since = T5)]
                     createToken_1(call) => mutate(call, msg_sender, |sender, c| self.create_token_with_logo(sender, c)),
+                    #[schedule(since = T17)]
+                    createToken_2(call) => mutate(call, msg_sender, |sender, c| self.create_token_with_decimals(sender, c)),
                     isTIP20(call) => view(call, |c| self.is_tip20(c.token)),
                     getTokenAddress(call) => view(call, |c| self.get_token_address(c)),
                 }
@@ -30,8 +32,13 @@ impl Precompile for TIP20Factory {
 mod tests {
     use super::*;
     use crate::{
+        PATH_USD_ADDRESS,
         storage::{StorageCtx, hashmap::HashMapStorageProvider},
-        test_util::{assert_full_coverage, check_selector_coverage, revert_bytes, with_storage},
+        test_util::{
+            TIP20Setup, assert_full_coverage, check_selector_coverage, revert_bytes, with_storage,
+        },
+        tip20_factory::compute_tip20_address,
+        tip403_registry::ALLOW_ALL_POLICY_ID,
     };
     use alloy::{
         primitives::B256,
@@ -39,13 +46,14 @@ mod tests {
     };
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::precompiles::{
-        ITIP20Factory::ITIP20FactoryCalls, UnknownFunctionSelector, createTokenWithLogoCall,
+        ITIP20Factory::ITIP20FactoryCalls, UnknownFunctionSelector, createTokenWithDecimalsCall,
+        createTokenWithLogoCall,
     };
 
     #[test]
     fn tip20_factory_test_selector_coverage() {
-        // Use T5 hardfork so T5-gated `createTokenWithLogo` selector is active.
-        with_storage(TempoHardfork::T5, || {
+        // Use T17 hardfork so T17-gated `createTokenWithDecimals` selector is active.
+        with_storage(TempoHardfork::T17, || {
             let mut factory = TIP20Factory::new();
 
             let unsupported = check_selector_coverage(
@@ -82,6 +90,41 @@ mod tests {
             let result = factory.call(&calldata, sender);
             assert!(UnknownFunctionSelector::abi_decode(revert_bytes(&result)).is_ok());
 
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn create_token_with_decimals_is_unknown_before_t17() -> eyre::Result<()> {
+        let admin = Address::random();
+        let calldata = createTokenWithDecimalsCall {
+            name: "Acme Corp".to_string(),
+            symbol: "ACME".to_string(),
+            currency: "ACME".to_string(),
+            quoteToken: PATH_USD_ADDRESS,
+            admin,
+            salt: B256::ZERO,
+            logoURI: String::new(),
+            decimals: 18,
+            transferPolicyId: ALLOW_ALL_POLICY_ID,
+        }
+        .abi_encode();
+
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
+        StorageCtx::enter(&mut storage, || {
+            TIP20Setup::path_usd(admin).apply()?;
+            let result = TIP20Setup::factory()?.call(&calldata, admin);
+            UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
+            eyre::Ok(())
+        })?;
+
+        storage.set_spec(TempoHardfork::T17);
+        StorageCtx::enter(&mut storage, || {
+            let output = TIP20Factory::new().call(&calldata, admin)?;
+            assert_eq!(
+                createTokenWithDecimalsCall::abi_decode_returns(output.bytes())?,
+                compute_tip20_address(admin, B256::ZERO).0
+            );
             Ok(())
         })
     }

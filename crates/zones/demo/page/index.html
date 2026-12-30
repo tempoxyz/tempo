@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<title>TIP-1126: one stock, one deposit, two places</title>
+<style>
+  :root {
+    --bg: #eef0f4; --card: #fff; --sunk: #f6f7f9; --line: #dde1e8; --ink: #12161f; --soft: #596273; --faint: #6c7586;
+    --good: #0a7043; --good-bg: #e3f4ea; --bad: #b42318; --bad-bg: #fdeceb; --warn: #8a5300; --warn-bg: #fdf1dc;
+    --tempo: #1d4ed8; --zone: #7c2fd0; --button: #12161f; --button-ink: #fff;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1016; --card: #161a22; --sunk: #1c212b; --line: #2a303c; --ink: #edf0f5; --soft: #a3adbd; --faint: #8b95a6;
+      --good: #58d08f; --good-bg: #12301f; --bad: #ff8a80; --bad-bg: #3a1a18; --warn: #f3bd62; --warn-bg: #36280f;
+      --tempo: #7fa6ff; --zone: #c39bff; --button: #edf0f5; --button-ink: #12161f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  h1, h2, h3, p, ol, ul, dl, dd { margin: 0; padding: 0; }
+  ol, ul { list-style: none; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  button:disabled { cursor: default; opacity: .45; }
+  :focus-visible { outline: 2px solid var(--tempo); outline-offset: 2px; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  header.top { display: flex; align-items: center; gap: 24px; padding: 16px max(24px, 50% - 676px); background: var(--card); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
+  .top h1 { font-size: 18px; font-weight: 650; letter-spacing: -.01em; }
+  .top p { color: var(--soft); font-size: 13px; }
+  .top .grow { flex: 1; min-width: 0; }
+  .controls { display: flex; gap: 8px; align-items: center; }
+  .controls button { border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 8px 14px; white-space: nowrap; }
+  .controls button.primary { background: var(--button); color: var(--button-ink); border-color: var(--button); font-weight: 600; }
+  .controls button.quiet { border-color: transparent; color: var(--soft); }
+
+  main { display: grid; grid-template-columns: 296px minmax(0, 1fr); gap: 16px; padding: 16px 24px 24px; align-items: start; max-width: 1400px; margin: 0 auto; }
+
+  .story { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 6px; position: sticky; top: 85px; max-height: calc(100vh - 101px); overflow-y: auto; }
+  .step > button { display: flex; gap: 10px; align-items: center; width: 100%; text-align: left; background: none; border: 0; border-radius: 8px; padding: 7px 8px; }
+  .step > button:not(:disabled):hover { background: var(--sunk); }
+  .step.open > button { background: var(--sunk); font-weight: 600; }
+  .step.todo > button { color: var(--soft); opacity: 1; }
+  .mark { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 600; border: 1.5px solid var(--line); color: var(--faint); }
+  .done .mark { background: var(--good-bg); border-color: transparent; color: var(--good); }
+  .failed .mark { background: var(--bad-bg); border-color: transparent; color: var(--bad); }
+  .running .mark { border-color: var(--line); border-top-color: var(--ink); animation: spin .8s linear infinite; color: transparent; }
+  @keyframes spin { to { transform: rotate(1turn); } }
+  .step .body { padding: 6px 8px 12px 40px; }
+  .step .body p { color: var(--soft); font-size: 13px; }
+  .checks { margin-top: 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; font-size: 13px; }
+  .checks li { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 6px; align-items: baseline; }
+  .checks .tick { color: var(--good); font-weight: 700; }
+  .checks .wrong .tick, .checks .wrong .value { color: var(--bad); }
+  .checks .value { font-weight: 600; text-align: right; }
+  .checks .where { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+  .error { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: var(--bad-bg); color: var(--bad); font-size: 13px; overflow-wrap: anywhere; }
+
+  .places { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; }
+  /* Both columns share their rows, so what happens and who holds what start at the same height. */
+  .place { display: grid; grid-row: span 3; grid-template: subgrid / minmax(0, 1fr); align-self: start; background: var(--card); border: 1px solid var(--line); border-top: 3px solid var(--accent); border-radius: 12px; overflow: hidden; }
+  .place[data-place=tempo], .w-tempo { --accent: var(--tempo); }
+  .place[data-place=zone], .w-zone { --accent: var(--zone); }
+  .where { background: var(--accent); }
+  .place > header { padding: 13px 16px 12px; border-bottom: 1px solid var(--line); }
+  .place h2 { font-size: 16px; font-weight: 650; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .place h2 small { font-size: 12px; font-weight: 400; color: var(--faint); white-space: nowrap; }
+  .place > header p { color: var(--soft); font-size: 13px; margin-top: 1px; }
+  .part { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .part:last-child { border-bottom: 0; }
+  .part > h3 { font-size: 12px; font-weight: 600; color: var(--faint); margin-bottom: 7px; }
+
+  .row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .row + .row { margin-top: 4px; }
+  .row .label { color: var(--soft); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .label b { color: var(--ink); font-weight: 600; }
+  .row .amount { white-space: nowrap; font-weight: 600; }
+  .row .amount small { font-weight: 400; color: var(--faint); margin-left: 4px; font-size: 12px; }
+
+  .person { padding: 11px 16px 12px; border-bottom: 1px solid var(--line); }
+  .person .who { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px; }
+  .person .who b { font-weight: 650; }
+  .person .who span { color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .delta { font-size: 12px; font-weight: 600; margin-right: 8px; padding: 1px 6px; border-radius: 6px; }
+  .delta.up { color: var(--good); background: var(--good-bg); }
+  .delta.down { color: var(--bad); background: var(--bad-bg); }
+  .tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 6px; background: var(--sunk); color: var(--soft); white-space: nowrap; }
+  .tag.warn { background: var(--warn-bg); color: var(--warn); }
+  .tag.bad { background: var(--bad-bg); color: var(--bad); }
+  .tag.good { background: var(--good-bg); color: var(--good); }
+  .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+  .gone { text-decoration: line-through; color: var(--faint) !important; }
+
+  .events { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; font-size: 13px; }
+  .events li { border-left: 2px solid var(--accent); padding-left: 9px; }
+  .events li.refused { border-left-color: var(--bad); }
+  .events code { display: block; font: 11.5px/1.4 var(--mono); color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .none { color: var(--faint); font-size: 13px; }
+  .ask { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; font-size: 13px; }
+  .ask li { display: grid; grid-template-columns: 108px minmax(0, 1fr); gap: 8px; align-items: baseline; }
+  .ask li > span:first-child { color: var(--soft); }
+  .backing { display: grid; grid-template-columns: minmax(0, 1fr) auto auto 12px; gap: 4px 16px; text-align: right; }
+  .backing > :nth-child(4n + 1) { text-align: left; }
+  .backing > span { color: var(--soft); font-size: 12px; }
+  .backing b { font-weight: 600; }
+  .backing .ok { color: var(--good); font-size: 14px; font-weight: 700; }
+  .backing .short { color: var(--bad); font-size: 14px; font-weight: 700; }
+
+  .banner { margin: 16px max(24px, 50% - 676px) 0; padding: 11px 14px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); display: flex; gap: 10px; align-items: center; }
+  .banner.bad { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
+  .banner .spin { width: 15px; height: 15px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--ink); animation: spin .8s linear infinite; flex: none; }
+  footer { padding: 0 24px 24px; color: var(--faint); font-size: 12px; text-align: center; }
+  [hidden] { display: none !important; }
+
+  @media (max-width: 980px) {
+    main { grid-template-columns: minmax(0, 1fr); }
+    .story { position: static; max-height: none; }
+  }
+  @media (max-width: 700px) {
+    header.top { flex-wrap: wrap; gap: 12px; padding: 12px 16px; position: static; }
+    .top .grow { flex-basis: 100%; }
+    .controls { flex-wrap: wrap; }
+    main { padding: 12px 16px 20px; }
+    .banner { margin: 12px 16px 0; }
+    .places { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    .place { grid-row: auto; grid-template-rows: auto; }
+  }
+  @media (prefers-reduced-motion: reduce) { .running .mark, .banner .spin { animation-duration: 3s; } }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="grow">
+    <h1>One stock and one deposit, in two places</h1>
+    <p>TIP-1126 on nodes that run on this machine. Every number is read from them.</p>
+  </div>
+  <div class="controls">
+    <button id="next" class="primary" disabled>Next step</button>
+    <button id="all" disabled>Run all</button>
+    <button id="reset" class="quiet">Start over</button>
+  </div>
+</header>
+<div id="banner" class="banner" role="status" hidden></div>
+<main>
+  <nav class="story" aria-label="The story"><ol id="steps"></ol></nav>
+  <div class="places" id="places"></div>
+</main>
+<footer>An experiment. The hardfork T17 exists only on this machine.</footer>
+
+<script>
+'use strict'
+const $ = id => document.getElementById(id)
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+
+// Amounts are decimal strings. Differences are taken on integers, so no digit is lost.
+const SCALE = 18
+const units = text => {
+  const [, sign, whole, part = ''] = /^(-?)(\d+)(?:\.(\d+))?$/.exec(String(text)) ?? [, '', '0']
+  const value = BigInt(whole + part.padEnd(SCALE, '0').slice(0, SCALE))
+  return sign ? -value : value
+}
+const text = value => {
+  const digits = (value < 0n ? -value : value).toString().padStart(SCALE + 1, '0')
+  const part = digits.slice(-SCALE).replace(/0+$/, '')
+  return (value < 0n ? '-' : '') + digits.slice(0, -SCALE) + (part && '.' + part)
+}
+/** Thousands separators, and at least two decimals when there are any. */
+const pretty = amount => {
+  const m = /^(-?\d+)(?:\.(\d+))?$/.exec(String(amount))
+  if (!m) return String(amount)
+  const whole = m[1].replace(/\B(?=(\d{3})+$)/g, ',')
+  return m[2] ? whole + '.' + m[2].padEnd(2, '0') : whole
+}
+
+const PLACES = {
+  tempo: { name: 'Tempo', about: 'Public. Everybody sees every balance.' },
+  zone: { name: 'Private zone', about: 'Only holders see their own balance.' },
+}
+
+let state = null, events = [], picked = null, lost = false
+
+const symbol = id => state.tokens.find(t => t.id === id)?.tempo.symbol ?? id
+const current = () => state.steps.find(s => s.status === 'running') ?? state.steps.findLast(s => s.status === 'done' || s.status === 'failed') ?? state.steps[0]
+const shownStep = () => state.steps.find(s => s.id === picked) ?? current()
+// What somebody held when the last step began. The badges show what it changed.
+const heldBefore = (person, token) => state.before?.people.find(p => p.id === person)?.holdings.find(h => h.token === token)?.raw
+// The issuer's list outlives the token, but then says nothing about anybody any more.
+const ended = id => state.tokens.find(t => t.id === id)?.tempo.supply === '0'
+
+function amount(value, was, unit = '') {
+  const change = was === undefined ? 0n : units(value) - units(was)
+  const badge = change === 0n ? '' : `<span class="delta ${change > 0n ? 'up' : 'down'}">${change > 0n ? '+' : '−'}${esc(pretty(text(change < 0n ? -change : change)))}</span>`
+  return `${badge}${esc(pretty(value))}${unit && ` <small>${esc(unit)}</small>`}`
+}
+
+function person(p, place) {
+  const rows = p.holdings
+    .filter(h => h.raw !== '0' || (h.blocked && !ended(h.token)) || (heldBefore(p.id, h.token) ?? '0') !== '0')
+    .map(h => {
+      const cancelled = state.tokens.find(t => t.id === h.token)?.[place].cancelled
+      const scaled = h.shown !== h.raw
+      return `<div class="row num"><span class="label"><b class="${cancelled ? 'gone' : ''}">${esc(symbol(h.token))}</b></span>
+        <span class="amount">${amount(h.raw, heldBefore(p.id, h.token))}${scaled ? `<small>shown as ${esc(pretty(h.shown))}</small>` : ''}</span></div>`
+    })
+  const tags = [
+    ...p.holdings.filter(h => h.frozen !== '0').map(h => `<span class="tag warn">${esc(h.frozen === h.raw ? 'All' : pretty(h.frozen))} ${esc(symbol(h.token))} frozen</span>`),
+    ...p.pending.map(c => `<span class="tag good">Can claim ${esc(pretty(c.amount))} ${esc(symbol(c.token))}</span>`),
+    ...p.holdings.filter(h => h.blocked && !ended(h.token)).map(h => `<span class="tag bad">May not receive ${esc(symbol(h.token))}</span>`),
+  ]
+  return `<div class="person"><div class="who"><b>${esc(p.name)}</b><span>${esc(p.role)}</span></div>
+    ${rows.join('') || '<div class="none">Holds nothing yet</div>'}${tags.length ? `<div class="tags">${tags.join('')}</div>` : ''}</div>`
+}
+
+function tokenRows(place) {
+  return state.tokens.map(t => {
+    const here = t[place], old = state.before?.tokens.find(o => o.id === t.id)?.[place]
+    const tags = [
+      here.paused && '<span class="tag warn">paused</span>',
+      here.cancelled && '<span class="tag bad">cancelled</span>',
+      !here.cancelled && here.multiplier !== '1' && `<span class="tag">1 is shown as ${esc(pretty(here.multiplier))}</span>`,
+    ].filter(Boolean).join(' ')
+    return `<div class="row num"><span class="label"><b>${esc(here.symbol)}</b> ${esc(here.name)}</span><span class="amount">${tags} ${amount(here.supply, old?.supply)}</span></div>`
+  }).join('')
+}
+
+function extra(place) {
+  if (place === 'tempo') {
+    const t = state.tokens.find(t => t.kind === 'stock')
+    const next = t.tempo.next
+    const left = next && Math.max(0, next.at - Math.floor(Date.now() / 1000))
+    return `<div class="part"><h3>The stock</h3>
+      <div class="row"><span class="label">ISIN</span><span class="num">${esc(t.metadata.isin)}</span></div>
+      <div class="row"><span class="label">Decimals</span><span class="num">${esc(t.decimals)}</span></div>
+      <div class="row num"><span class="label">Each token is shown as</span><span>${esc(pretty(t.tempo.multiplier))}${next ? ` <span class="tag warn">${esc(pretty(next.multiplier))} in ${left} s</span>` : ''}</span></div></div>`
+  }
+  return `<div class="part"><h3>“How much does Bob hold?”</h3><ul class="ask">${state.privacy.map(a =>
+    `<li><span>${esc(a.who)}</span><span class="num">${a.allowed ? esc(a.answer) : `<span class="tag bad">refused</span> ${esc(a.answer)}`}</span></li>`).join('')}</ul></div>`
+}
+
+function reserves() {
+  return `<div class="part"><h3>What backs this on Tempo</h3><div class="backing num">
+    <span></span><span>Portal holds</span><span>Zone owes</span><span></span>${state.reserves.map(r => {
+    const covered = units(r.held) >= units(r.owed)
+    return `<b>${esc(symbol(r.token))}</b><b>${esc(pretty(r.held))}</b><b>${esc(pretty(r.owed))}</b><span class="${covered ? 'ok' : 'short'}" title="${covered ? 'covered' : 'not covered'}">${covered ? '✓' : '✗'}</span>`
+  }).join('')}</div></div>`
+}
+
+function happened(place, step) {
+  const list = events.filter(e => e.step === step.id && e.place === place)
+  return `<div class="part"><h3>In step “${esc(step.title)}”</h3>${list.length ? `<ul class="events">${list.map(e =>
+    `<li class="${e.ok ? '' : 'refused'}"><b>${esc(e.who)}</b> ${esc(e.what.charAt(0).toLowerCase() + e.what.slice(1))}<code title="${esc(e.call)}${e.tx ? '\n' + esc(e.tx) : ''}">${esc(e.call)}</code></li>`).join('')}</ul>`
+    : `<p class="none">${step.status === 'running' ? 'At work…' : 'Nothing happens here.'}</p>`}</div>`
+}
+
+function column(place, step) {
+  const c = state.chains[place], about = PLACES[place]
+  const title = place === 'tempo' ? `Rules ${c.fork}` : `Has read Tempo up to block ${pretty(c.tempoBlock)}, settled up to block ${pretty(c.settledBlock)}`
+  return `<section class="place" data-place="${place}" aria-label="${about.name}">
+    <header><h2>${about.name}<small class="num" title="${esc(title)}">block ${esc(pretty(c.block))}</small></h2><p>${about.about}</p></header>
+    ${happened(place, step)}
+    <div>${state.people.filter(p => p.place === place).map(p => person(p, place)).join('')}
+    ${extra(place)}
+    <div class="part"><h3>Tokens here</h3>${tokenRows(place)}</div>
+    ${place === 'zone' ? reserves() : ''}</div></section>`
+}
+
+function stepItem(s, i, open) {
+  const mark = { done: '✓', failed: '!', running: '' }[s.status] ?? i
+  const body = !open ? '' : `<div class="body"><p>${esc(s.text)}</p>
+    ${s.error ? `<div class="error">${esc(s.error)}</div>` : ''}
+    ${s.checks.length ? `<ul class="checks">${s.checks.map(c => `<li class="${c.ok ? '' : 'wrong'}"><span class="tick" aria-label="${c.ok ? 'as expected' : 'not as expected'}">${c.ok ? '✓' : '✗'}</span>
+      <span><i class="where w-${esc(c.place)}" title="${esc(PLACES[c.place]?.name)}"></i>${esc(c.what)}</span>
+      <span class="value num">${esc(pretty(c.actual))}${c.ok ? '' : `<br><small>expected ${esc(pretty(c.expected))}</small>`}</span></li>`).join('')}</ul>` : ''}</div>`
+  return `<li class="step ${esc(s.status)} ${open ? 'open' : ''}"><button data-step="${esc(s.id)}" aria-expanded="${open}" ${s.status === 'todo' ? 'disabled' : ''}>
+    <span class="mark">${mark}</span><span>${esc(s.title)}</span></button>${body}</li>`
+}
+
+function render() {
+  const banner = $('banner')
+  const say = lost ? 'The demo server does not answer. Is it still running?' : state?.phase === 'failed' ? state.message + '. “Start over” begins again with new chains.' : state?.phase === 'starting' ? state.message + '…' : !state ? 'Connecting…' : ''
+  const bad = lost || state?.phase === 'failed'
+  banner.hidden = !say
+  banner.classList.toggle('bad', bad)
+  banner.innerHTML = `${bad ? '' : '<span class="spin"></span>'}<span>${esc(say)}</span>`
+  if (!state) return
+  const next = state.steps.find(s => s.status === 'failed' || s.status === 'todo'), idle = state.phase === 'ready' && !lost
+  $('next').disabled = !idle || !next
+  $('next').textContent = !next ? 'All steps done' : next.status === 'failed' ? `Try again: ${next.title}` : `Next: ${next.title}`
+  $('all').disabled = !idle || !next
+  const step = shownStep(), focus = document.activeElement?.dataset?.step
+  $('steps').innerHTML = state.steps.map((s, i) => stepItem(s, i, s.id === step.id)).join('')
+  $('places').innerHTML = Object.keys(PLACES).map(place => column(place, step)).join('')
+  if (focus) document.querySelector(`[data-step="${CSS.escape(focus)}"]`)?.focus()
+}
+
+async function poll() {
+  try {
+    const next = await (await fetch('/api/state')).json()
+    if (state && next.version < state.version) picked = null   // The demo started over.
+    if (!state || next.version !== state.version) {
+      const running = next.steps.find(s => s.status === 'running')?.id
+      if (state && running && running !== state.steps.find(s => s.status === 'running')?.id) picked = null
+      state = next
+      // All of them: a page that slept can't tell whether the demo has started over since.
+      events = await (await fetch('/api/events')).json()
+      render()
+    } else if (lost) render()
+    if (lost) { lost = false; render() }
+  } catch {
+    if (!lost) { lost = true; render() }
+  }
+  setTimeout(poll, 500)
+}
+
+const post = async path => { try { await fetch(path, { method: 'POST' }) } catch { /* the next poll reports it */ } }
+$('next').onclick = () => { $('next').disabled = true; picked = null; post('/api/next') }
+$('all').onclick = () => { $('all').disabled = true; picked = null; post('/api/run-all') }
+$('reset').onclick = () => post('/api/reset')
+$('steps').onclick = e => { const id = e.target.closest('button')?.dataset.step; if (id) { picked = id === picked ? null : id; render() } }
+render()
+poll()
+</script>
+</body>
+</html>

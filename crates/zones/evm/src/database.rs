@@ -26,13 +26,16 @@ use thiserror::Error;
 use zone_precompiles::{
     TIP403_REGISTRY_ADDRESS, is_zone_precompile,
     storage::{L1State, L1StorageReader},
+    ztip20::MIRRORED_METADATA_SLOTS,
 };
 
 /// Resolves mirrored L1 reads at the active Tempo anchor and forwards all other database
 /// operations to the caller-provided Zone database.
 ///
 /// The whole TIP-403 registry is mirrored. From T15, each TIP-20 token's pause flag is mirrored
-/// too, so upstream pause checks block on the Zone exactly what they block on Tempo.
+/// too, so upstream pause checks block on the Zone exactly what they block on Tempo. From T17, so
+/// are its [`MIRRORED_METADATA_SLOTS`], so a rename or a stock split on Tempo applies on the Zone
+/// (TIP-1126).
 ///
 /// From T14, account loads also carry Tempo's TIP-1108 commitment and the account marker code
 /// (TIP-1154). Block outputs drop them again through `strip_bundle_commitment_overlays` and
@@ -40,7 +43,7 @@ use zone_precompiles::{
 pub struct L1OverlayDB<DB, L1> {
     inner: DB,
     l1: L1State<L1>,
-    /// Tempo hardfork the adapter executes at. From T15, TIP-20 pause flags are read from L1.
+    /// Tempo hardfork the adapter executes at. It decides which TIP-20 slots are read from L1.
     spec: TempoHardfork,
 }
 
@@ -104,7 +107,7 @@ impl<DB: DynDatabase, L1: L1StorageReader> L1OverlayDB<DB, L1> {
 /// check available to every execution path. Like [`validate_pending_state`] it ignores slots that
 /// end at their original value, but it only sees storage writes; the block executor's check also
 /// covers account changes and wipes.
-pub(crate) fn validate_journal(state: &State<'_>) -> Result<(), ZoneDbError> {
+pub(crate) fn validate_journal(state: &State<'_>, spec: TempoHardfork) -> Result<(), ZoneDbError> {
     let mut originals = HashMap::<(Address, U256), U256>::new();
     for entry in state.journal() {
         if let JournalEntry::StorageChange {
@@ -112,7 +115,7 @@ pub(crate) fn validate_journal(state: &State<'_>) -> Result<(), ZoneDbError> {
             key,
             previous,
         } = entry
-            && is_mirrored_slot(address, key)
+            && is_mirrored_slot(address, key, spec)
         {
             originals.entry((*address, *key)).or_insert(*previous);
         }
@@ -126,7 +129,10 @@ pub(crate) fn validate_journal(state: &State<'_>) -> Result<(), ZoneDbError> {
 }
 
 /// Rejects persistent changes to mirrored storage in a finalized transaction state.
-pub(crate) fn validate_pending_state(state: &PendingState) -> Result<(), ZoneDbError> {
+pub(crate) fn validate_pending_state(
+    state: &PendingState,
+    spec: TempoHardfork,
+) -> Result<(), ZoneDbError> {
     // Only the registry and TIP-20 accounts can fail the guard; skip visiting every other
     // account's storage.
     state
@@ -134,10 +140,12 @@ pub(crate) fn validate_pending_state(state: &PendingState) -> Result<(), ZoneDbE
         .filter(|changes| {
             changes.address == TIP403_REGISTRY_ADDRESS || is_tip20_prefix(changes.address)
         })
-        .try_for_each(|changes| changes.visit(&mut L1WriteGuard))
+        .try_for_each(|changes| changes.visit(&mut L1WriteGuard { spec }))
 }
 
-struct L1WriteGuard;
+struct L1WriteGuard {
+    spec: TempoHardfork,
+}
 
 impl StateChangeSink for L1WriteGuard {
     type Error = ZoneDbError;
@@ -163,7 +171,7 @@ impl StateChangeSink for L1WriteGuard {
     }
 
     fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
-        if is_mirrored_slot(&change.address, &change.key) {
+        if is_mirrored_slot(&change.address, &change.key, self.spec) {
             return Err(ZoneDbError::L1Write {
                 address: change.address,
                 slot: change.key,
@@ -213,6 +221,7 @@ impl<DB: DynDatabase, L1: L1StorageReader> DynDatabase for L1OverlayDB<DB, L1> {
     fn get_storage(&mut self, address: &Address, slot: &U256) -> Result<U256, DatabaseError> {
         if *address != TIP403_REGISTRY_ADDRESS
             && !(self.spec.is_t15() && is_tip20_pause_slot(address, slot))
+            && !(self.spec.is_t17() && is_tip20_metadata_slot(address, slot))
         {
             return self.inner.get_storage(address, slot);
         }
@@ -238,13 +247,22 @@ fn is_tip20_pause_slot(address: &Address, slot: &U256) -> bool {
     is_tip20_prefix(*address) && *slot == tip20::slots::PAUSED
 }
 
-/// Returns whether `slot` at `address` is mirrored from Tempo, so the Zone must never persist a
-/// change to it.
+/// Returns whether `slot` is one of the [`MIRRORED_METADATA_SLOTS`] of the TIP-20 token at
+/// `address`.
+fn is_tip20_metadata_slot(address: &Address, slot: &U256) -> bool {
+    is_tip20_prefix(*address) && MIRRORED_METADATA_SLOTS.contains(slot)
+}
+
+/// Returns whether `slot` at `address` is mirrored from Tempo at `spec`, so the Zone must never
+/// persist a change to it.
 ///
 /// Pause flags are guarded at every fork: they are only mirrored from T15, but the Zone never
-/// writes them.
-fn is_mirrored_slot(address: &Address, slot: &U256) -> bool {
-    *address == TIP403_REGISTRY_ADDRESS || is_tip20_pause_slot(address, slot)
+/// writes them. Metadata is guarded from T17 only: before that, `advanceTempo` stores the name and
+/// the symbol of each token it enables.
+fn is_mirrored_slot(address: &Address, slot: &U256, spec: TempoHardfork) -> bool {
+    *address == TIP403_REGISTRY_ADDRESS
+        || is_tip20_pause_slot(address, slot)
+        || (spec.is_t17() && is_tip20_metadata_slot(address, slot))
 }
 
 /// Removes the commitment overlays of [`L1OverlayDB`] from a block's state (see
@@ -370,14 +388,14 @@ mod tests {
             .storage_slot(&TIP403_REGISTRY_ADDRESS, slot)
             .unwrap()
             .set(U256::ZERO);
-        validate_journal(&state).unwrap();
+        validate_journal(&state, TempoHardfork::T15).unwrap();
 
         state
             .storage_slot(&TIP403_REGISTRY_ADDRESS, slot)
             .unwrap()
             .set(U256::from(2));
         assert!(matches!(
-            validate_journal(&state),
+            validate_journal(&state, TempoHardfork::T15),
             Err(ZoneDbError::L1Write {
                 address: TIP403_REGISTRY_ADDRESS,
                 slot: s,
@@ -393,13 +411,13 @@ mod tests {
             .storage_slot(&token, tip20::slots::TOTAL_SUPPLY)
             .unwrap()
             .set(U256::ONE);
-        validate_journal(&state).unwrap();
+        validate_journal(&state, TempoHardfork::T14).unwrap();
         state
             .storage_slot(&token, tip20::slots::PAUSED)
             .unwrap()
             .set(U256::ONE);
         assert!(matches!(
-            validate_journal(&state),
+            validate_journal(&state, TempoHardfork::T14),
             Err(ZoneDbError::L1Write { address, slot })
                 if address == token && slot == tip20::slots::PAUSED
         ));
@@ -411,13 +429,46 @@ mod tests {
             Some(AccountInfo::default()),
         );
         state.insert_storage(token, tip20::slots::TOTAL_SUPPLY, U256::ZERO, U256::ONE);
-        validate_pending_state(&state).unwrap();
+        validate_pending_state(&state, TempoHardfork::T14).unwrap();
         state.insert_storage(token, tip20::slots::PAUSED, U256::ZERO, U256::ONE);
         assert!(matches!(
-            validate_pending_state(&state),
+            validate_pending_state(&state, TempoHardfork::T14),
             Err(ZoneDbError::L1Write { address, slot })
                 if address == token && slot == tip20::slots::PAUSED
         ));
+    }
+
+    /// Before T17 the zone stores the name and the symbol of each token it enables.
+    #[test]
+    fn guards_reject_tip20_metadata_writes_from_t17() {
+        let token = PATH_USD_ADDRESS;
+        for slot in MIRRORED_METADATA_SLOTS {
+            let mut state = State::new(InMemoryDB::default());
+            state.storage_slot(&token, slot).unwrap().set(U256::ONE);
+            let mut pending = PendingState::default();
+            pending.insert_account(
+                token,
+                Some(AccountInfo::default()),
+                Some(AccountInfo::default()),
+            );
+            pending.insert_storage(token, slot, U256::ZERO, U256::ONE);
+
+            validate_journal(&state, TempoHardfork::T16).unwrap();
+            validate_pending_state(&pending, TempoHardfork::T16).unwrap();
+            for result in [
+                validate_journal(&state, TempoHardfork::T17),
+                validate_pending_state(&pending, TempoHardfork::T17),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(ZoneDbError::L1Write { address, slot: s }) if address == token && s == slot
+                ));
+            }
+
+            // `ZoneInbox::enable_tokens` writes the original value back.
+            state.storage_slot(&token, slot).unwrap().set(U256::ZERO);
+            validate_journal(&state, TempoHardfork::T17).unwrap();
+        }
     }
 
     #[test]
@@ -482,7 +533,7 @@ mod tests {
         let mut state = PendingState::default();
         state.insert_account(TIP403_REGISTRY_ADDRESS, account.clone(), account);
         state.insert_storage(TIP403_REGISTRY_ADDRESS, slot, observed, observed);
-        validate_pending_state(&state).unwrap();
+        validate_pending_state(&state, TempoHardfork::T15).unwrap();
 
         // Consume the transition through the same bundle stream used by block execution.
         let mut block = BlockState::new();
@@ -531,39 +582,91 @@ mod tests {
     }
 
     #[test]
-    fn tip20_pause_overlay_is_removed_from_canonical_transition() {
-        let anchor = 42;
+    fn tip20_metadata_is_mirrored_from_t17() {
+        let (anchor, contract) = (42, Address::repeat_byte(0x20));
         let token = PATH_USD_ADDRESS;
-        let (paused, supply) = (tip20::slots::PAUSED, tip20::slots::TOTAL_SUPPLY);
-        let l1 = TestL1::default();
-        l1.insert(token, paused, anchor, U256::ONE);
-        let mut inner = test_db(anchor);
-        inner.insert_account_info(&token, Default::default());
-        let mut db = L1OverlayDB::new(inner, l1, Address::ZERO, TempoHardfork::T15);
-        db.l1_state().begin_transaction(U256::from(anchor));
-        let observed = db.get_storage(&token, &paused).unwrap();
-        assert_eq!(observed, U256::ONE);
+        let (local, on_tempo) = (U256::from(5), U256::from(99));
+        // Without all three slots of the multiplier a zone would apply a split too early or never.
+        let metadata = [
+            tip20::slots::NAME,
+            tip20::slots::SYMBOL,
+            tip20::slots::DECIMALS,
+            tip20::slots::UI_MULTIPLIER,
+            tip20::slots::NEW_UI_MULTIPLIER,
+            tip20::slots::EFFECTIVE_AT,
+        ];
+        for (spec, observed) in [(TempoHardfork::T16, local), (TempoHardfork::T17, on_tempo)] {
+            let l1 = TestL1::returning(on_tempo.into());
+            let mut inner = test_db(anchor);
+            for slot in (0..32).map(U256::from) {
+                inner.insert_account_storage(&token, &slot, &local);
+                inner.insert_account_storage(&contract, &slot, &local);
+            }
+            let mut db = L1OverlayDB::new(inner, l1.clone(), Address::ZERO, spec);
+            db.l1_state().begin_transaction(U256::from(anchor));
 
-        // The token account also changes Zone-local storage in the same transaction.
-        let account = db.get_account(&token).unwrap();
-        let mut state = PendingState::default();
-        state.insert_account(token, account.clone(), account);
-        state.insert_storage(token, paused, observed, observed);
-        state.insert_storage(token, supply, U256::ZERO, U256::from(7));
-        validate_pending_state(&state).unwrap();
+            for slot in (0..32).map(U256::from) {
+                let expected = if metadata.contains(&slot) {
+                    observed
+                } else if slot == tip20::slots::PAUSED {
+                    on_tempo
+                } else {
+                    local
+                };
+                assert_eq!(
+                    db.get_storage(&token, &slot).unwrap(),
+                    expected,
+                    "{spec:?} {slot}"
+                );
+                assert_eq!(db.get_storage(&contract, &slot).unwrap(), local);
+            }
+            assert!(
+                l1.storage_requests()
+                    .iter()
+                    .all(|&(address, _, block)| address == token && block == anchor)
+            );
+        }
+    }
 
-        let mut block = BlockState::new();
-        let mut changes = TransactionChanges::default();
-        state.visit(&mut changes).unwrap();
-        block.commit(&changes);
-        let state = block.into_bundle();
-        let storage = &state.state()[&token].storage;
-        assert!(!storage.contains_key(&paused));
-        assert!(storage.contains_key(&supply));
-        let mut inner = db.into_inner();
-        inner.commit_source(&BundleSource(&state));
-        assert_eq!(inner.get_storage(&token, &paused).unwrap(), U256::ZERO);
-        assert_eq!(inner.get_storage(&token, &supply).unwrap(), U256::from(7));
+    #[test]
+    fn tip20_overlays_are_removed_from_canonical_transition() {
+        for (spec, mirrored) in [
+            (TempoHardfork::T15, tip20::slots::PAUSED),
+            (TempoHardfork::T17, tip20::slots::NAME),
+        ] {
+            let anchor = 42;
+            let token = PATH_USD_ADDRESS;
+            let supply = tip20::slots::TOTAL_SUPPLY;
+            let l1 = TestL1::default();
+            l1.insert(token, mirrored, anchor, U256::ONE);
+            let mut inner = test_db(anchor);
+            inner.insert_account_info(&token, Default::default());
+            let mut db = L1OverlayDB::new(inner, l1, Address::ZERO, spec);
+            db.l1_state().begin_transaction(U256::from(anchor));
+            let observed = db.get_storage(&token, &mirrored).unwrap();
+            assert_eq!(observed, U256::ONE);
+
+            // The token account also changes Zone-local storage in the same transaction.
+            let account = db.get_account(&token).unwrap();
+            let mut state = PendingState::default();
+            state.insert_account(token, account.clone(), account);
+            state.insert_storage(token, mirrored, observed, observed);
+            state.insert_storage(token, supply, U256::ZERO, U256::from(7));
+            validate_pending_state(&state, spec).unwrap();
+
+            let mut block = BlockState::new();
+            let mut changes = TransactionChanges::default();
+            state.visit(&mut changes).unwrap();
+            block.commit(&changes);
+            let state = block.into_bundle();
+            let storage = &state.state()[&token].storage;
+            assert!(!storage.contains_key(&mirrored));
+            assert!(storage.contains_key(&supply));
+            let mut inner = db.into_inner();
+            inner.commit_source(&BundleSource(&state));
+            assert_eq!(inner.get_storage(&token, &mirrored).unwrap(), U256::ZERO);
+            assert_eq!(inner.get_storage(&token, &supply).unwrap(), U256::from(7));
+        }
     }
 
     #[test]

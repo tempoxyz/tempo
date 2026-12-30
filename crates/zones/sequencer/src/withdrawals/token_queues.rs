@@ -1,11 +1,11 @@
 //! Sequencer drain of TIP-1150 token queues through `processQueuedWithdrawals`.
 //!
-//! `processWithdrawals` appends a plain withdrawal or deposit bounce-back to its token's queue
-//! when the token's withdrawal limit lacks capacity or the token already has unpaid records. The
-//! portal stores each record's payout data, so anyone can pay a token queue by naming the token.
-//! The [`WithdrawalProcessor`] calls `processQueuedWithdrawals` for each token whose head record
-//! capacity now covers, without waiting for someone else to do so. Every decision is made from the
-//! portal's current state, so a restart loses nothing.
+//! `processWithdrawals` appends a plain withdrawal, deposit bounce-back or issuer payout to its
+//! token's queue when the token's withdrawal limit lacks capacity or the token already has unpaid
+//! records. The portal stores each record's payout data, so anyone can pay a token queue by naming
+//! the token. The [`WithdrawalProcessor`] calls `processQueuedWithdrawals` for each token whose head
+//! record capacity now covers, without waiting for someone else to do so. Every decision is made
+//! from the portal's current state, so a restart loses nothing.
 
 use std::{future::Future, sync::atomic::Ordering, time::Duration};
 

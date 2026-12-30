@@ -9,11 +9,15 @@ import {
     DepositPayload,
     DepositQueueTransition,
     DepositType,
+    Distribution,
     ENCRYPTION_KEY_GRACE_PERIOD,
     EncryptionKeyEntry,
+    ForcedWithdrawal,
     IVerifier,
     IZoneMessenger,
     IZonePortal,
+    IssuerActions,
+    IssuerPayee,
     MAX_WITHDRAWAL_CALLBACK_GAS,
     QueuedDeposit,
     QueuedWithdrawal,
@@ -40,6 +44,7 @@ import { StdPrecompiles } from "tempo-std/StdPrecompiles.sol";
 import { IStorageCredits } from "tempo-std/interfaces/IStorageCredits.sol";
 import { ITIP20 } from "tempo-std/interfaces/ITIP20.sol";
 import { ITIP20Factory } from "tempo-std/interfaces/ITIP20Factory.sol";
+import { ITIP20RolesAuth, ITIP20RolesAuthErr } from "tempo-std/interfaces/ITIP20RolesAuth.sol";
 import { ITIP403Registry } from "tempo-std/interfaces/ITIP403Registry.sol";
 
 /// @title ZonePortal
@@ -115,6 +120,22 @@ contract ZonePortal is IZonePortal {
     /// @notice Delay before a capability abdication becomes effective.
     uint64 public constant ABDICATION_DELAY = PAUSE_DURATION;
 
+    /// @dev Most distinct tokens that distributions may pay the holders of one asset in. The zone
+    ///      settles all of them whenever a holder's balance of the asset changes.
+    uint8 internal constant MAX_PAYOUT_TOKENS = 4;
+
+    /// @dev Scale of a distribution's rate.
+    uint256 internal constant DISTRIBUTION_RATE_SCALE = 1e18;
+
+    /// @dev TIP-20 roles that authorize issuer actions.
+    bytes32 internal constant CORPORATE_ACTION_ROLE = keccak256("CORPORATE_ACTION_ROLE");
+    bytes32 internal constant FORCED_TRANSFER_ROLE = keccak256("FORCED_TRANSFER_ROLE");
+    bytes32 internal constant BURN_AT_ROLE = keccak256("BURN_AT_ROLE");
+
+    /// @dev TIP-1034 channel reserve, which holds other users' tokens.
+    address internal constant TIP20_CHANNEL_RESERVE_ADDRESS =
+        0x4d50500000000000000000000000000000000000;
+
     bytes32 internal constant EIP712_DOMAIN_TYPEHASH = keccak256(
         "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
     );
@@ -141,8 +162,8 @@ contract ZonePortal is IZonePortal {
     bytes32 public currentDepositQueueHash;
 
     /// @notice Total number of deposits enqueued (monotonic counter, 1-indexed).
-    /// @dev Each deposit(), depositEncrypted(), and withdrawal bounce-back increments this.
-    ///      The deposit number is emitted in deposit events so users can track their position.
+    /// @dev Each deposit(), depositEncrypted(), withdrawal bounce-back, and issuer action increments
+    ///      this. The deposit number is emitted in deposit events so users can track their position.
     uint64 public depositCount;
 
     /// @notice Last deposit number confirmed as processed by a batch proof.
@@ -286,6 +307,12 @@ contract ZonePortal is IZonePortal {
 
     /// @notice TIP-1150 per-token queues of withdrawals waiting for limit capacity (slot 32).
     mapping(address token => QueuedWithdrawals) internal _queuedWithdrawals;
+
+    /// @notice TIP-1126 issuer actions per asset (slot 33).
+    mapping(address asset => IssuerActions) internal _issuerActions;
+
+    /// @notice TIP-1126 issuer payouts per recipient, still to come and still owed (slot 34).
+    mapping(address token => mapping(address payee => IssuerPayee)) internal _issuerPayees;
 
     /*//////////////////////////////////////////////////////////////
                              INITIALIZATION
@@ -716,6 +743,22 @@ contract ZonePortal is IZonePortal {
         limit.updatedAt = uint64(block.timestamp);
     }
 
+    /// @dev Takes the capacity for a claim of parked funds. Queued records are paid before parked
+    ///      funds, so a claim cannot hold capacity below what a queued installment needs.
+    /// @return amount The part of owed that the claim may send now.
+    function _takeClaimCapacity(address token, uint128 owed) internal returns (uint128 amount) {
+        QueuedWithdrawals storage tokenQueue = _queuedWithdrawals[token];
+        if (tokenQueue.head != tokenQueue.tail) return 0;
+
+        WithdrawalLimit storage limit = _withdrawalLimits[token];
+        uint128 maxAmount = limit.maxAmount;
+        if (maxAmount == 0) return owed;
+
+        uint128 available = _refilledCapacity(limit, maxAmount);
+        amount = owed < available ? owed : available;
+        _setAvailable(limit, available - amount);
+    }
+
     /// @dev Returns capacity taken by a payout whose delivery failed, capped at maxAmount.
     function _restoreWithdrawalLimit(WithdrawalLimit storage limit, uint128 amount) internal {
         uint128 maxAmount = limit.maxAmount;
@@ -807,7 +850,7 @@ contract ZonePortal is IZonePortal {
     /// @notice Check if deposits are currently active for a token
     function areDepositsActive(address _token) external view returns (bool) {
         TokenConfig storage cfg = _tokenConfigs[_token];
-        return !paused() && cfg.enabled && cfg.depositsActive;
+        return !paused() && cfg.enabled && cfg.depositsActive && !_issuerActions[_token].cancelled;
     }
 
     /// @notice Get the token configuration for a specific token
@@ -825,13 +868,13 @@ contract ZonePortal is IZonePortal {
         return _enabledTokens[index];
     }
 
-    /// @notice Whether deposits, withdrawal processing, and refund claims are paused.
+    /// @notice Whether deposits, issuer actions, withdrawal processing, and claims are paused.
     /// @dev The pause expires automatically once block.timestamp reaches pauseExpiry.
     function paused() public view returns (bool) {
         return block.timestamp < pauseExpiry;
     }
 
-    /// @notice Pause deposits, withdrawal processing, and refund claims for 30 days.
+    /// @notice Pause deposits, issuer actions, withdrawal processing, and claims for 30 days.
     function pause() external whenNotPaused {
         _requireCapabilityActive(Capability.PausePortal);
         if (
@@ -844,7 +887,7 @@ contract ZonePortal is IZonePortal {
         emit PortalPaused(msg.sender);
     }
 
-    /// @notice Resume deposits, withdrawal processing, and refund claims before expiry.
+    /// @notice Resume deposits, issuer actions, withdrawal processing, and claims before expiry.
     /// @dev Admin recovery remains available after the pause capability is abdicated.
     function resume() external onlyAdmin {
         pauseExpiry = 0;
@@ -1106,6 +1149,7 @@ contract ZonePortal is IZonePortal {
     function _validateDepositsActive(address _token) internal view {
         TokenConfig storage cfg = _tokenConfigs[_token];
         if (!cfg.enabled) revert TokenNotEnabled();
+        if (_issuerActions[_token].cancelled) revert AssetCancelled();
         if (!cfg.depositsActive) revert DepositsNotActive();
     }
 
@@ -1529,6 +1573,18 @@ contract ZonePortal is IZonePortal {
         uint128 amount = withdrawal.amount;
         bool isUserWithdrawal = withdrawal.fallbackNonce != 0;
 
+        // The zone puts a memo on a system withdrawal only to settle an issuer action. More than
+        // issuer actions can still send is paid as a deposit bounce-back, so the zone cannot use the
+        // memo to skip its own access rules. From here on, a system withdrawal with a memo is an
+        // issuer payout.
+        bytes32 memo = withdrawal.memo;
+        if (!isUserWithdrawal && memo != bytes32(0)) {
+            IssuerPayee storage payee = _issuerPayees[_token][withdrawal.to];
+            uint128 expected = payee.expected;
+            if (amount <= expected) payee.expected = expected - amount;
+            else memo = bytes32(0);
+        }
+
         // Over-cap user withdrawals bounce before the limit applies and pay nothing out of escrow.
         // Deposit bounce-backs are never exempt this way, whatever their gasLimit.
         if (isUserWithdrawal && withdrawal.gasLimit > MAX_WITHDRAWAL_GAS_LIMIT) {
@@ -1541,14 +1597,14 @@ contract ZonePortal is IZonePortal {
             WithdrawalLimit storage limit = _withdrawalLimits[_token];
             uint128 maxAmount = limit.maxAmount;
             if (maxAmount == 0) {
-                _payWithdrawal(withdrawal);
+                _payWithdrawal(withdrawal, memo);
                 return;
             }
             uint128 available = _refilledCapacity(limit, maxAmount);
             if (amount <= available) {
                 // Charged before delivery, because a callback can reenter claimRefund.
                 _setAvailable(limit, available - amount);
-                uint128 unpaid = _payWithdrawal(withdrawal);
+                uint128 unpaid = _payWithdrawal(withdrawal, memo);
                 if (unpaid != 0) _restoreWithdrawalLimit(limit, unpaid);
                 return;
             }
@@ -1568,19 +1624,32 @@ contract ZonePortal is IZonePortal {
             // bounce once paid, so such a withdrawal bounces back at once rather than holding the
             // token queue.
             // Every transfer fails while the token is blocked, so the entry fails as it would with
-            // no limit: a plain withdrawal bounces back and a deposit bounce-back is parked.
-            _payWithdrawal(withdrawal);
+            // no limit: a plain withdrawal bounces back, and a deposit bounce-back or issuer payout
+            // is parked.
+            _payWithdrawal(withdrawal, memo);
         } else {
-            _queueWithdrawal(withdrawal);
+            _queueWithdrawal(withdrawal, memo);
         }
     }
 
     /// @dev Delivers a whole main-queue entry, bouncing a failed user withdrawal back to the zone.
-    /// @return unpaid Amount that did not leave escrow: all of a bounced user withdrawal, or the
-    ///         refund a deposit bounce-back parked in refunds.
-    function _payWithdrawal(Withdrawal calldata withdrawal) internal returns (uint128 unpaid) {
+    /// @param memo The entry's memo, or zero for a system withdrawal that is no issuer payout.
+    /// @return unpaid Amount that did not leave escrow: all of a bounced user withdrawal or parked
+    ///         issuer payout, or the refund a deposit bounce-back parked in refunds.
+    function _payWithdrawal(
+        Withdrawal calldata withdrawal,
+        bytes32 memo
+    )
+        internal
+        returns (uint128 unpaid)
+    {
         uint128 amount = withdrawal.amount;
         if (withdrawal.fallbackNonce == 0) {
+            if (memo != bytes32(0)) {
+                return _payIssuerPayout(withdrawal.token, withdrawal.to, amount, amount, memo)
+                    ? 0
+                    : amount;
+            }
             uint128 bouncebackFee = calculateBouncebackFee();
             if (bouncebackFee > amount) bouncebackFee = amount;
             (bool refunded, uint128 collectedFee) = _processDepositBounceBack(
@@ -1594,23 +1663,22 @@ contract ZonePortal is IZonePortal {
         }
     }
 
-    /// @dev Appends a plain withdrawal or deposit bounce-back to the tail of its token queue,
-    ///      storing only what its payout reads.
-    function _queueWithdrawal(Withdrawal calldata withdrawal) internal {
+    /// @dev Appends a plain withdrawal, deposit bounce-back or issuer payout to the tail of its
+    ///      token queue, storing only what its payout reads.
+    /// @param memo The entry's memo, or zero for a system withdrawal that is no issuer payout.
+    function _queueWithdrawal(Withdrawal calldata withdrawal, bytes32 memo) internal {
         address _token = withdrawal.token;
         QueuedWithdrawals storage tokenQueue = _queuedWithdrawals[_token];
         uint64 queueIndex = tokenQueue.tail;
-        // A deposit bounce-back's payout emits no senderTag and carries no memo, so its record
-        // leaves those slots empty.
-        bool isUserWithdrawal = withdrawal.fallbackNonce != 0;
-        bytes32 senderTag = isUserWithdrawal ? withdrawal.senderTag : bytes32(0);
+        // A system withdrawal's payout emits no senderTag, so its record leaves that slot empty.
+        bytes32 senderTag = withdrawal.fallbackNonce != 0 ? withdrawal.senderTag : bytes32(0);
         tokenQueue.entries[queueIndex] = QueuedWithdrawal({
             to: withdrawal.to,
             fallbackNonce: withdrawal.fallbackNonce,
             partlyPaid: false,
             senderTag: senderTag,
             remaining: withdrawal.amount,
-            memo: isUserWithdrawal ? withdrawal.memo : bytes32(0)
+            memo: memo
         });
         tokenQueue.tail = queueIndex + 1;
         emit WithdrawalQueued(
@@ -1673,8 +1741,8 @@ contract ZonePortal is IZonePortal {
     }
 
     /// @dev Makes one payment on a token-queue record: its remainder, or maxAmount if smaller,
-    ///      once available covers it. Token queues hold only plain withdrawals and deposit
-    ///      bounce-backs.
+    ///      once available covers it. Token queues hold only plain withdrawals, deposit
+    ///      bounce-backs and issuer payouts.
     /// @return complete True if the record was fully paid, bounced back to the zone or parked.
     /// @param maxAmount The token's cap, or type(uint128).max for a token with no limit.
     /// @param available Refilled capacity, or type(uint128).max for a token with no limit, which
@@ -1709,7 +1777,14 @@ contract ZonePortal is IZonePortal {
         }
         if (available < pay) return (false, available);
 
-        if (fallbackNonce == 0) {
+        bytes32 memo = entry.memo;
+        if (fallbackNonce == 0 && memo != bytes32(0)) {
+            if (!_payIssuerPayout(token, to, pay, remaining, memo)) {
+                // The whole remainder is parked, which consumes no capacity.
+                emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
+                return (true, available);
+            }
+        } else if (fallbackNonce == 0) {
             // The fee is attempted once, on the first payment, and capped at that payment.
             uint128 bouncebackFee;
             if (!entry.partlyPaid) {
@@ -1726,7 +1801,7 @@ contract ZonePortal is IZonePortal {
             }
         } else {
             bytes32 senderTag = entry.senderTag;
-            if (!_deliverPlainWithdrawal(token, to, senderTag, pay, entry.memo)) {
+            if (!_deliverPlainWithdrawal(token, to, senderTag, pay, memo)) {
                 // The whole remainder returns to the zone, which consumes no capacity.
                 _bounceWithdrawal(token, to, senderTag, remaining, fallbackNonce);
                 emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
@@ -1743,7 +1818,8 @@ contract ZonePortal is IZonePortal {
     }
 
     /// @dev Completes a record of a blocked token without capacity: a plain withdrawal's remainder
-    ///      bounces back to the zone, and a deposit bounce-back's remainder is parked in refunds.
+    ///      bounces back to the zone, a deposit bounce-back's remainder is parked in refunds, and an
+    ///      issuer payout's remainder waits for claimIssuerPayout.
     function _returnQueuedWithdrawal(
         address token,
         QueuedWithdrawal storage entry,
@@ -1754,11 +1830,14 @@ contract ZonePortal is IZonePortal {
         address to = entry.to;
         uint128 remaining = entry.remaining;
         uint64 fallbackNonce = entry.fallbackNonce;
-        if (fallbackNonce == 0) {
+        bytes32 memo = entry.memo;
+        if (fallbackNonce != 0) {
+            _bounceWithdrawal(token, to, entry.senderTag, remaining, fallbackNonce);
+        } else if (memo != bytes32(0)) {
+            _parkIssuerPayout(token, to, remaining, memo);
+        } else {
             refunds[token][to] += remaining;
             emit DepositBounceBackPending(to, token, remaining, 0);
-        } else {
-            _bounceWithdrawal(token, to, entry.senderTag, remaining, fallbackNonce);
         }
         emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
     }
@@ -1944,27 +2023,15 @@ contract ZonePortal is IZonePortal {
     }
 
     /// @inheritdoc IZonePortal
-    /// @dev Parking a refund consumes no withdrawal-limit capacity, so claiming one does. Queued
-    ///      records are paid before parked refunds, so a claim cannot hold capacity below what a
-    ///      queued installment needs.
+    /// @dev Parking a refund consumes no withdrawal-limit capacity, so claiming one does.
     function claimRefund(address token) external whenNotPaused returns (uint128 amount) {
         _requireAllowed(msg.sender);
-        QueuedWithdrawals storage tokenQueue = _queuedWithdrawals[token];
-        if (tokenQueue.head == tokenQueue.tail) {
-            uint128 owed = refunds[token][msg.sender];
-            amount = owed;
-
-            WithdrawalLimit storage limit = _withdrawalLimits[token];
-            uint128 maxAmount = limit.maxAmount;
-            if (maxAmount != 0) {
-                uint128 available = _refilledCapacity(limit, maxAmount);
-                if (amount > available) amount = available;
-                _setAvailable(limit, available - amount);
-            }
+        uint128 owed = refunds[token][msg.sender];
+        amount = _takeClaimCapacity(token, owed);
+        if (amount != 0) {
             refunds[token][msg.sender] = owed - amount;
+            if (!_tryTransfer(token, msg.sender, amount)) revert CallbackRejected();
         }
-
-        if (amount != 0 && !_tryTransfer(token, msg.sender, amount)) revert CallbackRejected();
 
         emit RefundClaimed(msg.sender, token, amount);
     }
@@ -2075,6 +2142,215 @@ contract ZonePortal is IZonePortal {
         emit WithdrawalBounceBack(
             newCurrentDepositQueueHash, fallbackNonce, _token, amount, thisDeposit
         );
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                             ISSUER ACTIONS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IZonePortal
+    function distribute(
+        address asset,
+        address payoutToken,
+        uint256 rate,
+        bool cancelAsset,
+        address refundRecipient
+    )
+        external
+        depositGasFloor
+        whenNotPaused
+        returns (uint256 id)
+    {
+        _requireIssuer(asset, CORPORATE_ACTION_ROLE);
+        if (cancelAsset) _requireTokenRole(asset, BURN_AT_ROLE);
+        IssuerActions storage actions = _issuerActions[asset];
+        if (actions.cancelled) revert AssetCancelled();
+
+        bool isNewPayoutToken;
+        if (rate == 0) {
+            if (!cancelAsset || payoutToken != address(0)) revert InvalidDistribution();
+        } else {
+            if (rate > type(uint128).max) revert InvalidDistribution();
+            if (!_tokenConfigs[payoutToken].enabled) revert TokenNotEnabled();
+            if (_issuerActions[payoutToken].cancelled) revert AssetCancelled();
+            if (cancelAsset && payoutToken == asset) revert InvalidDistribution();
+            // Balances of a cancelled asset never change again, so its last payout token is not
+            // counted.
+            isNewPayoutToken = !cancelAsset && !actions.isPayoutToken[payoutToken];
+            if (isNewPayoutToken && actions.payoutTokenCount == MAX_PAYOUT_TOKENS) {
+                revert TooManyPayoutTokens();
+            }
+            _requireIssuerPayee(payoutToken, refundRecipient);
+        }
+        if (cancelAsset) _requireIssuerPayee(asset, refundRecipient);
+
+        // The balance covers every token the zone can owe when it reaches the entry; the zone sends
+        // back what it does not hand out. Rate and balance are below 2**128, so nothing overflows.
+        uint256 held = ITIP20(asset).balanceOf(address(this));
+        uint256 funding = (rate * held + DISTRIBUTION_RATE_SCALE - 1) / DISTRIBUTION_RATE_SCALE;
+        if (funding > type(uint128).max || (funding == 0 && !cancelAsset)) {
+            revert InvalidDistribution();
+        }
+        if (funding != 0) {
+            // TIP-20 transfers revert on failure, so no boolean check is needed here.
+            ITIP20(payoutToken).transferFrom(msg.sender, address(this), funding);
+        }
+
+        // The issuer pays in full for the slots it creates. The portal's TIP-1060 credits would
+        // refund them after the deposit gas floor has counted them, and every settled payout frees
+        // one for the next call. No external call runs before `Refund`.
+        StdPrecompiles.STORAGE_CREDITS.setMode(IStorageCredits.Mode.Preserve);
+        if (isNewPayoutToken) {
+            actions.isPayoutToken[payoutToken] = true;
+            ++actions.payoutTokenCount;
+        }
+        if (funding != 0) _expectIssuerPayout(payoutToken, refundRecipient, funding);
+        if (cancelAsset) {
+            actions.cancelled = true;
+            _expectIssuerPayout(asset, refundRecipient, held);
+        }
+        StdPrecompiles.STORAGE_CREDITS.setMode(IStorageCredits.Mode.Refund);
+
+        id = _recordDeposit(
+            DepositQueueLib.enqueueDistribution(
+                currentDepositQueueHash,
+                Distribution({
+                    asset: asset,
+                    payoutToken: payoutToken,
+                    rate: rate,
+                    funding: funding,
+                    cancelAsset: cancelAsset,
+                    refundRecipient: refundRecipient
+                })
+            )
+        );
+
+        emit DistributionQueued(
+            id, asset, payoutToken, msg.sender, rate, funding, cancelAsset, refundRecipient
+        );
+    }
+
+    /// @inheritdoc IZonePortal
+    function forceWithdraw(
+        address asset,
+        address account,
+        uint256 amount,
+        address to
+    )
+        external
+        depositGasFloor
+        whenNotPaused
+        returns (uint256 id)
+    {
+        _requireIssuer(asset, FORCED_TRANSFER_ROLE);
+        _requireIssuerPayee(asset, to);
+        // A cancelled asset counts too: it lives on in the zone if the cancelling entry failed there.
+        uint256 held = ITIP20(asset).balanceOf(address(this));
+        // Paid in full, as in `distribute`.
+        StdPrecompiles.STORAGE_CREDITS.setMode(IStorageCredits.Mode.Preserve);
+        _expectIssuerPayout(asset, to, amount < held ? amount : held);
+        StdPrecompiles.STORAGE_CREDITS.setMode(IStorageCredits.Mode.Refund);
+
+        id = _recordDeposit(
+            DepositQueueLib.enqueueForcedWithdrawal(
+                currentDepositQueueHash,
+                ForcedWithdrawal({ asset: asset, account: account, amount: amount, to: to })
+            )
+        );
+
+        emit ForcedWithdrawalQueued(id, asset, account, amount, to);
+    }
+
+    /// @inheritdoc IZonePortal
+    function isAssetCancelled(address asset) external view returns (bool) {
+        return _issuerActions[asset].cancelled;
+    }
+
+    /// @inheritdoc IZonePortal
+    function claimIssuerPayout(
+        address token,
+        address to
+    )
+        external
+        whenNotPaused
+        returns (uint128 amount)
+    {
+        IssuerPayee storage payee = _issuerPayees[token][to];
+        uint128 owed = payee.owed;
+        amount = _takeClaimCapacity(token, owed);
+        if (amount != 0) {
+            payee.owed = owed - amount;
+            if (!_tryTransfer(token, to, amount)) revert CallbackRejected();
+        }
+
+        emit IssuerPayoutClaimed(token, to, amount);
+    }
+
+    /// @inheritdoc IZonePortal
+    function issuerPayouts(address token, address to) external view returns (uint128 amount) {
+        return _issuerPayees[token][to].owed;
+    }
+
+    /// @dev Checks shared by both issuer actions. Neither may run inside a withdrawal callback, where
+    ///      its queue entry would pass for the deposit that the callback owes a closed zone.
+    function _requireIssuer(address asset, bytes32 tokenRole) internal view {
+        if (_withdrawalReentrancyStatus != WITHDRAWAL_NOT_ENTERED) revert ReentrantWithdrawal();
+        if (!_tokenConfigs[asset].enabled) revert TokenNotEnabled();
+        _requireTokenRole(asset, tokenRole);
+    }
+
+    function _requireTokenRole(address token, bytes32 tokenRole) internal view {
+        if (!ITIP20RolesAuth(token).hasRole(msg.sender, tokenRole)) {
+            revert ITIP20RolesAuthErr.Unauthorized();
+        }
+    }
+
+    /// @dev Reverts unless `to` can receive token now and does not hold tokens for others. The
+    ///      policies do not count for a cancelled token. They may refuse everybody after a merger,
+    ///      while a forced withdrawal still has to credit the account with its unclaimed payouts.
+    function _requireIssuerPayee(address token, address to) internal view {
+        if (
+            _isUnpayableRecipient(to) || to == StdPrecompiles.TIP_FEE_MANAGER_ADDRESS
+                || to == StdPrecompiles.STABLECOIN_DEX_ADDRESS
+                || to == TIP20_CHANNEL_RESERVE_ADDRESS || bytes12(bytes20(to)) == ZONE_PORTAL_PREFIX
+                || _isZoneDepositAddress(to) || StdPrecompiles.ADDRESS_REGISTRY.isVirtualAddress(to)
+                || (!_issuerActions[token].cancelled && !_isAuthorizedRecipient(token, to))
+        ) {
+            revert ITIP20.InvalidRecipient();
+        }
+    }
+
+    /// @dev Lets the zone send up to amount more of token to `to` as issuer payouts.
+    function _expectIssuerPayout(address token, address to, uint256 amount) internal {
+        IssuerPayee storage payee = _issuerPayees[token][to];
+        uint256 expected = payee.expected + amount;
+        payee.expected = expected > type(uint128).max ? type(uint128).max : uint128(expected);
+    }
+
+    /// @dev Sends amount of an issuer payout (all of it, or one payment of a queued one). If that
+    ///      fails, parks remaining, the payout's whole unpaid amount. The issuer chose the recipient,
+    ///      so it needs no zone role, and the payout costs no fee.
+    /// @return paid True if amount was sent.
+    function _payIssuerPayout(
+        address token,
+        address to,
+        uint128 amount,
+        uint128 remaining,
+        bytes32 memo
+    )
+        internal
+        returns (bool paid)
+    {
+        paid = _tryTransfer(token, to, amount, memo);
+        if (paid) emit IssuerPayout(uint256(memo), token, to, amount, true);
+        else _parkIssuerPayout(token, to, remaining, memo);
+    }
+
+    /// @dev Records an issuer payout that cannot be sent for claimIssuerPayout. It has no sender in
+    ///      the zone that it could bounce back to.
+    function _parkIssuerPayout(address token, address to, uint128 amount, bytes32 memo) internal {
+        _issuerPayees[token][to].owed += amount;
+        emit IssuerPayout(uint256(memo), token, to, amount, false);
     }
 
     /*//////////////////////////////////////////////////////////////

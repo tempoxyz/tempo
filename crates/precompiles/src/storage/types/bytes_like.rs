@@ -19,7 +19,7 @@ use crate::{
         types::*,
     },
 };
-use alloy::primitives::{Address, Bytes, U256, keccak256};
+use alloy::primitives::{Address, Bytes, Keccak256, U256, keccak256};
 use std::marker::PhantomData;
 
 impl StorableType for Bytes {
@@ -39,6 +39,24 @@ impl StorableType for String {
 
     fn handle(slot: U256, _ctx: LayoutCtx, address: Address) -> Self::Handler {
         BytesLikeHandler::new(slot, address)
+    }
+}
+
+impl super::sealed::OnlyPrimitives for String {}
+
+impl StorageKey for String {
+    #[inline]
+    fn as_storage_bytes(&self) -> impl AsRef<[u8]> {
+        self.as_bytes()
+    }
+
+    /// Hashes the key without padding, as Solidity does for `string` keys. Its length does not limit
+    /// which slots it can reach: the 32-byte slot always comes last.
+    fn mapping_slot(&self, base_slot: U256) -> U256 {
+        let mut hasher = Keccak256::new();
+        hasher.update(self.as_bytes());
+        hasher.update(base_slot.to_be_bytes::<32>());
+        hasher.finalize().into()
     }
 }
 
@@ -374,7 +392,23 @@ mod tests {
         storage::{Handler, StorageCtx},
         test_util::setup_storage,
     };
+    use alloy::primitives::uint;
     use proptest::prelude::*;
+
+    /// Expected slots come from `cast index string <key> 24`.
+    #[test]
+    fn string_keys_use_solidity_mapping_slots() {
+        let slot = U256::from(24);
+        assert_eq!(
+            "isin".to_string().mapping_slot(slot),
+            uint!(0x9ff5a1955b6841e37c722200bed892a472028a333129a6e985da4651a8caad64_U256)
+        );
+        // Longer than a word.
+        assert_eq!(
+            "k".repeat(40).mapping_slot(slot),
+            uint!(0x00d9c40608355fb2b3e67c931f885efb92a1a5726647f0111dc95220d9251f84_U256)
+        );
+    }
 
     // Strategy for generating random U256 slot values that won't overflow
     fn arb_safe_slot() -> impl Strategy<Value = U256> {

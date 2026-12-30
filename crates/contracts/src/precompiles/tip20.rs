@@ -3,7 +3,7 @@ pub use ITIP20::{ITIP20Errors as TIP20Error, ITIP20Events as TIP20Event};
 use alloy_primitives::Address;
 use alloy_sol_types::{SolCall, SolType};
 
-/// Decimal precision for all TIP-20 tokens.
+/// Decimal precision of all TIP-20 tokens but those created with 18 decimals (T17+).
 pub const DECIMALS: u8 = 6;
 
 /// USD currency string constant.
@@ -68,7 +68,7 @@ crate::sol! {
         // Standard token functions
         function name() external view returns (string memory);
         function symbol() external view returns (string memory);
-        function decimals() external pure returns (uint8);
+        function decimals() external view returns (uint8);
         function totalSupply() external view returns (uint256);
         function quoteToken() external view returns (address);
         function nextQuoteToken() external view returns (address);
@@ -142,6 +142,51 @@ crate::sol! {
         function userRewardInfo(address account) external view returns (UserRewardInfo memory);
         function getPendingRewards(address account) external view returns (uint128);
 
+        // TIP-1126 Asset Token Extensions (T17+)
+
+        // ERC-7943 (fungible)
+        /// @notice Moves tokens without the holder's approval, frozen ones last (requires FORCED_TRANSFER_ROLE).
+        function forcedTransfer(address from, address to, uint256 amount) external returns (bool result);
+        /// @notice Sets the absolute frozen amount of an account (requires FREEZE_ROLE).
+        function setFrozenTokens(address account, uint256 amount) external returns (bool result);
+        function getFrozenTokens(address account) external view returns (uint256 amount);
+        function canSend(address account) external view returns (bool allowed);
+        function canReceive(address account) external view returns (bool allowed);
+        function canTransfer(address from, address to, uint256 amount) external view returns (bool allowed);
+
+        // ERC-8056 (scaled UI amount). Multipliers are scaled by 1e18.
+        function uiMultiplier() external view returns (uint256);
+        function newUIMultiplier() external view returns (uint256);
+        function effectiveAt() external view returns (uint256);
+        function toUIAmount(uint256 rawAmount) external view returns (uint256);
+        function fromUIAmount(uint256 uiAmount) external view returns (uint256);
+        function balanceOfUI(address account) external view returns (uint256);
+        function totalSupplyUI() external view returns (uint256);
+        /// @notice Schedules a multiplier update (requires CORPORATE_ACTION_ROLE).
+        function setUIMultiplier(uint256 newMultiplier, uint256 effectiveAtTimestamp) external;
+        /// @notice Cancels the pending multiplier update (requires CORPORATE_ACTION_ROLE).
+        function cancelUIMultiplierUpdate() external;
+
+        // Name, symbol and metadata
+        function setName(string calldata newName) external;
+        function setSymbol(string calldata newSymbol) external;
+        function contractURI() external view returns (string memory);
+        function setContractURI(string calldata newContractURI) external;
+        function extraMetadata(string calldata key) external view returns (string memory);
+        function setExtraMetadata(string calldata key, string calldata newValue) external;
+
+        // ERC-165
+        function supportsInterface(bytes4 interfaceId) external view returns (bool);
+
+        /// @notice Returns the role identifier for partial freezes (T17+).
+        function FREEZE_ROLE() external view returns (bytes32);
+
+        /// @notice Returns the role identifier for forced transfers and forced zone withdrawals (T17+).
+        function FORCED_TRANSFER_ROLE() external view returns (bytes32);
+
+        /// @notice Returns the role identifier for multiplier updates and zone distributions (T17+).
+        function CORPORATE_ACTION_ROLE() external view returns (bytes32);
+
         // Events
         event Transfer(address indexed from, address indexed to, uint256 amount);
         event Approval(address indexed owner, address indexed spender, uint256 amount);
@@ -158,6 +203,16 @@ crate::sol! {
         event RewardDistributed(address indexed funder, uint256 amount);
         event RewardRecipientSet(address indexed holder, address indexed recipient);
         event LogoURIUpdated(address indexed updater, string newLogoURI);
+        event ForcedTransfer(address indexed from, address indexed to, uint256 amount);
+        /// @notice Emitted with the new frozen amount of the account.
+        event Frozen(address indexed account, uint256 amount);
+        event UIMultiplierUpdated(uint256 oldMultiplier, uint256 newMultiplier, uint256 effectiveAtTimestamp);
+        event UIMultiplierUpdateCancelled(uint256 cancelledMultiplier, uint256 cancelledEffectiveAt);
+        event NameUpdated(address indexed updater, string newName);
+        event SymbolUpdated(address indexed updater, string newSymbol);
+        /// @dev Has no parameters, as ERC-7572 defines it.
+        event ContractURIUpdated();
+        event ExtraMetadataUpdated(address indexed updater, string key, string newValue);
 
         // Errors
         error InsufficientBalance(uint256 available, uint256 required, address token);
@@ -184,6 +239,24 @@ crate::sol! {
         error RootKeyRetired(address account);
         error UnsupportedAddressVersion(uint8 version);
         error ZoneUnregistered(uint32 zoneId);
+        /// @dev Completes the ERC-7943 ABI. Never returned: transfers keep PolicyForbids and ContractPaused.
+        error ERC7943CannotSend(address account);
+        /// @dev Completes the ERC-7943 ABI. Never returned: transfers keep PolicyForbids and ContractPaused.
+        error ERC7943CannotTransfer(address from, address to, uint256 amount);
+        error ERC7943CannotReceive(address account);
+        error ERC7943InsufficientUnfrozenBalance(address account, uint256 amount, uint256 unfrozen);
+        error VirtualAddressNotAllowed();
+        error InvalidUIMultiplier();
+        error InvalidEffectiveAt();
+        error NoPendingUIMultiplierUpdate();
+        error ContractURITooLong();
+        error InvalidContractURI();
+        error InvalidExtraMetadataKey();
+        error ExtraMetadataValueTooLong();
+        error InvalidName();
+        error InvalidSymbol();
+        /// @notice Returned only in zones, for every balance change of an asset that a distribution cancelled.
+        error AssetCancelled();
     }
 }
 
@@ -346,8 +419,8 @@ impl PaymentSlots {
 mod test {
     use super::*;
     use alloc::{vec, vec::Vec};
-    use alloy_primitives::{Address, B256, U256};
-    use alloy_sol_types::SolInterface;
+    use alloy_primitives::{Address, B256, U256, b256, hex};
+    use alloy_sol_types::{SolError, SolEvent, SolInterface};
 
     #[rustfmt::skip]
     /// Returns valid ABI-encoded calldata for every recognized TIP-20 payment selector.
@@ -464,5 +537,154 @@ mod test {
             assert!(is_iso4217_currency(code), "{code} must be recognized");
         }
         assert!(!is_iso4217_currency("ABC"));
+    }
+
+    /// Integrators detect and call the TIP-1126 functions by selector, across several ERCs.
+    #[test]
+    fn test_tip1126_selectors() {
+        assert_eq!(ITIP20::forcedTransferCall::SELECTOR, hex!("9fc1d0e7"));
+        assert_eq!(ITIP20::setFrozenTokensCall::SELECTOR, hex!("ebe45cba"));
+        assert_eq!(ITIP20::getFrozenTokensCall::SELECTOR, hex!("158b1a57"));
+        assert_eq!(ITIP20::canSendCall::SELECTOR, hex!("2bc06a92"));
+        assert_eq!(ITIP20::canReceiveCall::SELECTOR, hex!("90d370ba"));
+        assert_eq!(ITIP20::canTransferCall::SELECTOR, hex!("e46638e6"));
+        assert_eq!(ITIP20::uiMultiplierCall::SELECTOR, hex!("a60bf13d"));
+        assert_eq!(ITIP20::newUIMultiplierCall::SELECTOR, hex!("dc767007"));
+        assert_eq!(ITIP20::effectiveAtCall::SELECTOR, hex!("97a4064f"));
+        assert_eq!(ITIP20::toUIAmountCall::SELECTOR, hex!("3248d4ff"));
+        assert_eq!(ITIP20::fromUIAmountCall::SELECTOR, hex!("65cd9b3c"));
+        assert_eq!(ITIP20::balanceOfUICall::SELECTOR, hex!("437a9958"));
+        assert_eq!(ITIP20::totalSupplyUICall::SELECTOR, hex!("9bea6429"));
+        assert_eq!(ITIP20::setUIMultiplierCall::SELECTOR, hex!("93d32890"));
+        assert_eq!(
+            ITIP20::cancelUIMultiplierUpdateCall::SELECTOR,
+            hex!("2c97a0f0")
+        );
+        assert_eq!(ITIP20::setNameCall::SELECTOR, hex!("c47f0027"));
+        assert_eq!(ITIP20::setSymbolCall::SELECTOR, hex!("b84c8246"));
+        assert_eq!(ITIP20::contractURICall::SELECTOR, hex!("e8a3d485"));
+        assert_eq!(ITIP20::setContractURICall::SELECTOR, hex!("938e3d7b"));
+        assert_eq!(ITIP20::extraMetadataCall::SELECTOR, hex!("4ddf9da0"));
+        assert_eq!(ITIP20::setExtraMetadataCall::SELECTOR, hex!("0cd7b642"));
+        assert_eq!(ITIP20::supportsInterfaceCall::SELECTOR, hex!("01ffc9a7"));
+        assert_eq!(ITIP20::FREEZE_ROLECall::SELECTOR, hex!("f9e85723"));
+        assert_eq!(ITIP20::FORCED_TRANSFER_ROLECall::SELECTOR, hex!("d23c5a55"));
+        assert_eq!(
+            ITIP20::CORPORATE_ACTION_ROLECall::SELECTOR,
+            hex!("af6f782d")
+        );
+    }
+
+    /// An ERC-165 interface id is the XOR of the interface's selectors.
+    #[test]
+    fn test_tip1126_interface_ids() {
+        fn interface_id(selectors: &[[u8; 4]]) -> [u8; 4] {
+            selectors.iter().fold([0; 4], |id, selector| {
+                core::array::from_fn(|i| id[i] ^ selector[i])
+            })
+        }
+
+        // `IERC7943Fungible`.
+        assert_eq!(
+            interface_id(&[
+                ITIP20::forcedTransferCall::SELECTOR,
+                ITIP20::setFrozenTokensCall::SELECTOR,
+                ITIP20::getFrozenTokensCall::SELECTOR,
+                ITIP20::canSendCall::SELECTOR,
+                ITIP20::canReceiveCall::SELECTOR,
+                ITIP20::canTransferCall::SELECTOR,
+            ]),
+            hex!("3edbb4c4")
+        );
+        // `IScaledUIAmount`.
+        assert_eq!(
+            interface_id(&[ITIP20::uiMultiplierCall::SELECTOR]),
+            hex!("a60bf13d")
+        );
+        // `IScaledUIAmountNewUIMultiplier`.
+        assert_eq!(
+            interface_id(&[
+                ITIP20::newUIMultiplierCall::SELECTOR,
+                ITIP20::effectiveAtCall::SELECTOR,
+            ]),
+            hex!("4bd27648")
+        );
+        // `IScaledUIAmountConversion`.
+        assert_eq!(
+            interface_id(&[
+                ITIP20::toUIAmountCall::SELECTOR,
+                ITIP20::fromUIAmountCall::SELECTOR,
+            ]),
+            hex!("57854fc3")
+        );
+        // `IScaledUIAmountBalances`.
+        assert_eq!(
+            interface_id(&[
+                ITIP20::balanceOfUICall::SELECTOR,
+                ITIP20::totalSupplyUICall::SELECTOR,
+            ]),
+            hex!("d890fd71")
+        );
+    }
+
+    #[test]
+    fn test_tip1126_error_and_event_ids() {
+        assert_eq!(ITIP20::ERC7943CannotSend::SELECTOR, hex!("45bae9e2"));
+        assert_eq!(ITIP20::ERC7943CannotTransfer::SELECTOR, hex!("22dda4be"));
+        assert_eq!(ITIP20::ERC7943CannotReceive::SELECTOR, hex!("705c1eed"));
+        assert_eq!(
+            ITIP20::ERC7943InsufficientUnfrozenBalance::SELECTOR,
+            hex!("00384e71")
+        );
+        assert_eq!(ITIP20::VirtualAddressNotAllowed::SELECTOR, hex!("83d22f77"));
+        assert_eq!(ITIP20::InvalidUIMultiplier::SELECTOR, hex!("75c54dd5"));
+        assert_eq!(ITIP20::InvalidEffectiveAt::SELECTOR, hex!("b9fb57e8"));
+        assert_eq!(
+            ITIP20::NoPendingUIMultiplierUpdate::SELECTOR,
+            hex!("7af52172")
+        );
+        assert_eq!(ITIP20::ContractURITooLong::SELECTOR, hex!("81e753dc"));
+        assert_eq!(ITIP20::InvalidContractURI::SELECTOR, hex!("63706725"));
+        assert_eq!(ITIP20::InvalidExtraMetadataKey::SELECTOR, hex!("e8a0e206"));
+        assert_eq!(
+            ITIP20::ExtraMetadataValueTooLong::SELECTOR,
+            hex!("3335baa9")
+        );
+        assert_eq!(ITIP20::InvalidName::SELECTOR, hex!("430f13b3"));
+        assert_eq!(ITIP20::InvalidSymbol::SELECTOR, hex!("04119bc4"));
+        assert_eq!(ITIP20::AssetCancelled::SELECTOR, hex!("365b823e"));
+
+        assert_eq!(
+            ITIP20::ForcedTransfer::SIGNATURE_HASH,
+            b256!("0x7b3ce50c216d2ccf9919c6b9f1bfb33f0350a33010f188750b4af38e00448138")
+        );
+        assert_eq!(
+            ITIP20::Frozen::SIGNATURE_HASH,
+            b256!("0x68e0d8c112165d0949ce87205b719ed7d98c7401866c34a159f7c67c6f5620e7")
+        );
+        assert_eq!(
+            ITIP20::UIMultiplierUpdated::SIGNATURE_HASH,
+            b256!("0x2205df4534432b2f60654a3fdb48737ffdaf3e9edb1a498bd985bc026b15b055")
+        );
+        assert_eq!(
+            ITIP20::UIMultiplierUpdateCancelled::SIGNATURE_HASH,
+            b256!("0x883856335ba5f60c18b9817c4505d3c7d3f6223dcf39516b30c508c46a5e1cad")
+        );
+        assert_eq!(
+            ITIP20::NameUpdated::SIGNATURE_HASH,
+            b256!("0x74321da206c1b9fa34367f7ece59ca49371dcd13820b9a5c3767ae1ecceed51a")
+        );
+        assert_eq!(
+            ITIP20::SymbolUpdated::SIGNATURE_HASH,
+            b256!("0x64e8b5c6dcea43dd79766bb3b8af7c45968d12b68c960cf2da23856f34d598d4")
+        );
+        assert_eq!(
+            ITIP20::ContractURIUpdated::SIGNATURE_HASH,
+            b256!("0xa5d4097edda6d87cb9329af83fb3712ef77eeb13738ffe43cc35a4ce305ad962")
+        );
+        assert_eq!(
+            ITIP20::ExtraMetadataUpdated::SIGNATURE_HASH,
+            b256!("0x27a729742717a0c1b09846359a60355a196ed772277799e2d4c0b21be448ceab")
+        );
     }
 }

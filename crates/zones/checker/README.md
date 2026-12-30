@@ -20,6 +20,8 @@ For every canonical Zone block, the checker independently derives:
   lifecycle event.
 - Every user withdrawal's exact TIP-20 debit and burn, including sponsored
   fees.
+- The exact mint, burn and payouts to Tempo of every TIP-1126 distribution and
+  forced withdrawal.
 
 Canonical Portal creation and enablement events establish which tokens the
 checker tracks. Membership in the accounting token map is the authenticated
@@ -29,8 +31,8 @@ Beyond establishing membership, token enablement is not otherwise modeled: the
 checker does not compare L1 and L2 enablement calldata or validate token metadata
 and Inbox/Outbox issuer roles.
 
-The accounting model also does not correlate individual L1 deposits with L2
-outcomes by deposit hash or authenticate cross-layer withdrawal batch identity.
+The accounting model also does not correlate individual L1 deposits or issuer
+actions with L2 outcomes or authenticate cross-layer withdrawal batch identity.
 Those protocol events are still strictly decoded, but only value movements that
 affect the aggregate solvency model are retained. Genesis bridge cursors are
 checked only to establish the empty bootstrap baseline.
@@ -144,10 +146,10 @@ head advances.
 
 After a Zone block is durably verified, the checker emits structured
 `zone::checker` INFO logs for authenticated bridge activity. Zero-value Portal
-refund claims are accounting no-ops and are omitted. Within that block,
-`authenticated` denotes canonical protocol evidence, `accounted` denotes a
-ghost-liability change, and `verified` denotes additional reconciliation
-against TIP-20 movements and exact post-block state.
+refund and issuer payout claims are accounting no-ops and are omitted. Within
+that block, `authenticated` denotes canonical protocol evidence, `accounted`
+denotes a ghost-liability change, and `verified` denotes additional
+reconciliation against TIP-20 movements and exact post-block state.
 
 Activity logs contain only the fields needed by log-backed activity dashboards:
 
@@ -173,7 +175,10 @@ Operational warnings and errors retain their diagnostic fields.
 | `portal_withdrawal_bounce_back` | Authenticated Portal withdrawal bounce-back entered accounting. |
 | `portal_deposit_bounce_back` | Authenticated processed Portal deposit bounce-back entered accounting. |
 | `portal_deposit_bounce_back_pending` | Authenticated pending Portal deposit bounce-back entered accounting. |
-| `portal_refund_accounted` | Authenticated Portal refund entered accounting. |
+| `portal_refund_accounted` | Authenticated Portal refund or parked issuer payout claim entered accounting. |
+| `portal_distribution_accounted` | Authenticated funding of a distribution entered accounting. |
+| `portal_issuer_payout_processed` | Authenticated paid issuer payout entered accounting. |
+| `portal_issuer_payout_pending` | Authenticated parked issuer payout entered accounting. |
 | `zone_deposit_minted` | Verified Zone deposit mint. |
 | `zone_deposit_failed` | Authenticated failed Zone deposit. |
 | `zone_deposit_bounce_back_requested` | Authenticated Zone deposit bounce-back request. |
@@ -181,6 +186,9 @@ Operational warnings and errors retain their diagnostic fields.
 | `zone_withdrawal_bounce_back_minted` | Verified Zone withdrawal bounce-back mint. |
 | `zone_withdrawal_bounce_back_pending` | Authenticated pending Zone withdrawal bounce-back. |
 | `zone_refund_minted` | Verified Zone refund mint. |
+| `zone_refund_withdrawn` | Verified refund of a cancelled asset to Tempo. |
+| `zone_distribution_applied` | Verified distribution, its payout mint and its refunds to Tempo. |
+| `zone_forced_withdrawal_applied` | Verified forced withdrawal and its burn. |
 
 `activity_id` lets a log consumer deduplicate replayed activities, but logs are
 still retention-bound diagnostic evidence rather than the canonical accounting
