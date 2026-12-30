@@ -24,7 +24,7 @@ on:
 jobs:
   build:
     if: github.repository == 'tempoxyz/tempo'
-    uses: tempoxyz/gh-actions/.github/workflows/reproducible-build.yml@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+    uses: tempoxyz/gh-actions/.github/workflows/reproducible-build.yml@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
     permissions:
       contents: read
       id-token: write

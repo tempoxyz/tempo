@@ -114,7 +114,7 @@ measurement; dispatch cannot supply an arbitrary toolchain image. These recipe
 hash tags are retained for reproduction. Changing a toolchain input creates a new
 hash; changing only application source does not.
 
-This fixes Nitro CLI, Linux 6.6.79, NSM and bootstrap binaries as toolchain inputs;
+This fixes Nitro CLI, Linux 6.6.166, NSM and bootstrap binaries as toolchain inputs;
 the comparison does not independently rebuild or verify the toolchain itself.
 Verification requests from any branch other than `main`, or requests enabling
 both verification modes, fail the validation job instead of silently succeeding.

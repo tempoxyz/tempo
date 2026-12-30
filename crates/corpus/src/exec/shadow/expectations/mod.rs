@@ -5,21 +5,37 @@
 
 use super::{
     Arms, Boundary, Evidence, ObservedTx, ReplayOutcome, TxEvidence,
-    analysis::Field,
-    fees::{fee_hook_slot_change, post_tx_fee},
+    analysis::{Field, FieldKind},
+    fees::{PostTxFee, fee_hook_slot_change, post_tx_fee},
 };
+use crate::types::{OUTCOME_STATUS_FAILED, OUTCOME_STATUS_SUCCESS};
 use alloy_consensus::Transaction as _;
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, TxKind, keccak256};
+use alloy_sol_types::{SolCall as _, SolError as _};
 use eyre::{OptionExt as _, WrapErr as _};
-use serde::{Deserialize, Deserializer, de::Error as _};
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error as _, value::BorrowedStrDeserializer},
+};
 use std::collections::{BTreeMap, HashSet};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
     precompiles::ZONE_PORTAL_IMPL_ADDRESS,
-    zones::{T13_ZONE_PORTAL_RUNTIME, T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME},
+    zones::{
+        LegacyZonePortal, T13_ZONE_PORTAL_RUNTIME, T14_ZONE_PORTAL_RUNTIME,
+        T15_ZONE_PORTAL_RUNTIME, ZonePortal, submitBatchCall,
+    },
 };
-use tempo_precompiles::{storage::StorageAction, tip_fee_manager::amm::compute_amount_out};
+use tempo_precompiles::{
+    storage::StorageAction, tip_fee_manager::amm::compute_amount_out,
+    zone_factory::ZONE_PORTAL_PROXY_RUNTIME,
+};
 use tempo_primitives::{TempoTxEnvelope, transaction::calc_gas_balance_spending};
+
+const LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS: [u8; 4] =
+    LegacyZonePortal::processWithdrawalsCall::SELECTOR;
+const ZONE_PORTAL_SUBMIT_BATCH: [u8; 4] = submitBatchCall::SELECTOR;
+const ZONE_PORTAL_INVALID_PROOF: [u8; 4] = ZonePortal::InvalidProof::SELECTOR;
 
 #[derive(Debug)]
 pub(crate) struct Expectation {
@@ -32,10 +48,14 @@ impl Expectation {
     pub(super) fn accepts(&self, ctx: &Context<'_>, field: &Field) -> Option<()> {
         let upgrades = match &self.check {
             Check::Fn(check) => return check(ctx, field),
+            Check::TransactionResult(expected) => return expected.accepts(ctx, field),
             Check::SkipHeaderChecks => return None,
             Check::RuntimeUpgrade(upgrades) => upgrades,
         };
-        if ctx.boundary != Boundary::PreBlock || field.name != "code" || field.slot.is_some() {
+        if ctx.boundary != Boundary::PreBlock
+            || field.kind != FieldKind::Code
+            || field.slot.is_some()
+        {
             return None;
         }
         let address = field.address?;
@@ -68,6 +88,8 @@ pub(crate) enum Check {
     Fn(fn(&Context<'_>, &Field) -> Option<()>),
     /// Pre-block code changes the candidate makes to these accounts.
     RuntimeUpgrade(Vec<RuntimeUpgrade>),
+    /// A configured difference in a transaction's target, selector, status, and output.
+    TransactionResult(TransactionResultExpectation),
     /// The candidate skips the header checks the rule's fork introduces, which read state blocks
     /// of earlier forks never read. Explains no field difference.
     SkipHeaderChecks,
@@ -109,39 +131,144 @@ impl Context<'_> {
         Some((&arms.real, &arms.shadow))
     }
 
-    /// Returns normalized log hashes only when both fee transfers match their gas charges.
-    /// Normalization already checked each logged amount against its recorded hook charge.
-    pub(super) fn verified_fee_log_hashes(&self) -> Option<(B256, B256)> {
-        let (real, shadow) = self.observed_txs()?;
+    /// Returns both fee transfers when their parameters match and each hook charge matches gas.
+    fn verified_fee_transfers<'a>(
+        &self,
+        real: &'a ObservedTx,
+        shadow: &'a ObservedTx,
+    ) -> Option<(PostTxFee<'a>, PostTxFee<'a>)> {
         let (real_fee, shadow_fee) = (post_tx_fee(&real.actions)?, post_tx_fee(&shadow.actions)?);
         let price = self.tx?.effective_gas_price(self.base_fee);
-        (real_fee.log == shadow_fee.log
+        ((real_fee.token, real_fee.payer, real_fee.max)
+            == (shadow_fee.token, shadow_fee.payer, shadow_fee.max)
+            && real.fee_normalized.is_some()
             && real_fee.charged == calc_gas_balance_spending(real.charged_gas, price)
+            && shadow.fee_normalized.is_some()
             && shadow_fee.charged == calc_gas_balance_spending(shadow.charged_gas, price))
-        .then_some((real.fee_normalized?, shadow.fee_normalized?))
+        .then_some((real_fee, shadow_fee))
+    }
+
+    /// Returns normalized log hashes only when both fee transfers match gas and share an index.
+    pub(super) fn verified_fee_log_hashes(&self) -> Option<(B256, B256)> {
+        let (real, shadow) = self.observed_txs()?;
+        let (real_fee, shadow_fee) = self.verified_fee_transfers(real, shadow)?;
+        (real_fee.log == shadow_fee.log).then_some((real.fee_normalized?, shadow.fee_normalized?))
     }
 }
 
-/// Accepts only the storage effect of a verified, gas-derived post-transaction fee hook.
+/// Configured results for single calls to a target.
+///
+/// Assumes EVM revert rollback holds on the failed arm and the author reviewed matched historical
+/// traffic: leaves `fee_associated` differences to `fee.post-tx-state` and accepts all other
+/// non-execution differences on matched transactions without checking reverted-arm logs or state.
+#[derive(Debug)]
+pub(crate) struct TransactionResultExpectation {
+    target: TransactionTarget,
+    calls: Vec<CallExpectation>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallExpectation {
+    #[serde(default, deserialize_with = "opt_selector")]
+    selector: Option<[u8; 4]>,
+    #[serde(default, rename = "desc")]
+    _desc: Option<String>,
+    canonical: CallResult,
+    candidate: CallResult,
+}
+
+impl TransactionResultExpectation {
+    fn accepts(&self, ctx: &Context<'_>, field: &Field) -> Option<()> {
+        if !matches!(ctx.boundary, Boundary::Transaction(_))
+            || field.kind == FieldKind::Execution
+            || field.fee_associated
+        {
+            return None;
+        }
+        let mut calls = ctx.tx?.calls();
+        let (TxKind::Call(target), input) = calls.next()? else {
+            return None;
+        };
+        if calls.next().is_some() {
+            return None;
+        }
+        let (real, shadow) = ctx.observed_txs()?;
+        (self.target.matches(target, real, shadow)
+            && self.calls.iter().any(|call| {
+                call.selector.is_none_or(|s| input.starts_with(&s))
+                    && call.canonical.matches(real)
+                    && call.candidate.matches(shadow)
+            }))
+        .then_some(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TransactionTarget {
+    /// A single known contract or precompile address.
+    Address(Address),
+    /// Any deployed contract with the given runtime code hash on both arms.
+    Contract(B256),
+}
+
+impl TransactionTarget {
+    fn matches(self, target: Address, real: &ObservedTx, shadow: &ObservedTx) -> bool {
+        match self {
+            Self::Address(expected) => target == expected,
+            Self::Contract(code_hash) => {
+                real.target_code_hash == Some(code_hash)
+                    && shadow.target_code_hash == Some(code_hash)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TransactionTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let d = BorrowedStrDeserializer::<D::Error>::new(<&str>::deserialize(deserializer)?);
+        address(d)
+            .map(Self::Address)
+            .or_else(|_| runtime(d).map(Self::Contract))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CallResult {
+    Success,
+    Revert(#[serde(deserialize_with = "opt_selector")] Option<[u8; 4]>),
+}
+
+impl CallResult {
+    fn matches(self, tx: &ObservedTx) -> bool {
+        let (status, output_hash) = match self {
+            Self::Success => (OUTCOME_STATUS_SUCCESS, KECCAK256_EMPTY),
+            Self::Revert(error) => (
+                OUTCOME_STATUS_FAILED,
+                error.map_or(KECCAK256_EMPTY, keccak256),
+            ),
+        };
+        tx.outcome.0 == status
+            && (status == OUTCOME_STATUS_SUCCESS || tx.outcome.1 == "Revert")
+            && tx.output_hash == output_hash
+    }
+}
+
+/// Accepts storage effects matching verified fee hooks and gas-derived charges.
 static FEE_STATE: Expectation = Expectation {
     id: "fee.post-tx-state",
     check: Check::Fn(|ctx, field| {
-        if field.name != "storage" || !field.fee_associated {
+        if field.kind != FieldKind::Storage || !field.fee_associated {
             return None;
         }
         let (address, slot) = (field.address?, field.slot?);
         let (real, shadow) = ctx.observed_txs()?;
-        ctx.verified_fee_log_hashes()?;
-        let (real_fee, shadow_fee) = (post_tx_fee(&real.actions)?, post_tx_fee(&shadow.actions)?);
-        if (real_fee.token, real_fee.payer, real_fee.max)
-            != (shadow_fee.token, shadow_fee.payer, shadow_fee.max)
-        {
-            return None;
-        }
-        // A different fee route cannot be inferred from a changed fee amount alone.
-        let route = |actions: &[StorageAction], mut amount: U256| -> Option<Vec<U256>> {
+        let (real_fee, shadow_fee) = ctx.verified_fee_transfers(real, shadow)?;
+        let route = |fee: &PostTxFee<'_>| {
+            let mut amount = fee.charged;
             let mut keys = Vec::new();
-            for action in actions {
+            for action in fee.actions {
                 if let StorageAction::FeeAmmSwap(key, _, amount_in) = action {
                     if *amount_in != amount || keys.len() == 2 {
                         return None;
@@ -152,15 +279,14 @@ static FEE_STATE: Expectation = Expectation {
             }
             Some(keys)
         };
-        if route(real_fee.actions, real_fee.charged)?
-            != route(shadow_fee.actions, shadow_fee.charged)?
-        {
+        // A different fee route cannot be inferred from a changed fee amount alone.
+        if route(&real_fee)? != route(&shadow_fee)? {
             return None;
         }
         let (real_before, real_after) = fee_hook_slot_change(real_fee.actions, address, slot)?;
         let (shadow_before, shadow_after) =
             fee_hook_slot_change(shadow_fee.actions, address, slot)?;
-        // Compare application state at hook entry, not merely the transaction's initial state.
+        // Compare post-hook entry values so call effects are not attributed to fee differences.
         if real_before != shadow_before {
             return None;
         }
@@ -212,15 +338,8 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
     let mut previous = TempoHardfork::Genesis;
     let mut rules = Vec::new();
     for rule in serde_json::from_str::<Vec<Rule<'static>>>(json)? {
-        let (Rule::RuntimeUpgrade { id, fork, .. } | Rule::SkipHeaderChecks { id, fork }) = rule;
-        eyre::ensure!(ids.insert(id), "duplicate expectation {id}");
-        eyre::ensure!(
-            previous <= fork && fork <= candidate,
-            "expectation {id} for {fork} is out of fork order or after {candidate}"
-        );
-        previous = fork;
-        let check = match rule {
-            Rule::RuntimeUpgrade { accounts, .. } => {
+        let (id, fork, check) = match rule {
+            Rule::RuntimeUpgrade { id, fork, accounts } => {
                 let mut addresses = HashSet::new();
                 if let Some(upgrade) = accounts
                     .iter()
@@ -228,10 +347,26 @@ fn parse(candidate: TempoHardfork, json: &'static str) -> eyre::Result<Rules> {
                 {
                     eyre::bail!("expectation {id} lists account {} twice", upgrade.address);
                 }
-                Check::RuntimeUpgrade(accounts)
+                (id, fork, Check::RuntimeUpgrade(accounts))
             }
-            Rule::SkipHeaderChecks { .. } => Check::SkipHeaderChecks,
+            Rule::TransactionResult {
+                id,
+                fork,
+                target,
+                calls,
+            } => (
+                id,
+                fork,
+                Check::TransactionResult(TransactionResultExpectation { target, calls }),
+            ),
+            Rule::SkipHeaderChecks { id, fork } => (id, fork, Check::SkipHeaderChecks),
         };
+        eyre::ensure!(ids.insert(id), "duplicate expectation {id}");
+        eyre::ensure!(
+            previous <= fork && fork <= candidate,
+            "expectation {id} for {fork} is out of fork order or after {candidate}"
+        );
+        previous = fork;
         rules.push((fork, Expectation { id, check }));
     }
     Ok(Rules(rules))
@@ -245,6 +380,12 @@ enum Rule<'a> {
         id: &'a str,
         fork: TempoHardfork,
         accounts: Vec<RuntimeUpgrade>,
+    },
+    TransactionResult {
+        id: &'a str,
+        fork: TempoHardfork,
+        target: TransactionTarget,
+        calls: Vec<CallExpectation>,
     },
     SkipHeaderChecks {
         id: &'a str,
@@ -273,12 +414,25 @@ fn runtimes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<B256>, D::
         .collect())
 }
 
+fn opt_selector<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<[u8; 4]>, D::Error> {
+    Option::<&str>::deserialize(deserializer)?
+        .map(|name| selector(BorrowedStrDeserializer::<D::Error>::new(name)))
+        .transpose()
+}
+
+named_constants!(selector -> [u8; 4] = std::convert::identity {
+    LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS,
+    ZONE_PORTAL_SUBMIT_BATCH,
+    ZONE_PORTAL_INVALID_PROOF,
+});
+
 named_constants!(address -> Address = Address::from { ZONE_PORTAL_IMPL_ADDRESS });
 
 named_constants!(runtime -> B256 = keccak256 {
     T13_ZONE_PORTAL_RUNTIME,
     T14_ZONE_PORTAL_RUNTIME,
     T15_ZONE_PORTAL_RUNTIME,
+    ZONE_PORTAL_PROXY_RUNTIME,
 });
 
 #[cfg(test)]
@@ -295,13 +449,13 @@ mod tests {
         exec::db::Keys,
         types::{Change, Delta},
     };
-    use alloy_primitives::{Address, Bytes, KECCAK256_EMPTY, Signature};
+    use alloy_primitives::{Bytes, Signature, U256};
     use evm2::evm::AccountInfo;
     use tempo_contracts::{
         precompiles::ZONE_VERIFIER_ADDRESS,
         zones::{T13_ZONE_VERIFIER_RUNTIME, ZONE_PORTAL_RUNTIME},
     };
-    use tempo_precompiles::storage::FeeHook;
+    use tempo_precompiles::{storage::FeeHook, zone_factory::portal_address};
     use tempo_primitives::{TempoTransaction, transaction::Call};
     use test_case::test_case;
 
@@ -357,7 +511,7 @@ mod tests {
         let unchanged = || step(Some(AccountInfo::default()), KECCAK256_EMPTY);
         let upgraded = |runtime: &Bytes| step(None, keccak256(runtime));
         let code = Field {
-            name: "code",
+            kind: FieldKind::Code,
             address: Some(address),
             slot: None,
             fee_associated: false,
@@ -432,17 +586,35 @@ mod tests {
                 .map(|rule| rule.id)
                 .collect::<Vec<_>>()
         };
-        let [fee, t14, fee_recipient, t15, dkg_outcome] = [
+        let [
+            fee,
+            t14,
+            fee_recipient,
+            t15,
+            transaction_result,
+            dkg_outcome,
+        ] = [
             FEE_STATE.id,
             "t14.zone-portal-upgrade",
             "t14.proposer-fee-recipient-check",
             "t15.zone-runtime-upgrade",
+            "t15.zone-portal-reverts",
             "t15.boundary-dkg-outcome-check",
         ];
         assert_eq!(ids(T13, T14), [fee, t14, fee_recipient]);
         assert_eq!(ids(T14, T14), [fee]);
-        assert_eq!(ids(T14, T15), [fee, t15, dkg_outcome]);
-        assert_eq!(ids(T13, T15), [fee, t14, fee_recipient, t15, dkg_outcome]);
+        assert_eq!(ids(T14, T15), [fee, t15, transaction_result, dkg_outcome]);
+        assert_eq!(
+            ids(T13, T15),
+            [
+                fee,
+                t14,
+                fee_recipient,
+                t15,
+                transaction_result,
+                dkg_outcome
+            ]
+        );
         assert_eq!(
             load(T13).unwrap_err().to_string(),
             "no shadow expectations for T13"
@@ -476,7 +648,7 @@ mod tests {
     #[test_case(&[("a", "T14", &[PORTAL])], Some((r#""to""#, r#""extra": 1, "to""#)) => "unknown field `extra`, expected one of `address`, `from`, `to` at line 1 column 167")]
     #[test_case(&[("a", "T14", &[PORTAL])], Some((r#""kind""#, r#""extra": 1, "kind""#)) => "unknown field `extra`, expected one of `id`, `fork`, `accounts` at line 1 column 167")]
     #[test_case(&[("a", "T14", &[PORTAL])], Some(("runtime-upgrade", "skip-header-checks")) => "unknown field `accounts`, expected `id` or `fork` at line 1 column 158")]
-    #[test_case(&[("a", "T14", &[PORTAL])], Some(("runtime-upgrade", "storage")) => "unknown variant `storage`, expected `runtime-upgrade` or `skip-header-checks` at line 1 column 45")]
+    #[test_case(&[("a", "T14", &[PORTAL])], Some(("runtime-upgrade", "storage")) => "unknown variant `storage`, expected one of `runtime-upgrade`, `transaction-result`, `skip-header-checks` at line 1 column 45")]
     fn invalid_rule_file(rules: &[(&str, &str, &[&str])], edit: Option<(&str, &str)>) -> String {
         let rules = rules.iter().map(|(id, fork, addresses)| {
             let accounts = addresses.iter().map(|address| {
@@ -635,22 +807,23 @@ mod tests {
         assert_eq!(report.unexplained, 1);
         assert_eq!(report.outcome(&evidence), ReplayOutcome::Findings);
         let field = report.samples[0].1.field;
-        assert_eq!(field.name, "storage");
+        assert_eq!(field.kind, FieldKind::Storage);
         assert_eq!(field.address, Some(Address::ZERO));
         assert_eq!(field.slot, Some(U256::ZERO));
         assert!(field.fee_associated);
     }
 
     fn post_fee(charged: U256, log: usize) -> Vec<StorageAction> {
+        let max = U256::from(35_212);
         vec![
             StorageAction::Marker(FeeHook::PreTx {
                 payer: Address::ZERO,
                 token: Address::ZERO,
-                amount: charged,
+                amount: max,
             }),
             StorageAction::Marker(FeeHook::End),
             StorageAction::Marker(FeeHook::PostTx {
-                refund: U256::ZERO,
+                refund: max - charged,
                 log,
             }),
             StorageAction::Marker(FeeHook::End),
@@ -667,6 +840,193 @@ mod tests {
         }
         .into_signed(Signature::test_signature().into())
         .into()
+    }
+
+    #[test]
+    fn fee_state_accepts_verified_transfers_at_different_log_positions() {
+        let mut ev = evidence(1);
+        let a = differs(&mut ev, 0, [1_000, 1_200]);
+        for (arm, gas, log, after) in [(&mut a.real, 1_000, 1, 900), (&mut a.shadow, 1_200, 0, 800)]
+        {
+            write_slot(arm, after);
+            arm.actions = post_fee(U256::from(gas), log);
+            arm.actions.insert(
+                3,
+                StorageAction::Sstore(
+                    Address::ZERO,
+                    U256::ZERO,
+                    U256::from(1_000),
+                    U256::from(after),
+                ),
+            );
+            arm.fee_normalized = Some(B256::repeat_byte(1));
+        }
+        let field = Field {
+            kind: FieldKind::Storage,
+            address: Some(Address::ZERO),
+            slot: Some(U256::ZERO),
+            fee_associated: true,
+        };
+        let tx = signed_tx(vec![]);
+        let ctx = Context {
+            boundary: Boundary::Transaction(0),
+            evidence: &ev,
+            watched: &BTreeMap::new(),
+            base_fee: None,
+            tx: Some(&tx),
+        };
+        assert!(FEE_STATE.accepts(&ctx, &field).is_some());
+    }
+
+    #[test_case("UNKNOWN_TARGET", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS", r#"{"revert":null}"# => "unknown constant UNKNOWN_TARGET")]
+    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "UNKNOWN_SELECTOR", r#"{"revert":null}"# => "unknown constant UNKNOWN_SELECTOR")]
+    #[test_case("ZONE_PORTAL_PROXY_RUNTIME", "LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS", r#""revert""# => "invalid type: unit variant, expected newtype variant")]
+    fn invalid_transaction_result_rule(target: &str, selector: &str, candidate: &str) -> String {
+        let json = format!(
+            r#"[{{"id":"a","fork":"T15","kind":"transaction-result","target":"{target}","calls":[{{"selector":"{selector}","canonical":"success","candidate":{candidate}}}]}}]"#
+        );
+        let err = format!("{:#}", parse(TempoHardfork::T15, json.leak()).unwrap_err());
+        err.split(" at line ").next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn transaction_result_accepts_matching_calls_only() {
+        let reverts = rule("t15.zone-portal-reverts");
+        let proxy = Some(keccak256(ZONE_PORTAL_PROXY_RUNTIME));
+        let make_ev = |real_ok, reason: &str, code: [Option<B256>; 2], out: [B256; 2]| {
+            let mut ev = evidence(1);
+            let a = differs(&mut ev, 0, [21_000, 21_200]);
+            let ok = (OUTCOME_STATUS_SUCCESS, "Success".into());
+            let fail = (OUTCOME_STATUS_FAILED, reason.into());
+            (a.real.outcome, a.shadow.outcome) = if real_ok { (ok, fail) } else { (fail, ok) };
+            (a.real.target_code_hash, a.shadow.target_code_hash) = (code[0], code[1]);
+            (a.real.output_hash, a.shadow.output_hash) = (out[0], out[1]);
+            ev
+        };
+        let check = |r: &Expectation, ev: &Evidence, tx: &TempoTxEnvelope, boundary, f: Field| {
+            let ctx = Context {
+                boundary,
+                evidence: ev,
+                watched: &BTreeMap::new(),
+                base_fee: None,
+                tx: Some(tx),
+            };
+            r.accepts(&ctx, &f).is_some()
+        };
+        let field = |kind, fee_associated| Field {
+            kind,
+            address: Some(portal_address(1)),
+            slot: (kind == FieldKind::Storage).then_some(U256::ZERO),
+            fee_associated,
+        };
+        let call = |to, data: &[u8]| Call::new(to, Bytes::copy_from_slice(data));
+        let sel = &LEGACY_ZONE_PORTAL_PROCESS_WITHDRAWALS;
+        let tx = signed_tx(vec![call(portal_address(1), sel)]);
+        let ev = make_ev(true, "Revert", [proxy, proxy], [KECCAK256_EMPTY; 2]);
+        let tx0 = Boundary::Transaction(0);
+        let outcome = field(FieldKind::Outcome, false);
+
+        for kind in [
+            FieldKind::Outcome,
+            FieldKind::Output,
+            FieldKind::ReceiptLogs,
+            FieldKind::Existence,
+            FieldKind::Balance,
+            FieldKind::Nonce,
+            FieldKind::Code,
+            FieldKind::StorageReset,
+            FieldKind::Storage,
+        ] {
+            assert!(check(&reverts, &ev, &tx, tx0, field(kind, false)));
+        }
+        // Matches any deployed address carrying the target runtime bytecode on both arms.
+        let other = signed_tx(vec![call(Address::repeat_byte(0x99), sel)]);
+        assert!(check(&reverts, &ev, &other, tx0, outcome));
+
+        // Rejects fee-associated fields, execution failures, and non-transaction boundaries.
+        assert!(!check(
+            &reverts,
+            &ev,
+            &tx,
+            tx0,
+            field(FieldKind::Storage, true)
+        ));
+        assert!(!check(
+            &reverts,
+            &ev,
+            &tx,
+            tx0,
+            field(FieldKind::Execution, false)
+        ));
+        assert!(!check(
+            &reverts,
+            &ev,
+            &tx,
+            Boundary::PreBlock,
+            field(FieldKind::Code, false)
+        ));
+
+        let wrong_sel = signed_tx(vec![call(portal_address(1), &[0xde, 0xad, 0xbe, 0xef])]);
+        let batch = signed_tx(vec![
+            call(portal_address(1), sel),
+            call(portal_address(1), sel),
+        ]);
+        let wrong_code = Some(keccak256(T15_ZONE_PORTAL_RUNTIME));
+        let non_empty = B256::repeat_byte(1);
+        for (bad_ev, bad_tx) in [
+            (&ev, &wrong_sel),
+            (&ev, &batch),
+            (
+                &make_ev(true, "Revert", [None, proxy], [KECCAK256_EMPTY; 2]),
+                &tx,
+            ),
+            (
+                &make_ev(true, "Revert", [proxy, None], [KECCAK256_EMPTY; 2]),
+                &tx,
+            ),
+            (
+                &make_ev(true, "Revert", [proxy, wrong_code], [KECCAK256_EMPTY; 2]),
+                &tx,
+            ),
+            (
+                &make_ev(true, "OutOfGas", [proxy, proxy], [KECCAK256_EMPTY; 2]),
+                &tx,
+            ),
+            (
+                &make_ev(true, "Revert", [proxy, proxy], [non_empty, KECCAK256_EMPTY]),
+                &tx,
+            ),
+            (
+                &make_ev(true, "Revert", [proxy, proxy], [KECCAK256_EMPTY, non_empty]),
+                &tx,
+            ),
+            (
+                &make_ev(false, "Revert", [proxy, proxy], [KECCAK256_EMPTY; 2]),
+                &tx,
+            ),
+        ] {
+            assert!(!check(&reverts, bad_ev, bad_tx, tx0, outcome));
+        }
+
+        let submit = signed_tx(vec![call(portal_address(1), &ZONE_PORTAL_SUBMIT_BATCH)]);
+        let invalid_proof = keccak256(ZONE_PORTAL_INVALID_PROOF);
+        for (output, accepted) in [
+            (invalid_proof, true),
+            (non_empty, false),
+            (KECCAK256_EMPTY, false),
+        ] {
+            let ev = make_ev(true, "Revert", [proxy, proxy], [KECCAK256_EMPTY, output]);
+            assert_eq!(check(&reverts, &ev, &submit, tx0, outcome), accepted);
+        }
+
+        // Address target with omitted selector.
+        let json = r#"[{"id":"a","fork":"T15","kind":"transaction-result","target":"ZONE_PORTAL_IMPL_ADDRESS","calls":[{"canonical":{"revert":null},"candidate":"success"}]}]"#;
+        let addr_rule = &parse(TempoHardfork::T15, json).unwrap().0[0].1;
+        let success_ev = make_ev(false, "Revert", [None, None], [KECCAK256_EMPTY; 2]);
+        let impl_tx = signed_tx(vec![call(ZONE_PORTAL_IMPL_ADDRESS, &[0x12, 0x34])]);
+        assert!(check(addr_rule, &success_ev, &impl_tx, tx0, outcome));
+        assert!(!check(addr_rule, &success_ev, &tx, tx0, outcome));
+        assert!(!check(addr_rule, &ev, &impl_tx, tx0, outcome));
     }
 
     #[test]
@@ -707,11 +1067,11 @@ mod tests {
     fn first_accepting_rule_owns_attribution() {
         let first = Expectation {
             id: "test.first-output",
-            check: Check::Fn(|_, field| (field.name == "output").then_some(())),
+            check: Check::Fn(|_, field| (field.kind == FieldKind::Output).then_some(())),
         };
         let second = Expectation {
             id: "test.second-output",
-            check: Check::Fn(|_, field| (field.name == "output").then_some(())),
+            check: Check::Fn(|_, field| (field.kind == FieldKind::Output).then_some(())),
         };
         let unreachable = Expectation {
             id: "must-not-run",
@@ -774,7 +1134,7 @@ mod tests {
         assert_eq!(report.unexplained, 2);
         assert_eq!(report.boundaries_evaluated, 4);
         assert_eq!(report.boundaries_not_evaluated, 0);
-        assert_eq!(report.samples[0].1.field.name, "execution");
+        assert_eq!(report.samples[0].1.field.kind, FieldKind::Execution);
         assert_eq!(report.outcome(&evidence), ReplayOutcome::Findings);
     }
 
@@ -790,7 +1150,7 @@ mod tests {
         }
         let report = Report::analyze(&evidence, &[], &block(1), &BTreeMap::new());
         assert_eq!(report.unexplained, 1);
-        assert_eq!(report.samples[0].1.field.name, "code");
+        assert_eq!(report.samples[0].1.field.kind, FieldKind::Code);
     }
 
     #[test]
@@ -868,7 +1228,7 @@ mod tests {
         );
         let (report, outcome, verdicts) = watch(&evidence, &[], &block(2), [Address::ZERO]);
         assert_eq!(report.unexplained, 1);
-        assert_eq!(report.samples[0].1.field.name, "storage_reset");
+        assert_eq!(report.samples[0].1.field.kind, FieldKind::StorageReset);
         assert_eq!(outcome, ReplayOutcome::Findings);
         assert_eq!(verdicts, [ReplayOutcome::Findings]);
     }

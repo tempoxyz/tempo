@@ -306,6 +306,9 @@ log "Final build check passed ✓"
 if $SEMVER_CHECK; then
     log "Running cargo-semver-checks …"
     append_contracts_semver_overrides "$TMP_WORK_DIR/contracts/Cargo.toml"
+    # Cargo rejects a baseline inside $TMP_WORK_DIR, because it is not a member of that workspace.
+    BASELINE_DIR=$(mktemp -d)
+    trap 'rm -rf "$TMP_WORK_DIR" "$BASELINE_DIR"' EXIT
     SEMVER_FAILED=false
     SEMVER_SKIPPED_ALL=true
     PUBLISH_CRATES=("tempo-hardfork" "tempo-contracts" "tempo-primitives" "tempo-chainspec" "tempo-alloy")
@@ -332,16 +335,24 @@ if $SEMVER_CHECK; then
             continue
         fi
 
-        # Query crates.io for the latest published version.
+        # Query crates.io for the latest published version and its checksum.
         # Using the API directly instead of `cargo info` which resolves
         # the local workspace version when run inside a workspace.
-        published_ver=$(curl -sL "https://crates.io/api/v1/crates/$crate_name" \
-            -H "User-Agent: tempo-publish-script" | \
-            python3 -c "import sys,json; d=json.load(sys.stdin); c=d.get('crate') or {}; print(c.get('max_stable_version') or c.get('max_version') or '')" 2>/dev/null || true)
-        if [ -z "$published_ver" ] || [ "$published_ver" = "null" ]; then
-            log "$crate_name not yet published, skipping"
-            continue
-        fi
+        status=$(curl -sSL --retry 3 --max-time "${CARGO_HTTP_TIMEOUT:-180}" -w '%{http_code}' \
+            -H "User-Agent: tempo-publish-script" -o "$BASELINE_DIR/$crate_name.json" \
+            "https://crates.io/api/v1/crates/$crate_name") || \
+            err "Failed to look up $crate_name on crates.io"
+        case "$status" in
+            200) ;;
+            404) log "$crate_name not yet published, skipping"; continue ;;
+            *)   err "Failed to look up $crate_name on crates.io: HTTP $status" ;;
+        esac
+        read -r published_ver published_sum < <(python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+ver = d['crate']['max_stable_version'] or d['crate']['max_version']
+print(ver, *[v['checksum'] for v in d['versions'] if v['num'] == ver])
+" < "$BASELINE_DIR/$crate_name.json")
 
         # Skip if version was already bumped — cargo-semver-checks can't resolve
         # inter-crate deps that reference the unpublished version.
@@ -350,10 +361,22 @@ if $SEMVER_CHECK; then
             continue
         fi
 
+        # Download the baseline here, because Cargo rejects a release that is younger than the
+        # minimum publish age set in CI. Like Cargo, give up on a stalled download and verify the
+        # checksum.
+        baseline="$BASELINE_DIR/$crate_name-$published_ver"
+        curl -fsSL --retry 3 --max-time "${CARGO_HTTP_TIMEOUT:-180}" -o "$baseline.crate" \
+            "https://static.crates.io/crates/$crate_name/$published_ver/download" || \
+            err "Failed to download $crate_name@$published_ver"
+        echo "$published_sum  $baseline.crate" | shasum -a 256 -c --status || \
+            err "Checksum mismatch for $crate_name@$published_ver"
+        tar -xzf "$baseline.crate" -C "$BASELINE_DIR"
+
         SEMVER_SKIPPED_ALL=false
         if ! cargo semver-checks \
             --manifest-path "$TMP_WORK_DIR/Cargo.toml" \
             --package "$crate_name" \
+            --baseline-root "$baseline" \
             --release-type "$release_type" \
             --default-features 2>&1; then
             SEMVER_FAILED=true

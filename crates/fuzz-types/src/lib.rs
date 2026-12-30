@@ -24,7 +24,7 @@ pub const FUZZ_REJECT: FuzzStatus = 0;
 pub const FUZZ_ACCEPT: FuzzStatus = 1;
 
 /// The version of these types' encoding, reported in [`TempoHarnessCapabilities`].
-pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 8;
+pub const TYPED_HARNESS_SCHEMA_VERSION: u32 = 9;
 
 /// Why an input, or part of it, did not execute.
 #[repr(u8)]
@@ -272,14 +272,17 @@ pub struct Counts {
     pub armed: u64,
     /// Subjects that broke the invariant.
     pub fired: u64,
+    /// Bit `i` is set when armed subjects reached [`InvariantInfo::cases`]`[i]`.
+    pub case_mask: u16,
 }
 
 impl Counts {
-    /// Adds `other` to these counts.
+    /// Adds `other` to these counts and merges its cases into theirs.
     pub fn add(&mut self, other: Self) {
         self.evaluated += other.evaluated;
         self.armed += other.armed;
         self.fired += other.fired;
+        self.case_mask |= other.case_mask;
     }
 }
 
@@ -396,6 +399,9 @@ pub struct InvariantInfo {
     pub since: Option<TempoHardfork>,
     /// The first hardfork it no longer applies at, `None` if it never stops.
     pub until: Option<TempoHardfork>,
+    /// The cases its spec tells apart, at most 16, indexed like [`Counts::case_mask`] bits.
+    #[serde(deserialize_with = "mask_cases")]
+    pub cases: Vec<String>,
 }
 
 /// What changed, overall and at each step of each block that applied.
@@ -514,6 +520,15 @@ fn distinct_accounts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<A
     }
 }
 
+/// Decodes a check's cases, rejecting more than [`Counts::case_mask`] has bits for.
+fn mask_cases<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let cases = Vec::<String>::deserialize(deserializer)?;
+    if cases.len() > u16::BITS as usize {
+        return Err(Error::invalid_length(cases.len(), &"at most 16 cases"));
+    }
+    Ok(cases)
+}
+
 #[cfg(test)]
 mod tests {
     use serde::de::value::SeqDeserializer;
@@ -547,6 +562,49 @@ mod tests {
                     format!("account {account} is listed twice")
                 ),
                 None => assert_eq!(decoded.unwrap(), list),
+            }
+        }
+    }
+
+    #[test]
+    fn counts_add_merges_case_masks() {
+        let mut counts = Counts {
+            evaluated: 2,
+            armed: 1,
+            fired: 0,
+            case_mask: 0b0101,
+        };
+        counts.add(Counts {
+            evaluated: 1,
+            armed: 1,
+            fired: 1,
+            case_mask: 0b1100,
+        });
+        assert_eq!(
+            counts,
+            Counts {
+                evaluated: 3,
+                armed: 2,
+                fired: 1,
+                case_mask: 0b1101,
+            }
+        );
+    }
+
+    #[test]
+    fn invariant_cases_decode_only_within_the_mask() {
+        for n in 0..=2 * u16::BITS as usize {
+            let cases: Vec<String> = (0..n).map(|i| format!("case-{i}")).collect();
+            let decoded = mask_cases(SeqDeserializer::<_, serde::de::value::Error>::new(
+                cases.iter().map(String::as_str),
+            ));
+            if n <= u16::BITS as usize {
+                assert_eq!(decoded.unwrap(), cases);
+            } else {
+                assert_eq!(
+                    decoded.unwrap_err().to_string(),
+                    format!("invalid length {n}, expected at most 16 cases")
+                );
             }
         }
     }
