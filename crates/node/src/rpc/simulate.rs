@@ -33,6 +33,10 @@ pub use tempo_precompiles::tip20::Tip20TokenMetadata;
 /// `eth_simulateV1`.
 const MAX_SIMULATE_CALLS: usize = 4096;
 
+/// Maximum length in bytes of a token's name, symbol and currency. Token creation does not limit
+/// them, so tokens with a longer one are left out of the response.
+const MAX_TOKEN_METADATA_FIELD_LEN: usize = 256;
+
 /// Response for `tempo_simulateV1`.
 ///
 /// Wraps the standard `eth_simulateV1` response with a top-level `tokenMetadata` map
@@ -43,7 +47,8 @@ pub struct TempoSimulateV1Response<B> {
     /// Standard simulation results (one per simulated block).
     pub blocks: Vec<SimulatedBlock<B>>,
     /// Token metadata for deployed TIP-20 tokens that are called, used as fee token, or
-    /// appear in Transfer logs.
+    /// appear in Transfer logs. Tokens whose name, symbol or currency is longer than 256 bytes
+    /// are left out.
     ///
     /// Read at the block the simulation starts from, so it does not reflect a rename by a
     /// simulated call.
@@ -188,7 +193,8 @@ where
 {
     /// Resolves TIP-20 token metadata for the given addresses from state at the target block.
     ///
-    /// Addresses without a deployed token are skipped.
+    /// Addresses without a deployed token and tokens with a string longer than
+    /// [`MAX_TOKEN_METADATA_FIELD_LEN`] are skipped.
     async fn resolve_token_metadata(
         &self,
         tokens: BTreeSet<Address>,
@@ -219,9 +225,15 @@ where
                             .into_iter()
                             .filter_map(|address| {
                                 let token = TIP20Token::from_address_unchecked(address);
-                                let result = match token.is_initialized() {
+                                // The lengths take one storage read each.
+                                let is_included = || {
+                                    Ok(token.is_initialized()?
+                                        && token.name.len()? <= MAX_TOKEN_METADATA_FIELD_LEN
+                                        && token.symbol.len()? <= MAX_TOKEN_METADATA_FIELD_LEN
+                                        && token.currency.len()? <= MAX_TOKEN_METADATA_FIELD_LEN)
+                                };
+                                let result = match is_included() {
                                     Ok(true) => token.metadata(),
-                                    // Skip addresses without a deployed token.
                                     Ok(false) => return None,
                                     Err(e) => Err(e),
                                 };

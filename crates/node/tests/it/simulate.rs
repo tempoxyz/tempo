@@ -1,19 +1,22 @@
 use alloy::{
     hex,
-    primitives::{Address, Bytes, TxKind, U256, address},
+    primitives::{Address, B256, Bytes, TxKind, U256, address},
     providers::{Provider, ProviderBuilder},
     rpc::types::{
         BlockNumberOrTag, TransactionRequest,
         simulate::{SimBlock, SimulatePayload},
     },
+    sol_types::SolEvent,
 };
 use eyre::{OptionExt as _, WrapErr as _};
 use reth_e2e_test_utils::wallet::test_signer;
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tempo_alloy::{rpc::TempoTransactionRequest, test_utils::CallBuilderExt};
-use tempo_chainspec::spec::{TEMPO_T1_BASE_FEE, TempoChainSpec};
+use tempo_chainspec::spec::{TEMPO_T1_BASE_FEE, TEMPO_T1_TX_GAS_LIMIT_CAP, TempoChainSpec};
+use tempo_contracts::precompiles::ITIP20Factory;
 use tempo_node::rpc::simulate::{TempoSimulateV1Response, Tip20TokenMetadata};
+use tempo_precompiles::{PATH_USD_ADDRESS, TIP20_FACTORY_ADDRESS};
 use tempo_primitives::transaction::tempo_transaction::Call;
 
 use crate::utils::{TestNodeBuilder, setup_test_token, tempo_test_setup};
@@ -157,6 +160,65 @@ async fn test_tempo_simulate_v1_token_rename() -> eyre::Result<()> {
     assert_eq!(
         metadata_at(before_rename.into()).await?,
         metadata("Test", "TEST")
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_simulate_v1_omits_oversized_token_metadata() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let setup = TestNodeBuilder::new().build_http_only().await?;
+    let wallet = test_signer(0);
+    let caller = wallet.address();
+    let provider = ProviderBuilder::new()
+        .wallet(wallet)
+        .connect_http(setup.http_url);
+    let factory = ITIP20Factory::new(TIP20_FACTORY_ADDRESS, provider.clone());
+
+    let create_token = async |name_len, symbol_len, currency_len| -> eyre::Result<Address> {
+        let receipt = factory
+            .createToken_0(
+                "n".repeat(name_len),
+                "s".repeat(symbol_len),
+                "c".repeat(currency_len),
+                PATH_USD_ADDRESS,
+                caller,
+                B256::random(),
+            )
+            .gas_price(TEMPO_T1_BASE_FEE as u128)
+            .gas(TEMPO_T1_TX_GAS_LIMIT_CAP)
+            .mined()
+            .await?;
+        Ok(ITIP20Factory::TokenCreated::decode_log(&receipt.logs()[1].inner)?.token)
+    };
+    let largest = create_token(256, 256, 256).await?;
+    let tokens = [
+        largest,
+        create_token(257, 1, 1).await?,
+        create_token(1, 257, 1).await?,
+        create_token(1, 1, 257).await?,
+    ];
+
+    let payload = json!({
+        "blockStateCalls": [{
+            "calls": tokens.map(|token| json!({ "from": caller, "to": token })),
+        }],
+    });
+    let response: TempoSimulateV1Response<serde_json::Value> = provider
+        .raw_request("tempo_simulateV1".into(), (payload,))
+        .await?;
+    assert_eq!(
+        response.token_metadata,
+        BTreeMap::from([(
+            largest,
+            Tip20TokenMetadata {
+                name: "n".repeat(256),
+                symbol: "s".repeat(256),
+                currency: "c".repeat(256),
+            },
+        )])
     );
 
     Ok(())
