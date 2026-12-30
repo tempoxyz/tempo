@@ -305,6 +305,7 @@ pub open spec fn is_split<T: PoolTx>(
 }
 
 /// Takes a transaction out of its lane and subpool, and queues the ones it leaves stranded.
+#[verifier::spinoff_prover]
 pub fn take<T: PoolTx>(
     pending: &mut Subpool<T>,
     queued: &mut Subpool<T>,

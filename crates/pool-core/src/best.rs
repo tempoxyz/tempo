@@ -246,6 +246,53 @@ spec fn agrees<T: PoolTx>(
     &&& forall|l: NonceId| #[trigger] lane_agrees(model, sorted, unlocked, lanes, l)
 }
 
+/// The ready ones are those with their lane's next nonce, or without a lane.
+pub open spec fn is_ready_at(txs: Map<TxKey, PooledTx>, ready: Set<TxKey>, nonces: Map<NonceId, u64>) -> bool {
+    forall|key: TxKey| #[trigger] txs.contains_key(key) ==> (ready.contains(key) <==> match key {
+        TxKey::Lane(l, n) => nonces.contains_key(l) && nonces[l] == n,
+        TxKey::Expiring(_) => true,
+    })
+}
+
+/// What a block at this base fee starts with.
+pub open spec fn candidates(txs: Map<TxKey, PooledTx>, nonces: Map<NonceId, u64>, base_fee: u64) -> Candidates {
+    Candidates {
+        txs: txs.filter_keys(|key: TxKey| txs[key].tx.tip(base_fee) is Some),
+        nonces,
+        touched: Set::empty(),
+        base_fee,
+        last_tip: None,
+    }
+}
+
+/// These are the ones that can pay the base fee, best last.
+spec fn is_payable<T: PoolTx>(
+    sorted: Seq<Listed<T>>,
+    txs: Map<TxKey, PooledTx>,
+    ready: Set<TxKey>,
+    base_fee: u64,
+) -> bool {
+    &&& forall|i: int| 0 <= i < sorted.len() ==> {
+        let listed = #[trigger] sorted[i];
+        &&& txs.contains_key(listed.key()) && txs[listed.key()] == listed.stored@
+        &&& listed.pooled().tx.tip(base_fee) == Some(listed.tip)
+        &&& listed.id == listed.pooled().id
+        &&& listed.ready == ready.contains(listed.key())
+    }
+    &&& forall|i: int, j: int| 0 <= i < j < sorted.len() ==> is_below(#[trigger] sorted[i], #[trigger] sorted[j])
+    &&& forall|key: TxKey| #[trigger] txs.contains_key(key) && txs[key].tx.tip(base_fee) is Some ==> is_listed(sorted, key)
+}
+
+spec fn is_pooled<T: PoolTx>(ranked: Ranked<T>, txs: Map<TxKey, PooledTx>, ready: Set<TxKey>) -> bool {
+    &&& is_ranked(txs, ranked)
+    &&& ranked.ready == ready.contains(ranked.stored@.tx.key)
+}
+
+/// It is there with its rank, and can pay the base fee.
+spec fn is_at_rank<T: PoolTx>(entry: (Rank, &Ranked<T>), base_fee: u64) -> bool {
+    entry.0 == rank(entry.1.stored@, base_fee) && entry.0.0 is Some
+}
+
 /// What `unlock` does.
 spec fn with_unlocked<T: PoolTx>(
     unlocked: Unlocked<T>,
@@ -313,20 +360,10 @@ impl<T: PoolTx> IndexedBest<T> {
             is_order_of(*order, txs, ready, base_fee),
             forall|a: TxKey, b: TxKey| #[trigger] txs.contains_key(a) && #[trigger]
                 txs.contains_key(b) && txs[a].id == txs[b].id ==> a == b,
-            forall|key: TxKey| #[trigger] txs.contains_key(key) ==> (ready.contains(key)
-                <==> match key {
-                TxKey::Lane(l, n) => nonces.contains_key(l) && nonces[l] == n,
-                TxKey::Expiring(_) => true,
-            }),
+            is_ready_at(txs, ready, nonces),
         ensures
             best.wf(),
-            best@ == (Candidates {
-                txs: txs.filter_keys(|key: TxKey| txs[key].tx.tip(base_fee) is Some),
-                nonces,
-                touched: Set::empty(),
-                base_fee,
-                last_tip: None,
-            }),
+            best@ == candidates(txs, nonces, base_fee),
     {
         // From the best down, so that those that can't pay the base fee, which are last, aren't visited.
         // How many can pay is only known up front if all of them can.
@@ -390,22 +427,6 @@ impl<T: PoolTx> IndexedBest<T> {
                 }
             }
         }
-        let ghost model = Candidates {
-            txs: txs.filter_keys(|key: TxKey| txs[key].tx.tip(base_fee) is Some),
-            nonces,
-            touched: Set::empty(),
-            base_fee,
-            last_tip: None,
-        };
-        let best = IndexedBest {
-            sorted,
-            unlocked: BTreeMap::new(),
-            lanes: HashMap::default(),
-            added: HashMap::default(),
-            base_fee,
-            last_tip: None,
-            model: Ghost(model),
-        };
         proof {
             let start = entries.len() - sorted.len();
             assert forall|i: int| 0 <= i < sorted.len() implies order@.contains_key(*entries[i + start].0)
@@ -416,17 +437,204 @@ impl<T: PoolTx> IndexedBest<T> {
             ) by {
                 assert(ranks[i + start].cmp_spec(&ranks[j + start]) is Less);
             }
-            assert forall|key: TxKey| #[trigger] model.txs.contains_key(key) implies is_listed(sorted@, key) by {
+            assert forall|key: TxKey| #[trigger] txs.contains_key(key) && txs[key].tx.tip(base_fee) is Some implies is_listed(
+                sorted@,
+                key,
+            ) by {
                 let r = rank(txs[key], base_fee);
                 assert(order@.contains_key(r));
                 assert(entries.contains((&r, &order@[r])));
                 let i = entries.index_of((&r, &order@[r]));
                 assert(sorted@[i - start].key() == key);
             }
+        }
+        Self::of(sorted, base_fee, Ghost(txs), Ghost(ready), Ghost(nonces))
+    }
+
+    fn of(
+        sorted: VecDeque<Listed<T>>,
+        base_fee: u64,
+        Ghost(txs): Ghost<Map<TxKey, PooledTx>>,
+        Ghost(ready): Ghost<Set<TxKey>>,
+        Ghost(nonces): Ghost<Map<NonceId, u64>>,
+    ) -> (best: Self)
+        requires
+            keys_are_lawful(),
+            is_payable(sorted@, txs, ready, base_fee),
+            forall|a: TxKey, b: TxKey| #[trigger] txs.contains_key(a) && #[trigger]
+                txs.contains_key(b) && txs[a].id == txs[b].id ==> a == b,
+            is_ready_at(txs, ready, nonces),
+        ensures
+            best.wf(),
+            best@ == candidates(txs, nonces, base_fee),
+    {
+        let ghost model = candidates(txs, nonces, base_fee);
+        let best = IndexedBest {
+            sorted,
+            unlocked: BTreeMap::new(),
+            lanes: HashMap::default(),
+            added: HashMap::default(),
+            base_fee,
+            last_tip: None,
+            model: Ghost(model),
+        };
+        proof {
             assert(txs_agree(model, best.added@, sorted@, best.unlocked@));
             assert forall|l: NonceId| #[trigger] lane_agrees(model, sorted@, best.unlocked@, best.lanes@, l) by {}
         }
         best
+    }
+
+    /// The same for an order by the rank at another base fee.
+    pub fn sorted(
+        order: &BTreeMap<Rank, Ranked<T>>,
+        Ghost(old_base_fee): Ghost<u64>,
+        base_fee: u64,
+        Ghost(txs): Ghost<Map<TxKey, PooledTx>>,
+        Ghost(ready): Ghost<Set<TxKey>>,
+        Ghost(nonces): Ghost<Map<NonceId, u64>>,
+    ) -> (best: Self)
+        requires
+            keys_are_lawful(),
+            is_order_of(*order, txs, ready, old_base_fee),
+            forall|a: TxKey, b: TxKey| #[trigger] txs.contains_key(a) && #[trigger]
+                txs.contains_key(b) && txs[a].id == txs[b].id ==> a == b,
+            is_ready_at(txs, ready, nonces),
+        ensures
+            best.wf(),
+            best@ == candidates(txs, nonces, base_fee),
+    {
+        // References, since a walk that loads each transaction makes every load wait for the one before.
+        let mut all: Vec<&Ranked<T>> = Vec::with_capacity(order.len());
+        let mut iter = order.iter();
+        let ghost entries = iter.remaining();
+        loop
+            invariant
+                iter.obeys_prophetic_iter_laws(),
+                all.len() <= entries.len(),
+                iter.remaining() =~= entries.skip(all.len() as int),
+                forall|i: int| 0 <= i < all.len() ==> *(#[trigger] all@[i]) == *entries[i].1,
+            ensures
+                all.len() == entries.len(),
+            decreases entries.len() - all.len(),
+        {
+            let Some((_, ranked)) = iter.next() else {
+                break ;
+            };
+            assert(*entries[all.len() as int].1 == *ranked);
+            all.push(ranked);
+        }
+        proof {
+            assert forall|i: int| 0 <= i < all.len() implies is_pooled(*#[trigger] all@[i], txs, ready) && *entries[i].0 == rank(
+                all@[i].stored@,
+                old_base_fee,
+            ) by {
+                assert(order@.contains_key(*entries[i].0));
+            }
+            assert forall|i: int, j: int| 0 <= i < all.len() && 0 <= j < all.len() && (#[trigger] all@[i]).stored@.tx.key == (
+            #[trigger] all@[j]).stored@.tx.key implies i == j by {
+                assert(entries[i] == entries[j]);
+            }
+        }
+        let mut payable: Vec<(Rank, &Ranked<T>)> = Vec::with_capacity(all.len());
+        for i in 0..all.len()
+            invariant
+                forall|j: int| 0 <= j < all.len() ==> is_pooled(*#[trigger] all@[j], txs, ready),
+                forall|j: int, k: int| 0 <= j < all.len() && 0 <= k < all.len() && (#[trigger] all@[j]).stored@.tx.key == (
+                #[trigger] all@[k]).stored@.tx.key ==> j == k,
+                payable@.no_duplicates(),
+                forall|j: int| 0 <= j < payable.len() ==> is_at_rank(#[trigger] payable@[j], base_fee) && exists|k: int| 0 <= k < i
+                    && *payable@[j].1 == *#[trigger] all@[k],
+                forall|j: int| 0 <= j < i && (#[trigger] all@[j]).stored@.tx.tip(base_fee) is Some ==> payable@.contains(
+                    (rank(all@[j].stored@, base_fee), all@[j]),
+                ),
+        {
+            let tx = &all[i].stored.tx;
+            let rank = rank_of(all[i].stored.id, tx.max_fee(), tx.max_priority_fee(), base_fee);
+            if rank.0.is_some() {
+                let ghost before = payable@;
+                payable.push((rank, all[i]));
+                proof {
+                    assert forall|entry: (Rank, &Ranked<T>)| #[trigger] before.contains(entry) implies payable@.contains(entry) by {
+                        assert(payable@[before.index_of(entry)] == entry);
+                    }
+                    assert(payable@[before.len() as int] == (rank, all@[i as int]));
+                    assert forall|j: int| 0 <= j < payable.len() implies is_at_rank(#[trigger] payable@[j], base_fee) && exists|k: int|
+                        0 <= k < i + 1 && *payable@[j].1 == *#[trigger] all@[k] by {
+                        if j < before.len() {
+                            assert(payable@[j] == before[j]);
+                            let k = choose|k: int| 0 <= k < i && *before[j].1 == *#[trigger] all@[k];
+                            assert(*payable@[j].1 == *all@[k]);
+                        } else {
+                            assert(*payable@[j].1 == *all@[i as int]);
+                        }
+                    }
+                }
+            }
+        }
+        let ghost before = payable@;
+        sort_by_rank(&mut payable);
+        proof {
+            assert forall|j: int| 0 <= j < payable.len() implies is_at_rank(#[trigger] payable@[j], base_fee) && is_pooled(
+                *payable@[j].1,
+                txs,
+                ready,
+            ) by {
+                assert(payable@.contains(payable@[j]));
+                assert(before.contains(payable@[j]));
+            }
+        }
+        let mut sorted: VecDeque<Listed<T>> = VecDeque::with_capacity(payable.len());
+        for i in 0..payable.len()
+            invariant
+                sorted.len() == i,
+                forall|j: int| 0 <= j < payable.len() ==> is_at_rank(#[trigger] payable@[j], base_fee),
+                forall|j: int| 0 <= j < i ==> is_copy(#[trigger] sorted@[j], payable@[j].0, *payable@[j].1),
+        {
+            let (rank, ranked) = payable[i];
+            assert(is_at_rank(payable@[i as int], base_fee));
+            sorted.push_back(
+                Listed {
+                    tip: rank.0.unwrap(),
+                    id: u64::MAX - rank.1,
+                    stored: ranked.stored.share(),
+                    ready: ranked.ready,
+                },
+            );
+        }
+        proof {
+            assert forall|i: int, j: int| 0 <= i < j < sorted.len() implies is_below(
+                #[trigger] sorted@[i],
+                #[trigger] sorted@[j],
+            ) by {
+                let (a, b) = (payable@[i], payable@[j]);
+                assert(is_at_rank(a, base_fee) && is_at_rank(b, base_fee));
+                if a.0 == b.0 {
+                    assert(payable@.contains(a) && payable@.contains(b));
+                    assert(before.contains(a) && before.contains(b));
+                    let k = choose|k: int| 0 <= k < all.len() && *before[before.index_of(a)].1 == *#[trigger] all@[k];
+                    let m = choose|m: int| 0 <= m < all.len() && *before[before.index_of(b)].1 == *#[trigger] all@[m];
+                    assert(k == m);
+                    assert(a.1.stored@.tx.key == b.1.stored@.tx.key);
+                    assert(a == b);
+                }
+                assert(a.0.cmp_spec(&b.0) is Less);
+            }
+            assert forall|key: TxKey| #[trigger] txs.contains_key(key) && txs[key].tx.tip(base_fee) is Some implies is_listed(
+                sorted@,
+                key,
+            ) by {
+                let r = rank(txs[key], old_base_fee);
+                assert(order@.contains_key(r));
+                let i = entries.index_of((&r, &order@[r]));
+                assert(*all@[i] == order@[r]);
+                let entry = (rank(all@[i].stored@, base_fee), all@[i]);
+                assert(before.contains(entry));
+                let j = payable@.index_of(entry);
+                assert(sorted@[j].key() == key);
+            }
+        }
+        Self::of(sorted, base_fee, Ghost(txs), Ghost(ready), Ghost(nonces))
     }
 
     /// Takes the best transaction that can execute next.

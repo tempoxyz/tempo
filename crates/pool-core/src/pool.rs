@@ -2044,7 +2044,7 @@ impl<T: PoolTx> IndexedPool<T> {
             }
         }
         let lowest = match limit {
-            Limit::Authority(authority) => self.queued.lowest_of(authority, Ghost(self.base_fee)),
+            Limit::Authority(authority) => self.queued.lowest_of(authority, self.base_fee),
             Limit::Queued => self.queued.lowest(Ghost(self.base_fee)),
             Limit::Pending => None,
         };
@@ -2065,7 +2065,7 @@ impl<T: PoolTx> IndexedPool<T> {
             }
         }
         let lowest = match limit {
-            Limit::Authority(authority) => self.pending.lowest_of(authority, Ghost(self.base_fee)),
+            Limit::Authority(authority) => self.pending.lowest_of(authority, self.base_fee),
             _ => self.pending.lowest(Ghost(self.base_fee)),
         }.unwrap();
         proof {
@@ -2220,14 +2220,16 @@ impl<T: PoolTx> IndexedPool<T> {
         }
         let ghost txs = self.pending@;
         let ghost ready = self.pending.ready();
-        if base_fee == self.base_fee {
+        if base_fee == self.base_fee || self.pending.ranks_same(Ghost(self.base_fee), base_fee) {
             proof {
                 self.pending.lemma_order(base_fee);
             }
             IndexedBest::new(&self.pending.order, base_fee, Ghost(txs), Ghost(ready), Ghost(self@.nonces))
         } else {
-            let order = self.pending.at(Ghost(self.base_fee), base_fee);
-            IndexedBest::new(&order, base_fee, Ghost(txs), Ghost(ready), Ghost(self@.nonces))
+            proof {
+                self.pending.lemma_order(self.base_fee);
+            }
+            IndexedBest::sorted(&self.pending.order, Ghost(self.base_fee), base_fee, Ghost(txs), Ghost(ready), Ghost(self@.nonces))
         }
     }
 

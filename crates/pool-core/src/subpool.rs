@@ -109,8 +109,18 @@ pub open spec fn is_entry<T: PoolTx>(
     &&& ranked.ready == ready.contains(ranked.stored@.tx.key)
 }
 
-pub open spec fn listed_in<T: PoolTx>(order: Map<Rank, Ranked<T>>) -> Map<Rank, Listed> {
-    order.map_values(|ranked: Ranked<T>| ranked.stored@.tx.authorities)
+/// The index lists exactly the transactions in this order.
+pub open spec fn is_index_of<T: PoolTx>(
+    listed: Map<Fees, Listed>,
+    order: Map<Rank, Ranked<T>>,
+    base_fee: u64,
+) -> bool {
+    &&& forall|r: Rank| #[trigger] order.contains_key(r) ==> {
+        let tx = order[r].stored@;
+        r == rank(tx, base_fee) && listed.contains_key(fees(tx)) && listed[fees(tx)] == tx.tx.authorities
+    }
+    &&& forall|one: Fees| #[trigger] listed.contains_key(one) ==> order.contains_key(rank_at(one, base_fee))
+        && fees(order[rank_at(one, base_fee)].stored@) == one
 }
 
 pub open spec fn named_by(
@@ -149,7 +159,7 @@ impl<T: PoolTx> Subpool<T> {
     pub closed spec fn wf(self, base_fee: u64) -> bool {
         &&& self.is_ordered(base_fee)
         &&& self.authorities.wf()
-        &&& self.authorities@ == listed_in(self.order@)
+        &&& is_index_of(self.authorities@, self.order@, base_fee)
     }
 
     /// All but the index of the authorities.
@@ -183,7 +193,6 @@ impl<T: PoolTx> Subpool<T> {
             txs: Ghost(Map::empty()),
             ready: Ghost(Set::empty()),
         };
-        assert(listed_in(subpool.order@) =~= Map::empty());
         subpool
     }
 
@@ -292,22 +301,20 @@ impl<T: PoolTx> Subpool<T> {
             },
             forall|a: Address| #[trigger] stored@.tx.names(a) ==> named_by(final(self)@, a).len() <= most,
     {
-        let tx = &stored.tx;
-        let rank = rank_of(stored.id, tx.max_fee(), tx.max_priority_fee(), base_fee);
         let ranked = Ranked {
             stored: stored.share(),
             ready,
         };
-        self.put(rank, ranked, tx.size(), Ghost(base_fee))
+        self.put(Fees::new(stored), ranked, stored.tx.size(), base_fee)
     }
 
-    fn put(&mut self, rank: Rank, ranked: Ranked<T>, size: u64, Ghost(base_fee): Ghost<u64>) -> (most: usize)
+    fn put(&mut self, fees: Fees, ranked: Ranked<T>, size: u64, base_fee: u64) -> (most: usize)
         requires
             old(self).wf(base_fee),
             !old(self)@.contains_key(ranked.stored@.tx.key),
             forall|other: TxKey| #[trigger] old(self)@.contains_key(other)
                 ==> old(self)@[other].id != ranked.stored.id,
-            rank == self::rank(ranked.stored@, base_fee),
+            fees == crate::authorities::fees(ranked.stored@),
             size == ranked.stored@.tx.size,
         ensures
             final(self).wf(base_fee),
@@ -320,13 +327,11 @@ impl<T: PoolTx> Subpool<T> {
             forall|a: Address| #[trigger] ranked.stored@.tx.names(a) ==> named_by(final(self)@, a).len() <= most,
     {
         let ghost authorities = ranked.stored@.tx.authorities@;
-        let ghost order = self.order@;
         proof {
             self.lemma_unused(ranked, base_fee);
         }
-        let most = self.authorities.insert(rank, ranked.stored.tx.authorities());
-        self.link(rank, ranked, size, Ghost(base_fee));
-        assert(listed_in(self.order@) =~= listed_in(order).insert(rank, ranked.stored@.tx.authorities));
+        let most = self.authorities.insert(fees, ranked.stored.tx.authorities(), base_fee);
+        self.link(fees.rank(base_fee), ranked, size, Ghost(base_fee));
         proof {
             assert forall|a: Address| authorities.contains(Some(a)) implies #[trigger] named_by(self@, a).len() <= most by {
                 self.lemma_named(a, base_fee);
@@ -395,22 +400,20 @@ impl<T: PoolTx> Subpool<T> {
             final(self)@ == old(self)@.remove(stored@.tx.key),
             final(self).ready() == old(self).ready().remove(stored@.tx.key),
     {
-        let tx = &stored.tx;
-        let rank = rank_of(stored.id, tx.max_fee(), tx.max_priority_fee(), base_fee);
-        self.pull(rank, tx.size(), Ghost(stored@.tx.key), Ghost(base_fee));
+        self.pull(Fees::new(stored), stored.tx.size(), Ghost(stored@.tx.key), base_fee);
     }
 
     fn pull(
         &mut self,
-        rank: Rank,
+        fees: Fees,
         size: u64,
         Ghost(key): Ghost<TxKey>,
-        Ghost(base_fee): Ghost<u64>,
+        base_fee: u64,
     ) -> (ranked: Ranked<T>)
         requires
             old(self).wf(base_fee),
             old(self)@.contains_key(key),
-            rank == self::rank(old(self)@[key], base_fee),
+            fees == crate::authorities::fees(old(self)@[key]),
             size == old(self)@[key].tx.size,
         ensures
             final(self).wf(base_fee),
@@ -419,10 +422,8 @@ impl<T: PoolTx> Subpool<T> {
             ranked.stored@.tx.key == key,
             is_ranked(old(self)@, ranked),
     {
-        let ghost order = self.order@;
-        let ranked = self.unlink(rank, size, Ghost(key), Ghost(base_fee));
-        self.authorities.remove(rank, ranked.stored.tx.authorities());
-        assert(listed_in(self.order@) =~= listed_in(order).remove(rank));
+        let ranked = self.unlink(fees.rank(base_fee), size, Ghost(key), Ghost(base_fee));
+        self.authorities.remove(fees, ranked.stored.tx.authorities());
         ranked
     }
 
@@ -522,11 +523,9 @@ impl<T: PoolTx> Subpool<T> {
     {
         let tx = &stored.tx;
         let rank = rank_of(stored.id, tx.max_fee(), tx.max_priority_fee(), base_fee);
-        let ghost order = self.order@;
         if let Some(ranked) = self.order.get_mut(&rank) {
             ranked.ready = ready;
         }
-        assert(listed_in(self.order@) =~= listed_in(order));
         self.ready = Ghost(
             if ready {
                 self.ready@.insert(stored@.tx.key)
@@ -536,136 +535,56 @@ impl<T: PoolTx> Subpool<T> {
         );
     }
 
-    /// The same transactions, ranked at another base fee.
-    pub fn at(&self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64) -> (order: BTreeMap<Rank, Ranked<T>>)
+    /// Whether all transactions rank the same at another base fee. They do if none of them has its
+    /// tip cut by either base fee.
+    pub fn ranks_same(&self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64) -> (same: bool)
         requires
             self.wf(old_base_fee),
-            forall|a: TxKey, b: TxKey| #[trigger] self@.contains_key(a) && #[trigger]
-                self@.contains_key(b) && self@[a].id == self@[b].id ==> a == b,
         ensures
-            is_order_of(order, self@, self.ready(), base_fee),
+            same ==> self.wf(base_fee),
     {
-        // Loads all transactions before it builds the tree, so that the loads don't wait for each other.
-        let mut all: Vec<(Rank, Ranked<T>)> = Vec::with_capacity(self.order.len());
         let mut iter = self.order.iter();
         let ghost entries = iter.remaining();
-        loop
-            invariant
-                iter.obeys_prophetic_iter_laws(),
-                all.len() <= entries.len(),
-                iter.remaining() =~= entries.skip(all.len() as int),
-                forall|i: int| 0 <= i < all.len() ==> (#[trigger] all@[i]).1 == *entries[i].1 && all@[i].0 == rank(
-                    entries[i].1.stored@,
-                    base_fee,
-                ),
-            ensures
-                all.len() == entries.len(),
-            decreases entries.len() - all.len(),
-        {
-            let Some((_, ranked)) = iter.next() else {
-                break ;
-            };
-            let tx = &ranked.stored.tx;
-            let rank = rank_of(ranked.stored.id, tx.max_fee(), tx.max_priority_fee(), base_fee);
-            all.push((rank, Ranked { stored: ranked.stored.share(), ready: ranked.ready }));
-        }
-        let mut order: BTreeMap<Rank, Ranked<T>> = BTreeMap::new();
-        let mut iter = all.into_iter();
-        let ghost items = iter.remaining();
         let ghost mut done: int = 0;
         loop
             invariant
-                self.wf(old_base_fee),
-                forall|a: TxKey, b: TxKey| #[trigger] self@.contains_key(a) && #[trigger]
-                    self@.contains_key(b) && self@[a].id == self@[b].id ==> a == b,
                 iter.obeys_prophetic_iter_laws(),
                 0 <= done <= entries.len(),
-                iter.remaining() =~= items.skip(done),
-                items.len() == entries.len(),
-                forall|i: int| 0 <= i < items.len() ==> (#[trigger] items[i]).1 == *entries[i].1 && items[i].0 == rank(
-                    entries[i].1.stored@,
-                    base_fee,
-                ),
-                entries.len() == self.order@.len(),
-                entries.no_duplicates(),
-                are_entries(self.order@, entries),
-                forall|r: Rank| #[trigger] self.order@.contains_key(r) ==> entries.contains(
-                    (&r, &self.order@[r]),
-                ),
-                btree_map_inv(&order),
-                order@.len() == done,
-                forall|i: int| 0 <= i < done ==> {
-                    let rank = rank(self@[(#[trigger] entries[i]).1.stored@.tx.key], base_fee);
-                    order@.contains_key(rank) && order@[rank] == *entries[i].1
-                },
-                forall|r: Rank| #[trigger] order@.contains_key(r) ==> exists|i: int| 0 <= i < done
-                    && #[trigger] rank(self@[entries[i].1.stored@.tx.key], base_fee) == r,
+                iter.remaining() =~= entries.skip(done),
+                forall|i: int| 0 <= i < done ==> *(#[trigger] entries[i]).0 == rank(entries[i].1.stored@, base_fee),
             ensures
                 done == entries.len(),
             decreases entries.len() - done,
         {
-            match iter.next() {
-                Some((new_rank, ranked)) => {
-                    proof {
-                        assert(items[done] == (new_rank, ranked));
-                        assert(self.order@.contains_key(*entries[done].0));
-                        assert(new_rank == rank(self@[ranked.stored@.tx.key], base_fee));
-                        assert(!order@.contains_key(new_rank)) by {
-                            if order@.contains_key(new_rank) {
-                                let i = choose|i: int| 0 <= i < done && #[trigger] rank(
-                                    self@[entries[i].1.stored@.tx.key],
-                                    base_fee,
-                                ) == new_rank;
-                                assert(self.order@.contains_key(*entries[i].0));
-                                assert(self@[entries[i].1.stored@.tx.key].id == self@[ranked.stored@.tx.key].id);
-                                assert(entries[i] == entries[done]);
-                            }
-                        }
-                    }
-                    let ghost before = order@;
-                    order.insert(new_rank, ranked);
-                    proof {
-                        done = done + 1;
-                        assert forall|r: Rank| #[trigger] order@.contains_key(r) implies exists|i: int| 0 <= i
-                            < done && #[trigger] rank(self@[entries[i].1.stored@.tx.key], base_fee) == r by {
-                            if before.contains_key(r) {
-                                let i = choose|i: int| 0 <= i < done - 1 && #[trigger] rank(
-                                    self@[entries[i].1.stored@.tx.key],
-                                    base_fee,
-                                ) == r;
-                                assert(rank(self@[entries[i].1.stored@.tx.key], base_fee) == r);
-                            } else {
-                                assert(rank(self@[entries[done - 1].1.stored@.tx.key], base_fee) == r);
-                            }
-                        }
-                    }
-                },
-                None => {
-                    break ;
-                },
+            let Some((old, ranked)) = iter.next() else {
+                break ;
+            };
+            assert(entries[done] == (old, ranked));
+            let tx = &ranked.stored.tx;
+            let new = rank_of(ranked.stored.id, tx.max_fee(), tx.max_priority_fee(), base_fee);
+            if new.0 != old.0 || new.1 != old.1 {
+                return false;
+            }
+            proof {
+                done = done + 1;
             }
         }
         proof {
+            assert forall|r: Rank| #[trigger] self.order@.contains_key(r) implies r == rank(
+                self.order@[r].stored@,
+                base_fee,
+            ) by {
+                let i = entries.index_of((&r, &self.order@[r]));
+                assert(*entries[i].0 == r);
+            }
             assert forall|key: TxKey| #[trigger] self@.contains_key(key) implies {
                 let rank = rank(self@[key], base_fee);
-                order@.contains_key(rank) && order@[rank].stored@.tx.key == key
+                self.order@.contains_key(rank) && self.order@[rank].stored@.tx.key == key
             } by {
-                let r = rank(self@[key], old_base_fee);
-                assert(self.order@.contains_key(r));
-                let i = entries.index_of((&r, &self.order@[r]));
-                assert(entries[i].1.stored@.tx.key == key);
-            }
-            assert forall|r: Rank| #[trigger] order@.contains_key(r) implies {
-                let ranked = order@[r];
-                &&& is_ranked(self@, ranked)
-                &&& r == rank(ranked.stored@, base_fee)
-                &&& ranked.ready == self.ready().contains(ranked.stored@.tx.key)
-            } by {
-                let i = choose|i: int| 0 <= i < done && #[trigger] rank(self@[entries[i].1.stored@.tx.key], base_fee) == r;
-                assert(self.order@.contains_key(*entries[i].0));
+                assert(self.order@.contains_key(rank(self@[key], old_base_fee)));
             }
         }
-        order
+        true
     }
 
     pub fn set_base_fee(&mut self, Ghost(old_base_fee): Ghost<u64>, base_fee: u64)
@@ -678,65 +597,47 @@ impl<T: PoolTx> Subpool<T> {
             final(self)@ == old(self)@,
             final(self).ready() == old(self).ready(),
     {
-        self.order = self.at(Ghost(old_base_fee), base_fee);
-        self.authorities.clear();
-        let mut iter = self.order.iter();
-        let ghost entries = iter.remaining();
-        let ghost mut done: int = 0;
-        let ghost listed = listed_in(self.order@);
-        loop
+        if self.ranks_same(Ghost(old_base_fee), base_fee) {
+            return ;
+        }
+        let ghost order = self.order;
+        let mut all = drain(&mut self.order);
+        let ghost items = all@;
+        let count = all.len();
+        for i in 0..count
             invariant
-                self.authorities.wf(),
-                iter.obeys_prophetic_iter_laws(),
-                0 <= done <= entries.len(),
-                iter.remaining() =~= entries.skip(done),
-                entries.no_duplicates(),
-                listed == listed_in(self.order@),
-                forall|i: int| 0 <= i < entries.len() ==> #[trigger] self.order@.contains_key(*entries[i].0)
-                    && self.order@[*entries[i].0] == *entries[i].1,
-                forall|r: Rank| #[trigger] self.order@.contains_key(r) ==> entries.contains(
-                    (&r, &self.order@[r]),
-                ),
-                forall|i: int| 0 <= i < done ==> self.authorities@.contains_key(*(#[trigger] entries[i]).0),
-                forall|r: Rank| #[trigger] self.authorities@.contains_key(r) ==> listed.contains_key(r) && self.authorities@[r]
-                    == listed[r] && exists|i: int| 0 <= i < done && *(#[trigger] entries[i]).0 == r,
-            ensures
-                done == entries.len(),
-            decreases entries.len() - done,
+                all.len() == count,
+                count == items.len(),
+                forall|j: int| 0 <= j < all.len() ==> (#[trigger] all@[j]).1 == items[j].1,
+                forall|j: int| 0 <= j < i ==> (#[trigger] all@[j]).0 == rank(items[j].1.stored@, base_fee),
         {
-            let Some((rank, ranked)) = iter.next() else {
-                break ;
-            };
-            let ghost before = self.authorities@;
-            proof {
-                assert(entries[done] == (rank, ranked));
-                assert(self.order@.contains_key(*entries[done].0));
-                if before.contains_key(*rank) {
-                    let i = choose|i: int| 0 <= i < done && *(#[trigger] entries[i]).0 == *rank;
-                    assert(self.order@.contains_key(*entries[i].0));
-                    assert(entries[i] == entries[done]);
-                }
-            }
-            self.authorities.insert(*rank, ranked.stored.tx.authorities());
-            proof {
-                done = done + 1;
-                assert(*entries[done - 1].0 == *rank);
-                assert forall|r: Rank| #[trigger] self.authorities@.contains_key(r) implies exists|i: int| 0 <= i < done
-                    && *(#[trigger] entries[i]).0 == r by {
-                    if r != *rank {
-                        assert(before.contains_key(r));
-                        let i = choose|i: int| 0 <= i < done - 1 && *(#[trigger] entries[i]).0 == r;
-                        assert(*entries[i].0 == r);
-                    }
-                }
-            }
+            all[i].0 = Fees::new(&all[i].1.stored).rank(base_fee);
         }
         proof {
-            assert forall|r: Rank| #[trigger] listed.contains_key(r) implies self.authorities@.contains_key(r) by {
-                let i = entries.index_of((&r, &self.order@[r]));
-                assert(*entries[i].0 == r);
+            assert forall|i: int, j: int| 0 <= i < all.len() && 0 <= j < all.len() && (#[trigger] all@[i]).0 == (
+            #[trigger] all@[j]).0 implies all@[i].1 == all@[j].1 by {
+                assert(order@.contains_key(items[i].0) && order@.contains_key(items[j].0));
             }
-            assert(self.authorities@ =~= listed);
+        }
+        let ghost ranked = all@;
+        self.order = collect(all);
+        proof {
+            assert forall|r: Rank| #[trigger] order@.contains_key(r) implies {
+                let now = rank(order@[r].stored@, base_fee);
+                self.order@.contains_key(now) && self.order@[now] == order@[r]
+            } by {
+                let i = items.index_of((r, order@[r]));
+                assert(ranked[i].1 == items[i].1);
+            }
+            assert forall|r: Rank| #[trigger] self.order@.contains_key(r) implies {
+                let was = rank(self.order@[r].stored@, old_base_fee);
+                order@.contains_key(was) && order@[was] == self.order@[r] && r == rank(self.order@[r].stored@, base_fee)
+            } by {
+                let i = ranked.index_of((r, self.order@[r]));
+                assert(ranked[i].1 == items[i].1);
+                assert(order@.contains_key(items[i].0));
+            }
+            lemma_reordered(order, self.order, self.authorities@, self@, self.ready(), old_base_fee, base_fee);
         }
     }
 
@@ -786,7 +687,7 @@ impl<T: PoolTx> Subpool<T> {
     }
 
     /// Of those that name the authority, the one that ranks below all others.
-    pub fn lowest_of(&self, authority: &Address, Ghost(base_fee): Ghost<u64>) -> (lowest: Option<&Stored<T>>)
+    pub fn lowest_of(&self, authority: &Address, base_fee: u64) -> (lowest: Option<&Stored<T>>)
         requires
             self.wf(base_fee),
         ensures
@@ -798,64 +699,269 @@ impl<T: PoolTx> Subpool<T> {
         proof {
             self.lemma_named(*authority, base_fee);
         }
-        let rank = self.authorities.lowest(authority)?;
-        let ghost ranks = ranks_of(self.authorities@, *authority);
-        assert(ranks.contains(rank));
-        let lowest = &self.order.get(&rank).unwrap().stored;
+        let fees = self.authorities.lowest(authority, base_fee)?;
+        let ghost listed = listed_by(self.authorities@, *authority);
+        assert(listed.contains(fees));
+        let lowest = &self.order.get(&fees.rank(base_fee)).unwrap().stored;
         proof {
+            assert(self.order@.contains_key(rank_at(fees, base_fee)));
+            assert(self@.contains_key(lowest@.tx.key) && self@[lowest@.tx.key] == lowest@);
             assert forall|other: TxKey| #[trigger] named_by(self@, *authority).contains(other) && other
                 != lowest@.tx.key implies lowest@.ranks_below(self@[other], base_fee) by {
-                let r = self::rank(self@[other], base_fee);
-                assert(ranks.contains(r));
-                assert(rank.cmp_spec(&r) is Less);
+                assert(listed.contains(crate::authorities::fees(self@[other])));
+                let r = rank_at(crate::authorities::fees(self@[other]), base_fee);
+                assert(self.order@.contains_key(r) && self.order@[r].stored@.tx.key == other);
+                assert(r != rank_at(fees, base_fee));
             }
         }
         Some(lowest)
     }
 
-    /// Each transaction naming the authority has one rank there.
+    /// Each transaction naming the authority is there once.
     proof fn lemma_named(self, authority: Address, base_fee: u64)
         requires
             self.wf(base_fee),
         ensures
-            ranks_of(self.authorities@, authority).len() == named_by(self@, authority).len(),
-            forall|key: TxKey| #[trigger] named_by(self@, authority).contains(key) ==> ranks_of(
+            listed_by(self.authorities@, authority).len() == named_by(self@, authority).len(),
+            forall|key: TxKey| #[trigger] named_by(self@, authority).contains(key) ==> listed_by(
                 self.authorities@,
                 authority,
-            ).contains(rank(self@[key], base_fee)),
-            forall|r: Rank| #[trigger] ranks_of(self.authorities@, authority).contains(r) ==> named_by(self@, authority).contains(
-                self.order@[r].stored@.tx.key,
-            ),
+            ).contains(fees(self@[key])),
+            forall|one: Fees| #[trigger] listed_by(self.authorities@, authority).contains(one) ==> named_by(
+                self@,
+                authority,
+            ).contains(self.order@[rank_at(one, base_fee)].stored@.tx.key),
     {
-        let ranks = ranks_of(self.authorities@, authority);
+        let listed = listed_by(self.authorities@, authority);
         let keys = named_by(self@, authority);
-        let key_at = |r: Rank| self.order@[r].stored@.tx.key;
-        assert forall|r: Rank| #[trigger] self.order@.contains_key(r) implies self.order@[r].stored@.tx.names(authority)
-            == listed_in(self.order@)[r]@.contains(Some(authority)) by {}
-        assert forall|r: Rank| #[trigger] ranks.contains(r) implies keys.contains(key_at(r)) && rank(
-            self@[key_at(r)],
-            base_fee,
-        ) == r by {
-            assert(self.order@.contains_key(r));
+        let key_at = |one: Fees| self.order@[rank_at(one, base_fee)].stored@.tx.key;
+        assert forall|one: Fees| #[trigger] listed.contains(one) implies keys.contains(key_at(one)) && fees(
+            self@[key_at(one)],
+        ) == one by {
+            assert(self.order@.contains_key(rank_at(one, base_fee)));
         }
-        assert forall|key: TxKey| #[trigger] keys.contains(key) implies ranks.contains(rank(self@[key], base_fee)) && key_at(
-            rank(self@[key], base_fee),
+        assert forall|key: TxKey| #[trigger] keys.contains(key) implies listed.contains(fees(self@[key])) && key_at(
+            fees(self@[key]),
         ) == key by {
             assert(self@.contains_key(key));
             assert(self.order@.contains_key(rank(self@[key], base_fee)));
         }
-        assert(ranks.map(key_at) =~= keys) by {
-            assert forall|key: TxKey| #[trigger] keys.contains(key) implies ranks.map(key_at).contains(key) by {
-                let r = rank(self@[key], base_fee);
-                assert(ranks.contains(r) && key_at(r) == key);
+        assert(listed.map(key_at) =~= keys) by {
+            assert forall|key: TxKey| #[trigger] keys.contains(key) implies listed.map(key_at).contains(key) by {
+                let one = fees(self@[key]);
+                assert(listed.contains(one) && key_at(one) == key);
             }
         }
-        assert(ranks.injective_on(key_at)) by {
-            assert forall|a: Rank, b: Rank| ranks.contains(a) && ranks.contains(b) && #[trigger] key_at(a)
+        assert(listed.injective_on(key_at)) by {
+            assert forall|a: Fees, b: Fees| listed.contains(a) && listed.contains(b) && #[trigger] key_at(a)
                 == #[trigger] key_at(b) implies a == b by {}
         }
-        vstd::set_lib::lemma_map_size(ranks, keys, key_at);
+        vstd::set_lib::lemma_map_size(listed, keys, key_at);
     }
+}
+
+spec fn are_items<T: PoolTx>(order: Map<Rank, Ranked<T>>, items: Seq<(Rank, Ranked<T>)>) -> bool {
+    forall|i: int| 0 <= i < items.len() ==> #[trigger] order.contains_key(items[i].0) && order[items[i].0] == items[i].1
+}
+
+pub fn sort_by_rank<Entry>(all: &mut Vec<(Rank, Entry)>)
+    ensures
+        forall|entry: (Rank, Entry)|
+            #![trigger final(all)@.contains(entry)]
+            #![trigger old(all)@.contains(entry)]
+            final(all)@.contains(entry) <==> old(all)@.contains(entry),
+        old(all)@.no_duplicates() ==> final(all)@.no_duplicates(),
+        forall|i: int, j: int| 0 <= i < j < final(all).len() ==> !((#[trigger] final(all)@[i]).0.cmp_spec(
+            &(#[trigger] final(all)@[j]).0,
+        ) is Greater),
+{
+    let ghost before = all@;
+    let by = |entry: &(Rank, Entry)| -> (rank: Rank)
+        ensures
+            rank == entry.0,
+        { entry.0 };
+    let ghost key = by;
+    all.sort_unstable_by_key(by);
+    proof {
+        before.to_multiset_ensures();
+        all@.to_multiset_ensures();
+        assert forall|entry: (Rank, Entry)|
+            #![trigger all@.contains(entry)]
+            #![trigger before.contains(entry)]
+            all@.contains(entry) <==> before.contains(entry) by {
+            assert(all@.contains(entry) <==> all@.to_multiset().count(entry) > 0);
+            assert(before.contains(entry) <==> before.to_multiset().count(entry) > 0);
+        }
+        assert forall|i: int, j: int| 0 <= i < j < all.len() implies !((#[trigger] all@[i]).0.cmp_spec(
+            &(#[trigger] all@[j]).0,
+        ) is Greater) by {
+            assert(call_ensures(key, (&all@[i],), all@[i].0) && call_ensures(key, (&all@[j],), all@[j].0));
+        }
+        if before.no_duplicates() {
+            before.lemma_multiset_has_no_duplicates();
+            all@.lemma_multiset_has_no_duplicates_conv();
+        }
+    }
+}
+
+/// Takes all entries out. Loads each transaction, so that later loads don't wait for each other.
+fn drain<T: PoolTx>(order: &mut BTreeMap<Rank, Ranked<T>>) -> (all: Vec<(Rank, Ranked<T>)>)
+    requires
+        btree_map_inv(old(order)),
+    ensures
+        are_items(old(order)@, all@),
+        forall|r: Rank| #[trigger] old(order)@.contains_key(r) ==> all@.contains((r, old(order)@[r])),
+{
+    let ghost whole = order@;
+    let mut all: Vec<(Rank, Ranked<T>)> = Vec::with_capacity(order.len());
+    loop
+        invariant
+            btree_map_inv(order),
+            forall|r: Rank| #[trigger] order@.contains_key(r) ==> whole.contains_key(r) && order@[r] == whole[r],
+            forall|r: Rank| #[trigger] whole.contains_key(r) ==> order@.contains_key(r) || all@.contains((r, whole[r])),
+            are_items(whole, all@),
+        ensures
+            forall|r: Rank| #[trigger] whole.contains_key(r) ==> all@.contains((r, whole[r])),
+        decreases order@.len(),
+    {
+        let ghost before = all@;
+        let Some(ranked) = pop_first(order) else {
+            break ;
+        };
+        all.push(ranked);
+        proof {
+            assert forall|item: (Rank, Ranked<T>)| #[trigger] before.contains(item) || item == ranked implies all@.contains(item) by {
+                if before.contains(item) {
+                    assert(all@[before.index_of(item)] == item);
+                } else {
+                    assert(all@[before.len() as int] == item);
+                }
+            }
+            assert(all@[before.len() as int] == ranked);
+        }
+    }
+    all
+}
+
+/// The same transactions, each at its rank at another base fee.
+proof fn lemma_reordered<T: PoolTx>(
+    before: BTreeMap<Rank, Ranked<T>>,
+    after: BTreeMap<Rank, Ranked<T>>,
+    listed: Map<Fees, Listed>,
+    txs: Map<TxKey, PooledTx>,
+    ready: Set<TxKey>,
+    old_base_fee: u64,
+    base_fee: u64,
+)
+    requires
+        is_order_of(before, txs, ready, old_base_fee),
+        is_index_of(listed, before@, old_base_fee),
+        btree_map_inv(&after),
+        forall|r: Rank| #[trigger] before@.contains_key(r) ==> {
+            let now = rank(before@[r].stored@, base_fee);
+            after@.contains_key(now) && after@[now] == before@[r]
+        },
+        forall|r: Rank| #[trigger] after@.contains_key(r) ==> {
+            let was = rank(after@[r].stored@, old_base_fee);
+            before@.contains_key(was) && before@[was] == after@[r] && r == rank(after@[r].stored@, base_fee)
+        },
+    ensures
+        is_order_of(after, txs, ready, base_fee),
+        is_index_of(listed, after@, base_fee),
+{
+    let at = |key: TxKey| rank(txs[key], base_fee);
+    assert forall|key: TxKey| #[trigger] txs.contains_key(key) implies after@.contains_key(at(key)) && after@[at(
+        key,
+    )].stored@.tx.key == key by {
+        assert(before@.contains_key(rank(txs[key], old_base_fee)));
+    }
+    assert(txs.dom().map(at) =~= after@.dom()) by {
+        assert forall|r: Rank| #[trigger] after@.contains_key(r) implies txs.dom().map(at).contains(r) by {
+            let key = after@[r].stored@.tx.key;
+            assert(before@.contains_key(rank(after@[r].stored@, old_base_fee)));
+            assert(txs.dom().contains(key) && at(key) == r);
+        }
+    }
+    assert(txs.dom().injective_on(at)) by {
+        assert forall|a: TxKey, b: TxKey| txs.dom().contains(a) && txs.dom().contains(b) && #[trigger] at(a)
+            == #[trigger] at(b) implies a == b by {
+            assert(txs.contains_key(a) && txs.contains_key(b));
+        }
+    }
+    vstd::set_lib::lemma_map_size(txs.dom(), after@.dom(), at);
+    assert forall|one: Fees| #[trigger] listed.contains_key(one) implies {
+        let r = rank_at(one, base_fee);
+        after@.contains_key(r) && fees(after@[r].stored@) == one
+    } by {
+        assert(before@.contains_key(rank_at(one, old_base_fee)));
+    }
+    assert forall|r: Rank| #[trigger] after@.contains_key(r) implies is_entry(
+        after@[r],
+        txs,
+        ready,
+        r,
+        base_fee,
+    ) by {
+        assert(before@.contains_key(rank(after@[r].stored@, old_base_fee)));
+    }
+}
+
+/// The tree with these entries.
+fn collect<T: PoolTx>(mut all: Vec<(Rank, Ranked<T>)>) -> (order: BTreeMap<Rank, Ranked<T>>)
+    requires
+        forall|i: int, j: int| 0 <= i < all.len() && 0 <= j < all.len() && (#[trigger] all@[i]).0 == (#[trigger] all@[j]).0
+            ==> all@[i].1 == all@[j].1,
+    ensures
+        btree_map_inv(&order),
+        forall|i: int| 0 <= i < all.len() ==> order@.contains_key((#[trigger] all@[i]).0) && order@[all@[i].0] == all@[i].1,
+        forall|r: Rank| #[trigger] order@.contains_key(r) ==> all@.contains((r, order@[r])),
+{
+    let ghost before = all@;
+    // In this order, the tree is much cheaper to build.
+    sort_by_rank(&mut all);
+    let ghost sorted = all@;
+    proof {
+        assert forall|i: int, j: int| 0 <= i < sorted.len() && 0 <= j < sorted.len() && (#[trigger] sorted[i]).0 == (
+        #[trigger] sorted[j]).0 implies sorted[i].1 == sorted[j].1 by {
+            assert(sorted.contains(sorted[i]) && sorted.contains(sorted[j]));
+            assert(before.contains(sorted[i]) && before.contains(sorted[j]));
+        }
+    }
+    let mut order = BTreeMap::new();
+    let mut iter = all.into_iter();
+    let ghost entries = iter.remaining();
+    let ghost mut done: int = 0;
+    loop
+        invariant
+            iter.obeys_prophetic_iter_laws(),
+            0 <= done <= sorted.len(),
+            entries == sorted,
+            iter.remaining() =~= entries.skip(done),
+            btree_map_inv(&order),
+            forall|i: int, j: int| 0 <= i < sorted.len() && 0 <= j < sorted.len() && (#[trigger] sorted[i]).0 == (
+            #[trigger] sorted[j]).0 ==> sorted[i].1 == sorted[j].1,
+            forall|i: int| 0 <= i < done ==> order@.contains_key((#[trigger] sorted[i]).0) && order@[sorted[i].0] == sorted[i].1,
+            forall|r: Rank| #[trigger] order@.contains_key(r) ==> sorted.contains((r, order@[r])),
+        ensures
+            done == sorted.len(),
+        decreases sorted.len() - done,
+    {
+        let Some((rank, ranked)) = iter.next() else {
+            break ;
+        };
+        assert(sorted[done] == (rank, ranked));
+        order.insert(rank, ranked);
+        proof {
+            done = done + 1;
+        }
+    }
+    proof {
+        assert forall|i: int| 0 <= i < before.len() implies order@.contains_key((#[trigger] before[i]).0) && order@[before[i].0]
+            == before[i].1 by {
+            assert(sorted.contains(before[i]));
+        }
+    }
+    order
 }
 
 /// These transactions of the lane include this one.
@@ -914,106 +1020,107 @@ pub open spec fn is_shifted<T: PoolTx>(
     }
 }
 
-/// Moves the ranks of the lane's transactions from start on.
+/// Moves the lane's transactions from start on.
 fn move_authorities<T: PoolTx>(
     from: &mut AuthorityIndex,
     to: &mut AuthorityIndex,
     txs: &Vec<LaneTx<T>>,
     start: usize,
-    ranks: &Vec<Rank>,
+    all: &Vec<Fees>,
+    base_fee: u64,
 )
     requires
         old(from).wf(),
         old(to).wf(),
-        start + ranks.len() <= txs.len(),
-        ranks@.no_duplicates(),
-        forall|j: int| 0 <= j < ranks.len() ==> {
-            &&& old(from)@.contains_key(#[trigger] ranks@[j])
-            &&& old(from)@[ranks@[j]] == txs@[start + j].stored@.tx.authorities
-            &&& !old(to)@.contains_key(ranks@[j])
+        start + all.len() <= txs.len(),
+        all@.no_duplicates(),
+        forall|j: int| 0 <= j < all.len() ==> {
+            &&& old(from)@.contains_key(#[trigger] all@[j])
+            &&& old(from)@[all@[j]] == txs@[start + j].stored@.tx.authorities
+            &&& !old(to)@.contains_key(all@[j])
         },
     ensures
         final(from).wf(),
         final(to).wf(),
-        final(from)@ == old(from)@.remove_keys(ranks@.to_set()),
-        final(to)@ == old(to)@.union_prefer_right(old(from)@.restrict(ranks@.to_set())),
+        final(from)@ == old(from)@.remove_keys(all@.to_set()),
+        final(to)@ == old(to)@.union_prefer_right(old(from)@.restrict(all@.to_set())),
 {
     let mut i = 0;
     proof {
-        assert(ranks@.take(0).to_set() =~= Set::empty());
+        assert(all@.take(0).to_set() =~= Set::empty());
         assert(from@.remove_keys(Set::empty()) =~= from@);
         assert(to@.union_prefer_right(from@.restrict(Set::empty())) =~= to@);
     }
-    while i < ranks.len()
+    while i < all.len()
         invariant
-            i <= ranks.len(),
+            i <= all.len(),
             from.wf(),
             to.wf(),
-            start + ranks.len() <= txs.len(),
-            ranks@.no_duplicates(),
-            forall|j: int| 0 <= j < ranks.len() ==> {
-                &&& old(from)@.contains_key(#[trigger] ranks@[j])
-                &&& old(from)@[ranks@[j]] == txs@[start + j].stored@.tx.authorities
-                &&& !old(to)@.contains_key(ranks@[j])
+            start + all.len() <= txs.len(),
+            all@.no_duplicates(),
+            forall|j: int| 0 <= j < all.len() ==> {
+                &&& old(from)@.contains_key(#[trigger] all@[j])
+                &&& old(from)@[all@[j]] == txs@[start + j].stored@.tx.authorities
+                &&& !old(to)@.contains_key(all@[j])
             },
-            from@ == old(from)@.remove_keys(ranks@.take(i as int).to_set()),
-            to@ == old(to)@.union_prefer_right(old(from)@.restrict(ranks@.take(i as int).to_set())),
-        decreases ranks.len() - i,
+            from@ == old(from)@.remove_keys(all@.take(i as int).to_set()),
+            to@ == old(to)@.union_prefer_right(old(from)@.restrict(all@.take(i as int).to_set())),
+        decreases all.len() - i,
     {
         proof {
             from.lemma_lawful();
         }
         let authorities = txs[start + i].stored.tx.authorities();
         let mut end = i + 1;
-        while end < ranks.len() && is_same(txs[start + end].stored.tx.authorities(), authorities)
+        while end < all.len() && is_same(txs[start + end].stored.tx.authorities(), authorities)
             invariant
                 keys_are_lawful(),
-                i < end <= ranks.len(),
-                start + ranks.len() <= txs.len(),
+                i < end <= all.len(),
+                start + all.len() <= txs.len(),
                 *authorities == txs@[start + i].stored@.tx.authorities,
                 forall|j: int| i <= j < end ==> #[trigger] txs@[start + j].stored@.tx.authorities == *authorities,
-            decreases ranks.len() - end,
+            decreases all.len() - end,
         {
             end = end + 1;
         }
-        let ghost done = ranks@.take(i as int);
-        let ghost run = ranks@.subrange(i as int, end as int);
+        let ghost done = all@.take(i as int);
+        let ghost run = all@.subrange(i as int, end as int);
         proof {
-            assert forall|j: int| i <= j < end implies !done.contains(#[trigger] ranks@[j]) by {
-                if done.contains(ranks@[j]) {
-                    let k = done.index_of(ranks@[j]);
-                    assert(ranks@[k] == ranks@[j]);
+            assert forall|j: int| i <= j < end implies !done.contains(#[trigger] all@[j]) by {
+                if done.contains(all@[j]) {
+                    let k = done.index_of(all@[j]);
+                    assert(all@[k] == all@[j]);
                 }
             }
-            assert forall|j: int| i <= j < end implies from@.contains_key(#[trigger] ranks@[j]) && from@[ranks@[j]]
-                == *authorities && !to@.contains_key(ranks@[j]) by {
+            assert forall|j: int| i <= j < end implies from@.contains_key(#[trigger] all@[j]) && from@[all@[j]]
+                == *authorities && !to@.contains_key(all@[j]) by {
                 assert(txs@[start + j].stored@.tx.authorities == *authorities);
             }
         }
         let ghost from_mid = from@;
         let ghost to_mid = to@;
-        from.move_to(to, ranks, i, end, authorities);
+        from.move_to(to, all, i, end, authorities, base_fee);
         proof {
-            let now = ranks@.take(end as int);
+            let now = all@.take(end as int);
             assert(now =~= done + run);
-            assert forall|r: Rank| #[trigger] now.contains(r) <==> done.contains(r) || run.contains(r) by {
-                if done.contains(r) {
-                    assert(now[done.index_of(r)] == r);
+            assert forall|one: Fees| #[trigger] now.contains(one) <==> done.contains(one) || run.contains(one) by {
+                if done.contains(one) {
+                    assert(now[done.index_of(one)] == one);
                 }
-                if run.contains(r) {
-                    assert(now[i + run.index_of(r)] == r);
+                if run.contains(one) {
+                    assert(now[i + run.index_of(one)] == one);
                 }
             }
             assert(now.to_set() =~= done.to_set().union(run.to_set()));
-            assert forall|r: Rank| #[trigger] run.contains(r) implies !done.contains(r) by {
-                assert(ranks@[i + run.index_of(r)] == r);
+            assert forall|one: Fees| #[trigger] run.contains(one) implies !done.contains(one) by {
+                assert(all@[i + run.index_of(one)] == one);
             }
             assert(from@ =~= old(from)@.remove_keys(now.to_set()));
             assert(to@ =~= old(to)@.union_prefer_right(old(from)@.restrict(now.to_set())));
         }
         i = end;
     }
-    assert(ranks@.take(ranks.len() as int) =~= ranks@);
+    assert(all@.take(all.len() as int) =~= all@);
 }
 
 /// Moves the lane's transactions from start up to end between the subpools.
@@ -1053,12 +1160,12 @@ pub fn shift<T: PoolTx>(
     if end <= start {
         return ;
     }
-    let mut ranks: Vec<Rank> = Vec::with_capacity(end - start);
+    let mut all: Vec<Fees> = Vec::with_capacity(end - start);
     let mut i = start;
     proof {
-        assert(ranks@.to_set() =~= Set::empty());
-        assert(listed_in(from.order@).remove_keys(Set::empty()) =~= listed_in(from.order@));
-        assert(listed_in(to.order@).union_prefer_right(listed_in(from.order@).restrict(Set::empty())) =~= listed_in(to.order@));
+        assert(all@.to_set() =~= Set::empty());
+        assert(from.authorities@.remove_keys(Set::empty()) =~= from.authorities@);
+        assert(to.authorities@.union_prefer_right(from.authorities@.restrict(Set::empty())) =~= to.authorities@);
     }
     while i < end
         invariant
@@ -1072,16 +1179,18 @@ pub fn shift<T: PoolTx>(
             to.authorities == old(to).authorities,
             old(from).is_ordered(base_fee),
             old(to).is_ordered(base_fee),
-            ranks.len() == i - start,
-            ranks@.no_duplicates(),
-            forall|j: int| 0 <= j < ranks.len() ==> {
-                &&& old(from).order@.contains_key(#[trigger] ranks@[j])
-                &&& listed_in(old(from).order@)[ranks@[j]] == txs@[start + j].stored@.tx.authorities
-                &&& !old(to).order@.contains_key(ranks@[j])
+            all.len() == i - start,
+            all@.no_duplicates(),
+            forall|j: int| 0 <= j < all.len() ==> {
+                &&& from.authorities@.contains_key(#[trigger] all@[j])
+                &&& from.authorities@[all@[j]] == txs@[start + j].stored@.tx.authorities
+                &&& !to.authorities@.contains_key(all@[j])
             },
-            listed_in(from.order@) == listed_in(old(from).order@).remove_keys(ranks@.to_set()),
-            listed_in(to.order@) == listed_in(old(to).order@).union_prefer_right(
-                listed_in(old(from).order@).restrict(ranks@.to_set()),
+            is_index_of(from.authorities@.remove_keys(all@.to_set()), from.order@, base_fee),
+            is_index_of(
+                to.authorities@.union_prefer_right(from.authorities@.restrict(all@.to_set())),
+                to.order@,
+                base_fee,
             ),
             forall|i: int| start <= i < end ==> {
                 let key = TxKey::Lane(lane, (#[trigger] txs@[i]).nonce);
@@ -1126,39 +1235,39 @@ pub fn shift<T: PoolTx>(
                 }
             }
         }
-        let tx = &entry.stored.tx;
-        let rank = rank_of(entry.stored.id, tx.max_fee(), tx.max_priority_fee(), base_fee);
-        let ghost done = ranks@.to_set();
-        let ghost from_listed = listed_in(from.order@);
-        let ghost to_listed = listed_in(to.order@);
-        let mut ranked = from.unlink(rank, tx.size(), Ghost(key), Ghost(base_fee));
+        let fees = Fees::new(&entry.stored);
+        let rank = fees.rank(base_fee);
+        let size = entry.stored.tx.size();
+        let ghost done = all@.to_set();
+        let ghost from_listed = from.authorities@.remove_keys(done);
+        let ghost to_listed = to.authorities@.union_prefer_right(from.authorities@.restrict(done));
+        assert(from.order@.contains_key(rank));
+        let mut ranked = from.unlink(rank, size, Ghost(key), Ghost(base_fee));
         let ghost authorities = ranked.stored@.tx.authorities;
         ranked.ready = entry.nonce == next;
-        to.link(rank, ranked, tx.size(), Ghost(base_fee));
+        to.link(rank, ranked, size, Ghost(base_fee));
         proof {
-            let all = listed_in(old(from).order@);
-            assert(from_listed.contains_key(rank));
-            assert(!done.contains(rank) && all.contains_key(rank) && all[rank] == authorities);
-            assert(!ranks@.contains(rank));
-            assert(!to_listed.contains_key(rank));
-            assert forall|r: Rank| #[trigger] ranks@.push(rank).contains(r) <==> ranks@.contains(r) || r == rank by {
-                if ranks@.contains(r) {
-                    assert(ranks@.push(rank)[ranks@.index_of(r)] == r);
+            let listed = from.authorities@;
+            assert(from_listed.contains_key(fees));
+            assert(!done.contains(fees) && listed.contains_key(fees) && listed[fees] == authorities);
+            assert(!all@.contains(fees));
+            assert(!to_listed.contains_key(fees));
+            assert forall|one: Fees| #[trigger] all@.push(fees).contains(one) <==> all@.contains(one) || one == fees by {
+                if all@.contains(one) {
+                    assert(all@.push(fees)[all@.index_of(one)] == one);
                 }
-                assert(ranks@.push(rank)[ranks.len() as int] == rank);
+                assert(all@.push(fees)[all.len() as int] == fees);
             }
-            assert(ranks@.push(rank).to_set() =~= done.insert(rank));
-            assert(listed_in(from.order@) =~= from_listed.remove(rank));
-            assert(from_listed.remove(rank) =~= all.remove_keys(done.insert(rank)));
-            assert(listed_in(to.order@) =~= to_listed.insert(rank, authorities));
-            assert(to_listed.insert(rank, authorities) =~= listed_in(old(to).order@).union_prefer_right(
-                all.restrict(done.insert(rank)),
+            assert(all@.push(fees).to_set() =~= done.insert(fees));
+            assert(from_listed.remove(fees) =~= listed.remove_keys(done.insert(fees)));
+            assert(to_listed.insert(fees, authorities) =~= to.authorities@.union_prefer_right(
+                listed.restrict(done.insert(fees)),
             ));
         }
-        ranks.push(rank);
+        all.push(fees);
         i = i + 1;
     }
-    move_authorities(&mut from.authorities, &mut to.authorities, txs, start, &ranks);
+    move_authorities(&mut from.authorities, &mut to.authorities, txs, start, &all, base_fee);
 }
 
 } // verus!
