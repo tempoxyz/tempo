@@ -76,7 +76,7 @@ jobs:
               path.write_text("---\n" + "".join(kept) + "---\n" + body, encoding="utf-8")
           PY
 
-      - uses: tempoxyz/changelogs@35288d5b399317c9412f9dd4bfaf8cccf2d22215 # v0.11.0
+      - uses: tempoxyz/changelogs@0185fbe817d1945fd08543cdf6fe847e4e0d172d # v0.12.0
         id: changelogs
         with:
           conventional-commit: true
