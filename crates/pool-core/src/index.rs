@@ -47,6 +47,11 @@ pub open spec fn hashes_unique(txs: Map<TxKey, PooledTx>) -> bool {
 
 impl<T: PoolTx> Index<T> {
     pub closed spec fn wf(self) -> bool {
+        self.is_indexed(None)
+    }
+
+    /// Finds every transaction, except that this slot was taken out already.
+    pub closed spec fn is_indexed(self, taken: Option<B256>) -> bool {
         &&& keys_are_lawful()
         &&& hash_map_inv(&self.by_hash)
         &&& hash_map_inv(&self.expiring)
@@ -62,7 +67,9 @@ impl<T: PoolTx> Index<T> {
             let stored = self.expiring@[id];
             stored@.tx.key == TxKey::Expiring(id) && self@.contains_key(stored@.tx.key) && self@[stored@.tx.key] == stored@
         }
-        &&& forall|id: B256| #[trigger] self@.contains_key(TxKey::Expiring(id)) ==> self.expiring@.contains_key(id)
+        &&& forall|id: B256| #[trigger] self@.contains_key(TxKey::Expiring(id)) ==> taken == Some(id)
+            || self.expiring@.contains_key(id)
+        &&& taken matches Some(id) ==> !self.expiring@.contains_key(id)
     }
 
     pub fn new() -> (index: Self)
@@ -201,28 +208,42 @@ impl<T: PoolTx> Index<T> {
         self.txs = Ghost(self@.remove(stored@.tx.key));
     }
 
-    pub fn remove_expiring(&mut self, id: &B256) -> (removed: Option<Stored<T>>)
+    /// Takes an expiring nonce transaction out by its slot. It is still found by its hash until
+    /// forget_taken.
+    pub fn take_expiring(&mut self, id: &B256) -> (taken: Option<Stored<T>>)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
-            match removed {
+            final(self)@ == old(self)@,
+            match taken {
                 Some(stored) => {
+                    &&& final(self).is_indexed(Some(*id))
                     &&& stored@.tx.key == TxKey::Expiring(*id)
-                    &&& old(self)@.contains_key(stored@.tx.key) && old(self)@[stored@.tx.key] == stored@
-                    &&& final(self)@ == old(self)@.remove(stored@.tx.key)
+                    &&& final(self)@.contains_key(stored@.tx.key) && final(self)@[stored@.tx.key] == stored@
                 },
-                None => !old(self)@.contains_key(TxKey::Expiring(*id)) && final(self)@ == old(self)@,
+                None => final(self).wf() && !final(self)@.contains_key(TxKey::Expiring(*id)),
             },
     {
         let ghost expiring = self.expiring@;
-        let Some(stored) = self.expiring.remove(id) else {
+        let taken = self.expiring.remove(id);
+        if taken.is_none() {
             assert(self.expiring@ =~= expiring);
-            return None;
-        };
+        }
+        taken
+    }
+
+    pub fn forget_taken(&mut self, stored: &Stored<T>, Ghost(id): Ghost<B256>)
+        requires
+            old(self).is_indexed(Some(id)),
+            stored@.tx.key == TxKey::Expiring(id),
+            old(self)@.contains_key(stored@.tx.key),
+            old(self)@[stored@.tx.key] == stored@,
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.remove(stored@.tx.key),
+    {
         self.by_hash.remove(&stored.tx.hash());
         self.txs = Ghost(self@.remove(stored@.tx.key));
-        Some(stored)
     }
 }
 

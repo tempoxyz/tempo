@@ -538,13 +538,12 @@ impl Pool {
 
 // New blocks
 
-/// What a block changed.
+/// A nonce that a block changed: that of an account or a storage slot. After a reorg it can be lower
+/// than before.
 #[derive(Clone, Copy, Debug)]
-pub enum Change {
-    /// The lane's next nonce, which can be lower than before after a reorg.
-    Nonce(NonceId, u64),
-    /// The expiring nonce transaction with this slot was executed.
-    Executed(B256),
+pub struct Change {
+    pub id: NonceId,
+    pub nonce: u64,
 }
 
 impl Pool {
@@ -556,30 +555,39 @@ impl Pool {
             |acc: (Self, UpdatedView), change: Change|
                 {
                     let (pool, updated) = acc;
-                    match change {
-                        Change::Nonce(lane, next) => {
-                            let after = pool.with_nonce(lane, next);
-                            let mined = pool.lane_txs(lane, |n: u64| n < next);
-                            let promoted = after.lane_txs(lane, |n: u64| pool.is_promoted(TxKey::Lane(lane, n), after));
-                            let updated = UpdatedView {
-                                mined: updated.mined + mined,
-                                promoted: updated.promoted + promoted,
-                                ..updated
-                            };
-                            (after, updated)
-                        },
-                        Change::Executed(slot) => {
-                            let mined = match pool.txs.get(TxKey::Expiring(slot)) {
-                                Some(stored) => seq![stored],
-                                None => seq![],
-                            };
-                            (pool.without(TxKey::Expiring(slot)), UpdatedView { mined: updated.mined + mined, ..updated })
-                        },
-                    }
+                    let (after, more) = pool.apply(change);
+                    let mined = updated.mined + more.mined;
+                    let promoted = updated.promoted + more.promoted;
+                    (after, UpdatedView { mined, promoted, ..updated })
                 },
         );
         let (after, evicted) = applied.enforce_subpools();
         (after, UpdatedView { evicted, ..updated })
+    }
+
+    /// One change: the expiring nonce transaction with this slot was executed if the slot isn't zero
+    /// now, and the lane has another next nonce.
+    pub open spec fn apply(self, change: Change) -> (Self, UpdatedView) {
+        let (rest, executed) = self.without_executed(change);
+        let after = rest.with_nonce(change.id, change.nonce);
+        let outdated = rest.lane_txs(change.id, |n: u64| n < change.nonce);
+        let promoted = after.lane_txs(change.id, |n: u64| rest.is_promoted(TxKey::Lane(change.id, n), after));
+        (after, UpdatedView { mined: executed + outdated, promoted, evicted: seq![] })
+    }
+
+    /// Take out the expiring nonce transaction that this change executed, if there is one.
+    pub open spec fn without_executed(self, change: Change) -> (Self, Seq<PooledTx>) {
+        match change.id {
+            NonceId::Slot(slot) => {
+                let key = TxKey::Expiring(slot);
+                if change.nonce != 0 && self.txs.contains_key(key) {
+                    (self.without(key), seq![self.txs[key]])
+                } else {
+                    (self, seq![])
+                }
+            },
+            NonceId::Account(_) => (self, seq![]),
+        }
     }
 }
 

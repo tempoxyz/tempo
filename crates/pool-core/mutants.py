@@ -53,6 +53,8 @@ M = [
  ("the last limit is ignored", "        for i in 0..6usize", "        for i in 0..5usize"),
  ("a removed transaction is still found by hash", "    {\n        self.by_hash.remove(&stored.tx.hash());\n        if", "    {\n        if"),
  ("an update leaves the executed expiring nonce transaction in the pool", "if let Some(stored) = self.remove_expiring(slot) {", "if let Some(stored) = None::<Stored<T>> {"),
+ ("a slot that is back to zero executes its expiring nonce transaction", "            if nonce != 0 {\n                proof {", "            if true {\n                proof {"),
+ ("an executed expiring nonce transaction is still found by hash", "    {\n        self.by_hash.remove(&stored.tx.hash());\n        self.txs", "    {\n        self.txs"),
  ("an update doesn't report the expiring nonce transaction it removed", "                    mined.push(stored);\n", ""),
  ("an update or a removal leaves too many pending transactions", "        self.enforce(&Limit::Pending, None, &mut evicted, Ghost(start));\n", ""),
  ("the builder takes a replaced expiring nonce transaction", "                if self.added.contains_key(&id) {", "                if false {"),

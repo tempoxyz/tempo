@@ -685,13 +685,15 @@ impl<T: PoolTx> IndexedPool<T> {
         proof {
             assert(before.txs.contains_key(TxKey::Expiring(slot)) <==> part(before, true).contains_key(key));
         }
-        let Some(stored) = self.index.remove_expiring(&slot) else {
+        let Some(stored) = self.index.take_expiring(&slot) else {
             proof {
                 lemma_without_absent(before, self.lanes@, key);
             }
             return None;
         };
+        // Only then forget the hash: this way, reading the transaction from memory delays nothing.
         self.pending.remove(&stored, self.base_fee);
+        self.index.forget_taken(&stored, Ghost(slot));
         proof {
             assert(after.txs =~= before.txs.remove(key));
             assert forall|l: NonceId| #[trigger] before.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
@@ -1775,23 +1777,31 @@ impl<T: PoolTx> IndexedPool<T> {
             contents(final(mined)@) == contents(old(mined)@) + old(self)@.apply(change).1.mined,
             contents(final(promoted)@) == contents(old(promoted)@) + old(self)@.apply(change).1.promoted,
     {
-        match change {
-            Change::Nonce(l, nonce) => {
-                let mut update = self.set_lane_nonce(l, nonce);
-                let ghost more = update;
-                mined.append(&mut update.mined);
-                promoted.append(&mut update.promoted);
-                assert(contents(mined@) =~= contents(old(mined)@) + contents(more.mined@));
-                assert(contents(promoted@) =~= contents(old(promoted)@) + contents(more.promoted@));
-            },
-            Change::Executed(slot) => {
+        let id = change.id;
+        let nonce = change.nonce;
+        let ghost before = self@;
+        let ghost listed = contents(mined@);
+        if let NonceId::Slot(slot) = id {
+            if nonce != 0 {
+                proof {
+                    if !before.txs.contains_key(TxKey::Expiring(slot)) {
+                        lemma_without_absent(before, self.lanes@, TxKey::Expiring(slot));
+                    }
+                }
                 if let Some(stored) = self.remove_expiring(slot) {
                     mined.push(stored);
                 }
-                assert(contents(mined@) =~= contents(old(mined)@) + old(self)@.apply(change).1.mined);
-                assert(contents(promoted@) =~= contents(old(promoted)@) + seq![]);
-            },
+            }
         }
+        let ghost (rest, executed) = before.without_executed(change);
+        assert(self@ == rest);
+        assert(contents(mined@) =~= listed + executed);
+        let mut update = self.set_lane_nonce(id, nonce);
+        let ghost more = update;
+        mined.append(&mut update.mined);
+        promoted.append(&mut update.promoted);
+        assert(contents(mined@) =~= listed + (executed + contents(more.mined@)));
+        assert(contents(promoted@) =~= contents(old(promoted)@) + contents(more.promoted@));
     }
 
     /// The lane's nonce on chain changed: drops what it passed, and moves what it connects or
@@ -1801,10 +1811,10 @@ impl<T: PoolTx> IndexedPool<T> {
             old(self).wf(),
         ensures
             final(self).wf(),
-            (final(self)@, updated_view(update.mined@, update.promoted@)) == old(self)@.apply(Change::Nonce(l, nonce)),
+            (final(self)@, updated_view(update.mined@, update.promoted@)) == old(self)@.pass(l, nonce),
     {
         let ghost before = self@;
-        let ghost after = before.apply(Change::Nonce(l, nonce)).0;
+        let ghost after = before.with_nonce(l, nonce);
         let ghost lanes = self.lanes@;
         assert(before.nonces.contains_key(l) <==> lanes.contains_key(l));
         if !self.lanes.contains_key(&l) {
@@ -3001,7 +3011,7 @@ proof fn lemma_mined<T: PoolTx>(
 )
     requires
         lane_matches(before, l, whole),
-        after == before.apply(Change::Nonce(l, rest.nonce)).0,
+        after == before.with_nonce(l, rest.nonce),
         forall|other: NonceId| #[trigger] before.nonces.contains_key(other) ==> exists|n: u64| #[trigger]
             before.txs.contains_key(TxKey::Lane(other, n)),
         mined.len() <= whole.txs.len(),

@@ -616,12 +616,13 @@ pub proof fn lemma_all_applied(pool: Pool, changes: Seq<Change>)
         lemma_change(pool, changes);
         let before = with_changes(pool, changes.drop_last()).0;
         assert(with_changes(pool, changes).0 == before.apply(changes.last()).0);
-        match changes.last() {
-            Change::Nonce(lane, next) => {
-                lemma_with_nonce_consistent(before, lane, next);
-            },
-            Change::Executed(slot) => lemma_without_consistent(before, TxKey::Expiring(slot)),
+        let Change { id, nonce } = changes.last();
+        let rest = before.without_executed(changes.last()).0;
+        if let NonceId::Slot(slot) = id {
+            lemma_without_consistent(before, TxKey::Expiring(slot));
         }
+        lemma_with_nonce_consistent(rest, id, nonce);
+        lemma_submap(rest.with_nonce(id, nonce).txs, rest.txs, before.txs);
         lemma_submap(with_changes(pool, changes).0.txs, before.txs, pool.txs);
     }
 }
@@ -666,26 +667,15 @@ impl Candidates {
 }
 
 impl Pool {
-    /// What update does for one change.
-    pub open spec fn apply(self, change: Change) -> (Self, UpdatedView) {
-        match change {
-            Change::Nonce(lane, next) => {
-                let after = self.with_nonce(lane, next);
-                let updated = UpdatedView {
-                    mined: self.lane_txs(lane, |n: u64| n < next),
-                    promoted: after.lane_txs(lane, |n: u64| self.is_promoted(TxKey::Lane(lane, n), after)),
-                    evicted: seq![],
-                };
-                (after, updated)
-            },
-            Change::Executed(slot) => {
-                let mined = match self.txs.get(TxKey::Expiring(slot)) {
-                    Some(stored) => seq![stored],
-                    None => seq![],
-                };
-                (self.without(TxKey::Expiring(slot)), UpdatedView { mined, promoted: seq![], evicted: seq![] })
-            },
-        }
+    /// What a lane's next nonce does.
+    pub open spec fn pass(self, lane: NonceId, next: u64) -> (Self, UpdatedView) {
+        let after = self.with_nonce(lane, next);
+        let updated = UpdatedView {
+            mined: self.lane_txs(lane, |n: u64| n < next),
+            promoted: after.lane_txs(lane, |n: u64| self.is_promoted(TxKey::Lane(lane, n), after)),
+            evicted: seq![],
+        };
+        (after, updated)
     }
 }
 
@@ -696,26 +686,10 @@ pub open spec fn with_changes(pool: Pool, changes: Seq<Change>) -> (Pool, Update
         |acc: (Pool, UpdatedView), change: Change|
             {
                 let (pool, updated) = acc;
-                match change {
-                    Change::Nonce(lane, next) => {
-                        let after = pool.with_nonce(lane, next);
-                        let mined = pool.lane_txs(lane, |n: u64| n < next);
-                        let promoted = after.lane_txs(lane, |n: u64| pool.is_promoted(TxKey::Lane(lane, n), after));
-                        let updated = UpdatedView {
-                            mined: updated.mined + mined,
-                            promoted: updated.promoted + promoted,
-                            ..updated
-                        };
-                        (after, updated)
-                    },
-                    Change::Executed(slot) => {
-                        let mined = match pool.txs.get(TxKey::Expiring(slot)) {
-                            Some(stored) => seq![stored],
-                            None => seq![],
-                        };
-                        (pool.without(TxKey::Expiring(slot)), UpdatedView { mined: updated.mined + mined, ..updated })
-                    },
-                }
+                let (after, more) = pool.apply(change);
+                let mined = updated.mined + more.mined;
+                let promoted = updated.promoted + more.promoted;
+                (after, UpdatedView { mined, promoted, ..updated })
             },
     )
 }
@@ -734,10 +708,6 @@ pub proof fn lemma_change(pool: Pool, changes: Seq<Change>)
         }),
 {
     reveal_with_fuel(Seq::fold_left, 2);
-    let (before, so_far) = with_changes(pool, changes.drop_last());
-    if changes.last() is Executed {
-        assert(so_far.promoted + seq![] =~= so_far.promoted);
-    }
 }
 
 /// The pool while remove takes out these transactions, and those it took out.

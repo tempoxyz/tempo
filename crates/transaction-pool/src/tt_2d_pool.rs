@@ -500,27 +500,25 @@ pub(crate) fn changes_of(
         .get(&NONCE_PRECOMPILE_ADDRESS)
         .map(|account| &account.storage);
     let slots_len = slots.map_or(0, |slots| slots.len());
-    let mut changes = Vec::with_capacity(state.len() + 2 * slots_len);
+    let mut changes = Vec::with_capacity(state.len() + slots_len);
     // Protocol nonce lanes follow the account nonce, which has no `NonceManager` slot.
     for (address, account) in state {
         let nonce = account.info.as_ref().map_or(0, |info| info.nonce);
-        changes.push(Change::Nonce(NonceId::Account(*address), nonce));
+        let id = NonceId::Account(*address);
+        changes.push(Change { id, nonce });
     }
     for (slot, value) in slots.into_iter().flatten() {
-        let slot = (*slot).into();
-        let value = value.present_value;
-        changes.push(Change::Nonce(NonceId::Slot(slot), value.saturating_to()));
-        // An expiring nonce is used once its slot isn't zero.
-        if !value.is_zero() {
-            changes.push(Change::Executed(slot));
-        }
+        let id = NonceId::Slot((*slot).into());
+        let nonce = value.present_value.saturating_to();
+        changes.push(Change { id, nonce });
     }
     // What only the orphaned blocks changed is back to what it was before them.
     if let Some(orphaned) = orphaned {
         for (address, account) in orphaned {
             if !state.contains_key(address) {
                 let nonce = account.original_info.as_ref().map_or(0, |info| info.nonce);
-                changes.push(Change::Nonce(NonceId::Account(*address), nonce));
+                let id = NonceId::Account(*address);
+                changes.push(Change { id, nonce });
             }
         }
         let orphaned_slots = orphaned
@@ -529,7 +527,8 @@ pub(crate) fn changes_of(
         for (slot, value) in orphaned_slots.into_iter().flatten() {
             if !slots.is_some_and(|slots| slots.contains_key(slot)) {
                 let nonce = value.previous_or_original_value.saturating_to();
-                changes.push(Change::Nonce(NonceId::Slot((*slot).into()), nonce));
+                let id = NonceId::Slot((*slot).into());
+                changes.push(Change { id, nonce });
             }
         }
     }
@@ -874,9 +873,10 @@ mod tests {
             &mut self,
             on_chain_ids: HashMap<AASequenceId, u64>,
         ) -> (Vec<ValidTx>, Vec<ValidTx>) {
-            let nonces = on_chain_ids
-                .into_iter()
-                .map(|(seq_id, nonce)| Change::Nonce(seq_id.into(), nonce));
+            let nonces = on_chain_ids.into_iter().map(|(seq_id, nonce)| Change {
+                id: seq_id.into(),
+                nonce,
+            });
             let updated = self.core.update(nonces.collect());
             (
                 transactions_of(&updated.promoted).collect(),
