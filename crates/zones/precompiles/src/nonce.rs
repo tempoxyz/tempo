@@ -19,7 +19,7 @@ impl CallRules for NonceRules {
     fn admit(&self, data: &[u8], caller: Address) -> CallCheck {
         let Ok(call) = INonce::INonceCalls::abi_decode_with_config(
             data,
-            abi_decoder_config_for_spec(StorageCtx::default().spec()),
+            abi_decoder_config_for_spec(StorageCtx::default().spec(), data.len()),
         ) else {
             // Preserve the upstream error and gas behavior for malformed or unknown calldata.
             return CallCheck::Continue;

@@ -44,7 +44,7 @@ impl CallRules for AccountKeychainRules {
 
         let Ok(call) = IAccountKeychain::IAccountKeychainCalls::abi_decode_with_config(
             data,
-            abi_decoder_config_for_spec(spec),
+            abi_decoder_config_for_spec(spec, data.len()),
         ) else {
             // Preserve the upstream error and gas behavior for malformed or unknown calldata.
             return CallCheck::Continue;

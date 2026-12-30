@@ -410,7 +410,10 @@ pub fn add_errors_to_registry<T: SolInterface>(
             Box::new(move |data: &[u8]| {
                 T::abi_decode_with_config(
                     data,
-                    crate::dispatch::abi_decoder_config_for_spec(TempoHardfork::latest()),
+                    crate::dispatch::abi_decoder_config_for_spec(
+                        TempoHardfork::latest(),
+                        data.len(),
+                    ),
                 )
                 .ok()
                 .map(|error| DecodedTempoPrecompileError {

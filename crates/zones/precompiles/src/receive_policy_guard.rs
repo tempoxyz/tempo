@@ -37,7 +37,7 @@ impl CallRules for ReceivePolicyGuardRules {
 
         let Ok(call) = IReceivePolicyGuard::balanceOfCall::abi_decode_raw_with_config(
             &data[4..],
-            abi_decoder_config_for_spec(StorageCtx::default().spec()),
+            abi_decoder_config_for_spec(StorageCtx::default().spec(), data.len()),
         ) else {
             // Preserve the upstream ABI error for malformed calldata.
             return CallCheck::Continue;

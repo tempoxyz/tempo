@@ -1067,7 +1067,7 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
         );
         let call = IZoneInbox::advanceTempoHeadersCall::abi_decode_with_config(
             signed.tx().input.as_ref(),
-            abi_decoder_config_for_spec(TempoHardfork::latest()),
+            abi_decoder_config_for_spec(TempoHardfork::latest(), signed.tx().input.len()),
         )?;
         eyre::ensure!(
             call.headers.len() <= MAX_TEMPO_HEADERS_PER_ZONE_BLOCK,
@@ -1085,7 +1085,7 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
         return Ok(DecodedTempoImport::CheckpointOnly { headers });
     }
     let input = signed.tx().input.as_ref();
-    let config = abi_decoder_config_for_spec(TempoHardfork::latest());
+    let config = abi_decoder_config_for_spec(TempoHardfork::latest(), input.len());
     // TIP-1196: from T15 the builder sends the overload carrying symmetric openings.
     let (header_bytes, deposits, enabled_tokens) = if input
         .starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR)
