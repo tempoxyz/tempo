@@ -3,7 +3,7 @@
 use alloy_primitives::Address;
 use alloy_sol_types::SolInterface;
 use tempo_contracts::precompiles::INonce;
-use tempo_precompiles::dispatch::abi_decoder_config_for_spec;
+use tempo_precompiles::dispatch::abi_decoder_config;
 
 use crate::{
     execution::{CallCheck, CallRules},
@@ -19,7 +19,7 @@ impl CallRules for NonceRules {
     fn admit(&self, data: &[u8], caller: Address) -> CallCheck {
         let Ok(call) = INonce::INonceCalls::abi_decode_with_config(
             data,
-            abi_decoder_config_for_spec(StorageCtx::default().spec(), data.len()),
+            abi_decoder_config(StorageCtx::default().spec(), data),
         ) else {
             // Preserve the upstream error and gas behavior for malformed or unknown calldata.
             return CallCheck::Continue;

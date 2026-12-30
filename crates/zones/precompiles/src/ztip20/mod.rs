@@ -15,7 +15,7 @@ use alloy_sol_types::{SolCall, SolError, SolInterface};
 pub use tempo_contracts::zones::InsufficientBalance;
 use tempo_contracts::zones::{Unauthorized, ZoneDepositAddress, ZoneIdentityError};
 use tempo_precompiles::{
-    dispatch::abi_decoder_config_for_spec,
+    dispatch::abi_decoder_config,
     error::Result,
     tip20::{IRolesAuth, ITIP20, TIP20Token},
 };
@@ -109,7 +109,7 @@ impl<P: L1StorageReader> CallRules for TIP20Rules<P> {
 
     /// Apply zone privacy and selector restrictions before upstream execution.
     fn admit(&self, data: &[u8], caller: Address) -> CallCheck {
-        let config = abi_decoder_config_for_spec(StorageCtx::default().spec(), data.len());
+        let config = abi_decoder_config(StorageCtx::default().spec(), data);
         if let Ok(call) = ITIP20::ITIP20Calls::abi_decode_with_config(data, config) {
             return match call {
                 ITIP20::ITIP20Calls::balanceOf(call) => {

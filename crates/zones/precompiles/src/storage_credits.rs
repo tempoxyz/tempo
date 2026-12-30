@@ -3,7 +3,7 @@
 use alloy_primitives::Address;
 use alloy_sol_types::SolInterface;
 use tempo_contracts::precompiles::IStorageCredits;
-use tempo_precompiles::dispatch::abi_decoder_config_for_spec;
+use tempo_precompiles::dispatch::abi_decoder_config;
 
 use crate::{
     execution::{CallCheck, CallRules},
@@ -19,7 +19,7 @@ impl CallRules for StorageCreditsRules {
     fn admit(&self, data: &[u8], caller: Address) -> CallCheck {
         let Ok(call) = IStorageCredits::IStorageCreditsCalls::abi_decode_with_config(
             data,
-            abi_decoder_config_for_spec(StorageCtx::default().spec(), data.len()),
+            abi_decoder_config(StorageCtx::default().spec(), data),
         ) else {
             return CallCheck::Continue;
         };
