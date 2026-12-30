@@ -6,7 +6,6 @@
 //! org's `ZoneIdentity` events. This prevents users from observing other users' activity.
 
 use alloy_consensus::TxReceipt;
-use alloy_network::ReceiptResponse;
 use alloy_primitives::{Address, B256, U256};
 use alloy_rpc_types_eth::{Filter, FilterSet, Log};
 use alloy_sol_types::SolEvent;
