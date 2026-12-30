@@ -154,7 +154,7 @@ jobs:
               refs/remotes/origin/main 'refs/remotes/origin/release/*')" ]]
           }
           if ! on_protected_branch "$commit_sha"; then
-            # Prepare Zones Release tags the commit on its pre-release branch,
+            # Earlier zones releases were tagged on a pre-release branch,
             # which a squash merge keeps off main. Accept it only as one commit
             # on main that changes nothing but Zones version lines.
             read -r -a ancestry <<< "$(git rev-list --parents -n 1 "$commit_sha")"
