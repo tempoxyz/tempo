@@ -10,6 +10,12 @@ pub open spec fn keys_of<T>(txs: Seq<Stored<T>>) -> Seq<TxKey> {
     txs.map_values(|stored: Stored<T>| stored@.tx.key)
 }
 
+/// The map has all of these, which are all different.
+pub open spec fn are_some_of<T>(txs: Map<TxKey, PooledTx>, all: Seq<Stored<T>>) -> bool {
+    &&& keys_of(all).no_duplicates()
+    &&& forall|i: int| 0 <= i < all.len() ==> txs.contains_key((#[trigger] all[i])@.tx.key) && txs[all[i]@.tx.key] == all[i]@
+}
+
 pub open spec fn contents<T>(txs: Seq<Stored<T>>) -> Seq<PooledTx> {
     txs.map_values(|stored: Stored<T>| stored@)
 }

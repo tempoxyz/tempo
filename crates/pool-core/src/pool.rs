@@ -1,6 +1,6 @@
 //! The pool: every transaction indexed by lane, by rank and by authority.
 
-use crate::{best::*, index::*, lane::*, moves::*, spec::*, subpool::*, trusted::prefetch};
+use crate::{best::*, index::*, lane::*, moves::*, spec::*, subpool::*};
 #[cfg(verus_keep_ghost)]
 use crate::{lemmas::*, spec::properties::*, trusted::*};
 use alloy_primitives::{Address, B256, map::DefaultHashBuilder};
@@ -13,9 +13,6 @@ use vstd::prelude::*;
 use vstd::std_specs::hash::*;
 
 verus! {
-
-/// How many changes of a block ahead transactions start loading from memory.
-const LOOKAHEAD: usize = 4;
 
 broadcast use group_hash_axioms;
 
@@ -497,6 +494,73 @@ proof fn lemma_without_absent<T>(
     assert(after.nonces =~= pool.nonces);
 }
 
+/// Taking out an expiring nonce transaction affects no lane.
+proof fn lemma_without_expiring<T>(pool: Pool, lanes: Map<NonceId, Lane<T>>, slot: B256)
+    requires
+        lanes_match(pool, lanes),
+    ensures
+        pool.without(TxKey::Expiring(slot)) == (Pool { txs: pool.txs.remove(TxKey::Expiring(slot)), ..pool }),
+        lanes_match(pool.without(TxKey::Expiring(slot)), lanes),
+{
+    let after = pool.without(TxKey::Expiring(slot));
+    assert(after.txs =~= pool.txs.remove(TxKey::Expiring(slot)));
+    lemma_lanes_used(pool, lanes);
+    assert forall|l: NonceId| #[trigger] pool.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
+        let n = choose|n: u64| #[trigger] pool.txs.contains_key(TxKey::Lane(l, n));
+        assert(after.txs.contains_key(TxKey::Lane(l, n)));
+    }
+    assert(after.nonces =~= pool.nonces);
+    lemma_lanes_kept(pool, after, lanes);
+}
+
+/// Without these expiring nonce transactions, all others stay what they are.
+proof fn lemma_expiring_gone<T>(before: Pool, after: Pool, lanes: Map<NonceId, Lane<T>>, gone: Set<TxKey>)
+    requires
+        lanes_match(before, lanes),
+        ids_unique(before),
+        after == (Pool { txs: before.txs.remove_keys(gone), ..before }),
+        forall|key: TxKey| #[trigger] gone.contains(key) ==> key is Expiring,
+    ensures
+        lanes_match(after, lanes),
+        ids_unique(after),
+        part(after, true) == part(before, true).remove_keys(gone),
+        part(after, false) == part(before, false),
+        ready(after) == ready(before).difference(gone),
+{
+    lemma_lanes_kept(before, after, lanes);
+    assert(part(after, true) =~= part(before, true).remove_keys(gone));
+    assert(part(after, false) =~= part(before, false));
+    assert(ready(after) =~= ready(before).difference(gone));
+    assert(ids_unique(after)) by {
+        reveal(ids_unique);
+    }
+}
+
+/// The new nonce of a lane that has no transactions changes nothing.
+proof fn lemma_no_lane<T>(pool: Pool, lanes: Map<NonceId, Lane<T>>, l: NonceId, nonce: u64)
+    requires
+        lanes_match(pool, lanes),
+        !lanes.contains_key(l),
+    ensures
+        pool.pass(l, nonce) == (pool, UpdatedView { mined: seq![], promoted: seq![], evicted: seq![] }),
+{
+    let after = pool.with_nonce(l, nonce);
+    assert(!pool.nonces.contains_key(l));
+    assert forall|n: u64| !#[trigger] pool.txs.contains_key(TxKey::Lane(l, n)) by {}
+    lemma_lanes_used(pool, lanes);
+    assert forall|key: TxKey| #[trigger] pool.txs.contains_key(key) implies !in_lane(key, l) by {
+        if in_lane(key, l) {
+            assert(pool.txs.contains_key(TxKey::Lane(l, key->Lane_1)));
+        }
+    }
+    assert(after.txs =~= pool.txs);
+    assert(after.nonces =~= pool.nonces);
+    let none = Seq::<Stored<T>>::empty();
+    lemma_lists(pool, l, seq![], none, |n: u64| n < nonce);
+    lemma_lists(after, l, seq![], none, |n: u64| pool.is_promoted(TxKey::Lane(l, n), after));
+    assert(contents(none) =~= seq![]);
+}
+
 proof fn lemma_parts_distinct(pool: Pool)
     requires
         ids_unique(pool),
@@ -684,11 +748,10 @@ impl<T> IndexedPool<T> {
     {
         let ghost key = TxKey::Expiring(slot);
         let ghost before = self@;
-        let ghost after = before.without(key);
         proof {
             assert(before.txs.contains_key(TxKey::Expiring(slot)) <==> part(before, true).contains_key(key));
         }
-        let Some(stored) = self.index.take_expiring(&slot) else {
+        let Some(stored) = self.index.take_expiring(&slot, Ghost(Set::empty())) else {
             proof {
                 lemma_without_absent(before, self.lanes@, key);
             }
@@ -696,24 +759,15 @@ impl<T> IndexedPool<T> {
         };
         // Only then forget the hash: this way, reading the transaction from memory delays nothing.
         self.pending.remove(&stored, self.base_fee);
-        self.index.forget_taken(&stored, Ghost(slot));
+        self.index.forget_taken(&stored, Ghost(Set::empty().insert(key)));
         proof {
-            assert(after.txs =~= before.txs.remove(key));
-            assert forall|l: NonceId| #[trigger] before.nonces.contains_key(l) implies after.nonces.contains_key(l) by {
-                let lane = self.lanes@[l];
-                assert(lane_matches(before, l, lane));
-                assert(has_nonce(lane.txs@, lane.txs@[0].nonce));
-                assert(before.txs.contains_key(TxKey::Lane(l, lane.txs@[0].nonce)));
-                assert(after.txs.contains_key(TxKey::Lane(l, lane.txs@[0].nonce)));
-            }
-            assert(after.nonces =~= before.nonces);
-            lemma_lanes_kept(before, after, self.lanes@);
-            assert(part(after, true) =~= part(before, true).remove(key));
-            assert(part(after, false) =~= part(before, false));
-            assert(ready(after) =~= ready(before).remove(key));
-            assert(ids_unique(after)) by {
-                reveal(ids_unique);
-            }
+            let after = before.without(key);
+            lemma_without_expiring(before, self.lanes@, slot);
+            assert(Set::empty().insert(key).remove(key) =~= Set::<TxKey>::empty());
+            assert(before.txs.remove(key) =~= before.txs.remove_keys(Set::empty().insert(key)));
+            lemma_expiring_gone(before, after, self.lanes@, Set::empty().insert(key));
+            assert(self.pending@ =~= part(after, true));
+            assert(self.pending.ready() =~= ready(after));
             self.model@ = after;
         }
         Some(stored)
@@ -1740,15 +1794,17 @@ impl<T> IndexedPool<T> {
                 self.wf(),
                 i <= changes.len(),
                 (self@, updated_view(mined@, promoted@)) == with_changes(start, changes@.take(i as int)),
+            ensures
+                i == changes.len(),
             decreases changes.len() - i,
         {
-            let change = changes[i];
-            if changes.len() - i > LOOKAHEAD {
-                self.prefetch(changes[i + LOOKAHEAD]);
+            i = self.mine_expiring(&changes, i, &mut mined, Ghost(start), Ghost(promoted@));
+            if i == changes.len() {
+                break ;
             }
+            let change = changes[i];
             self.apply(change, &mut mined, &mut promoted);
             proof {
-                reveal_with_fuel(Seq::fold_left, 2);
                 assert(changes@.take(i + 1).drop_last() =~= changes@.take(i as int));
                 assert(changes@.take(i + 1).last() == change);
                 lemma_change(start, changes@.take(i + 1));
@@ -1768,20 +1824,112 @@ impl<T> IndexedPool<T> {
         Updated { mined, promoted, evicted }
     }
 
-    /// Starts loading the transaction that this change removes, while the changes before
-    /// it are applied. Otherwise each removal waits for memory on its own.
-    #[inline]
-    fn prefetch(&self, change: Change)
+    /// Applies the changes from start on, until one of a nonce that has a lane. Without a lane, a
+    /// change can only have executed an expiring nonce transaction. Taking these out all at once is
+    /// much faster than one by one. Returns where it stopped.
+    fn mine_expiring(
+        &mut self,
+        changes: &Vec<Change>,
+        start: usize,
+        mined: &mut Vec<Stored<T>>,
+        Ghost(pool): Ghost<Pool>,
+        Ghost(promoted): Ghost<Seq<Stored<T>>>,
+    ) -> (end: usize)
         requires
-            self.wf(),
+            old(self).wf(),
+            start <= changes.len(),
+            (old(self)@, updated_view(old(mined)@, promoted)) == with_changes(pool, changes@.take(start as int)),
+        ensures
+            final(self).wf(),
+            start <= end <= changes.len(),
+            (final(self)@, updated_view(final(mined)@, promoted)) == with_changes(pool, changes@.take(end as int)),
     {
-        if let NonceId::Slot(slot) = change.id {
-            if change.nonce != 0 {
-                if let Some(stored) = self.index.get_expiring(&slot) {
-                    prefetch(&stored.tx);
+        let ghost before = self@;
+        let ghost listed = mined@;
+        let ghost mut now = before;
+        let mut gone: Vec<Stored<T>> = Vec::new();
+        let mut end = start;
+        proof {
+            assert(keys_of(gone@).to_set() =~= Set::empty());
+            assert(before.txs.remove_keys(Set::empty()) =~= before.txs);
+            assert(listed + gone@ =~= listed);
+        }
+        while end < changes.len() && !self.lanes.contains_key(&changes[end].id)
+            invariant
+                start <= end <= changes.len(),
+                keys_are_lawful(),
+                hash_map_inv(&self.lanes),
+                self.lanes == old(self).lanes,
+                self.pending == old(self).pending,
+                self.queued == old(self).queued,
+                self.base_fee == old(self).base_fee,
+                self.next_id == old(self).next_id,
+                self.limits == old(self).limits,
+                self.index.is_indexed(keys_of(gone@).to_set()),
+                self.index@ == before.txs,
+                are_some_of(before.txs, gone@),
+                forall|key: TxKey| #[trigger] keys_of(gone@).contains(key) ==> key is Expiring,
+                now == (Pool { txs: before.txs.remove_keys(keys_of(gone@).to_set()), ..before }),
+                lanes_match(now, self.lanes@),
+                (now, updated_view(listed + gone@, promoted)) == with_changes(pool, changes@.take(end as int)),
+            decreases changes.len() - end,
+        {
+            let change = changes[end];
+            let ghost last = now;
+            let ghost had = gone@;
+            let ghost keys = keys_of(had).to_set();
+            proof {
+                let next = changes@.take(end + 1);
+                assert(next.drop_last() =~= changes@.take(end as int));
+                assert(next.last() == change);
+                lemma_change(pool, next);
+            }
+            if let NonceId::Slot(slot) = change.id {
+                if change.nonce != 0 {
+                    if let Some(stored) = self.index.take_expiring(&slot, Ghost(keys)) {
+                        gone.push(stored);
+                        proof {
+                            let key = TxKey::Expiring(slot);
+                            assert(keys_of(gone@) =~= keys_of(had).push(key));
+                            keys_of(had).lemma_push_to_set_commute(key);
+                            assert forall|one: TxKey| #[trigger] keys_of(gone@).contains(one) implies one is Expiring by {
+                                assert(keys.insert(key).contains(one));
+                            }
+                            assert(last.txs.contains_key(key));
+                            lemma_without_expiring(last, self.lanes@, slot);
+                            now = last.without(key);
+                            assert(now.txs =~= before.txs.remove_keys(keys.insert(key)));
+                        }
+                    }
                 }
             }
+            proof {
+                lemma_no_lane::<T>(now, self.lanes@, change.id, change.nonce);
+                assert((now, contents(gone@)) == (last.without_executed(change).0, contents(had) + last.without_executed(change).1));
+                assert(contents(listed + gone@) =~= contents(listed + had) + last.apply(change).1.mined);
+                assert(contents(promoted) =~= contents(promoted) + last.apply(change).1.promoted);
+            }
+            end = end + 1;
         }
+        if gone.len() > 0 {
+            proof {
+                assert forall|i: int| 0 <= i < gone.len() implies self.pending@.contains_key((#[trigger] gone@[i])@.tx.key)
+                    && self.pending@[gone@[i]@.tx.key] == gone@[i]@ by {
+                    assert(keys_of(gone@).contains(keys_of(gone@)[i]));
+                }
+            }
+            self.pending.remove_all(&gone, self.base_fee);
+            self.index.forget(&gone);
+            proof {
+                lemma_expiring_gone(before, now, self.lanes@, keys_of(gone@).to_set());
+                self.model@ = now;
+            }
+        } else {
+            assert(keys_of(gone@).to_set() =~= Set::empty());
+            assert(now.txs =~= before.txs);
+        }
+        mined.append(&mut gone);
+        end
     }
 
     /// Adds what it takes out to mined, and what becomes pending to promoted.
@@ -1840,19 +1988,9 @@ impl<T> IndexedPool<T> {
         let ghost lanes = self.lanes@;
         assert(before.nonces.contains_key(l) <==> lanes.contains_key(l));
         if !self.lanes.contains_key(&l) {
-            assert forall|n: u64| !#[trigger] before.txs.contains_key(TxKey::Lane(l, n)) by {}
             proof {
-                lemma_lanes_used(before, lanes);
-                assert forall|key: TxKey| #[trigger] before.txs.contains_key(key) implies !in_lane(key, l) by {
-                    if in_lane(key, l) {
-                        assert(before.txs.contains_key(TxKey::Lane(l, key->Lane_1)));
-                    }
-                }
-                assert(after.txs =~= before.txs);
-                assert(after.nonces =~= before.nonces);
-                let none = Seq::<Stored<T>>::empty();
-                lemma_lists(before, l, seq![], none, |n: u64| n < nonce);
-                lemma_lists(after, l, seq![], none, |n: u64| before.is_promoted(TxKey::Lane(l, n), after));
+                lemma_no_lane(before, lanes, l, nonce);
+                assert(contents(Seq::<Stored<T>>::empty()) =~= seq![]);
             }
             return NonceUpdate { mined: Vec::new(), promoted: Vec::new() };
         }

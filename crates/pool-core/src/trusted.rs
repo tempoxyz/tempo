@@ -1,8 +1,7 @@
 //! What the proof takes for granted.
 //!
 //! In this crate, that is only what this file has: the types that the core uses from other crates,
-//! that hashing works, what BTreeMap::pop_first does, and that prefetch changes nothing. Verus
-//! rejects an assumption anywhere else.
+//! that hashing works, and what BTreeMap::pop_first does. Verus rejects an assumption anywhere else.
 //!
 //! Outside of this crate:
 //! - The caller fills in each [Tx](crate::Tx) with what the transaction really has.
@@ -17,9 +16,9 @@ use alloy_primitives::{
     Address, B256, FixedBytes,
     map::{DefaultHashBuilder, DefaultHasher, FbBuildHasher, FbHasher},
 };
+use std::collections::BTreeMap;
 #[cfg(verus_keep_ghost)]
 use std::hash::Hash;
-use std::{collections::BTreeMap, sync::Arc};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::{
@@ -89,23 +88,6 @@ pub(crate) fn pop_first<Key: Ord, Value>(map: &mut BTreeMap<Key, Value>) -> (pop
         },
 {
     map.pop_first()
-}
-
-/// Starts loading the value into the CPU cache, for when it is read soon. Changes nothing, so there is
-/// nothing to know about it.
-#[verifier::external_body]
-#[inline]
-pub(crate) fn prefetch<T>(value: &Arc<T>) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        // The reference count is right before the value.
-        let start = Arc::as_ptr(value).cast::<i8>().wrapping_sub(16);
-        for offset in (0..size_of::<T>() + 16).step_by(64) {
-            // SAFETY: Every x86-64 CPU has this instruction, and it accepts any address.
-            unsafe { _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(offset)) };
-        }
-    }
 }
 
 pub open spec fn keys_are_lawful() -> bool {

@@ -113,7 +113,7 @@ enum Group {
     Many(Box<Many>),
 }
 
-/// The newest is the last.
+/// Mostly, the newest is the last.
 struct Few(Vec<Fees>);
 
 /// An authority with more transactions than this gets a tree.
@@ -732,16 +732,16 @@ impl Few {
                 i = i + 1;
             }
         }
-        self.0.remove(i);
+        self.0.swap_remove(i);
         proof {
             assert forall|one: Fees| #[trigger] self.0@.contains(one) <==> all.contains(one) && one != fees by {
                 if self.0@.contains(one) {
                     let j = self.0@.index_of(one);
-                    assert(one == all[if j < i { j } else { j + 1 }]);
+                    assert(one == all[if j == i { all.len() - 1 } else { j }]);
                 }
                 if all.contains(one) && one != fees {
                     let j = all.index_of(one);
-                    assert(self.0@[if j < i { j } else { j - 1 }] == one);
+                    assert(self.0@[if j == all.len() - 1 { i as int } else { j }] == one);
                 }
             }
             assert(self@ =~= old(self)@.remove(fees));
@@ -1281,6 +1281,33 @@ impl AuthorityIndex {
                 assert(has(before, a, one) <==> listed_by(old(self)@, a).contains(one));
             }
             self.listed@ = listed;
+        }
+    }
+
+    /// Removes these. Each comes with the authorities it lists.
+    pub fn remove_all(&mut self, all: &Vec<(Fees, Listed)>)
+        requires
+            old(self).wf(),
+            forall|i: int, j: int| 0 <= i < j < all.len() ==> (#[trigger] all@[i]).0 != (#[trigger] all@[j]).0,
+            forall|i: int| 0 <= i < all.len() ==> old(self)@.contains_key((#[trigger] all@[i]).0) && old(self)@[all@[i].0]
+                == all@[i].1,
+        ensures
+            final(self).wf(),
+            forall|one: Fees| #[trigger] final(self)@.contains_key(one) <==> old(self)@.contains_key(one) && forall|i: int|
+                0 <= i < all.len() ==> (#[trigger] all@[i]).0 != one,
+            forall|one: Fees| #[trigger] final(self)@.contains_key(one) ==> final(self)@[one] == old(self)@[one],
+    {
+        for i in 0..all.len()
+            invariant
+                self.wf(),
+                forall|i: int, j: int| 0 <= i < j < all.len() ==> (#[trigger] all@[i]).0 != (#[trigger] all@[j]).0,
+                forall|j: int| i <= j < all.len() ==> self@.contains_key((#[trigger] all@[j]).0) && self@[all@[j].0]
+                    == all@[j].1,
+                forall|one: Fees| #[trigger] self@.contains_key(one) <==> old(self)@.contains_key(one) && forall|j: int|
+                    0 <= j < i ==> (#[trigger] all@[j]).0 != one,
+                forall|one: Fees| #[trigger] self@.contains_key(one) ==> self@[one] == old(self)@[one],
+        {
+            self.remove(all[i].0, &all[i].1);
         }
     }
 

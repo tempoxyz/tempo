@@ -55,7 +55,7 @@ About the rules themselves:
 - Verus, Z3 and vstd's specifications of the standard library.
 - `src/trusted.rs`: `NonceId`, `Address` and `B256` have lawful `Eq` and `Hash`, and alloy's hashers are
   deterministic. `BTreeMap::pop_first` takes out the entry with the lowest key; vstd has no
-  specification of it. `prefetch` changes nothing.
+  specification of it.
 - `AA2dPool`, which is not verified. It has to:
   - fill in each `Tx` with the right hash, storage slot, size, fees, authorities and nonce, which
     `pool_tx` does,

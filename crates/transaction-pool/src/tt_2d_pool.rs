@@ -503,8 +503,15 @@ pub(crate) fn changes_of(
         changes.push(Change { id, nonce });
     }
     for (slot, value) in slots.into_iter().flatten() {
+        let nonce = value.present_value;
+        // Expiring nonces use more slots than the one that marks each as used: a buffer with their
+        // hashes, and the marks of old ones, which go back to zero. A lane's nonce does neither.
+        let is_cleared = nonce.is_zero() && !value.previous_or_original_value.is_zero();
+        if is_cleared || nonce > U256::from(u64::MAX) {
+            continue;
+        }
         let id = NonceId::Slot((*slot).into());
-        let nonce = value.present_value.saturating_to();
+        let nonce = nonce.to();
         changes.push(Change { id, nonce });
     }
     // What only the orphaned blocks changed is back to what it was before them.
@@ -5053,6 +5060,39 @@ mod tests {
         assert_eq!(queued, 0);
 
         pool.assert_invariants();
+    }
+
+    #[test]
+    fn changes_of_skips_slots_that_hold_no_nonce() {
+        let slot = |n: u64| U256::from(n);
+        let storage = HashMap::from_iter([
+            (slot(1), StorageSlot::new_changed(U256::ZERO, U256::from(2))),
+            // An expiring nonce that is used now, and one whose mark is cleared.
+            (
+                slot(2),
+                StorageSlot::new_changed(U256::ZERO, U256::from(1_700_000_000u64)),
+            ),
+            (
+                slot(3),
+                StorageSlot::new_changed(U256::from(1_600_000_000u64), U256::ZERO),
+            ),
+            // A hash in the buffer of expiring nonces.
+            (slot(4), StorageSlot::new_changed(U256::ZERO, U256::MAX)),
+        ]);
+        let state = AddressMap::from_iter([(
+            NONCE_PRECOMPILE_ADDRESS,
+            BundleAccount::new(None, None, storage, AccountStatus::Changed),
+        )]);
+
+        let mut nonces: Vec<_> = changes_of(&state, None)
+            .into_iter()
+            .filter_map(|change| match change.id {
+                NonceId::Slot(slot) => Some((U256::from_be_bytes(slot.0), change.nonce)),
+                NonceId::Account(_) => None,
+            })
+            .collect();
+        nonces.sort();
+        assert_eq!(nonces, [(slot(1), 2), (slot(2), 1_700_000_000)]);
     }
 
     #[test]

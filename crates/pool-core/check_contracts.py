@@ -90,8 +90,8 @@ def main():
     if len(re.findall(r"\baxiom\b", code_of(TRUSTED))) != 1 or re.search(r"\bassume|\badmit\b", code_of(TRUSTED)):
         problems.append("trusted.rs: it assumes more than hashing_works")
     # The other external bodies there are types.
-    if re.findall(r"(?<!spec )\bfn (\w+)", code_of(TRUSTED)) != ["hashing_works", "pop_first", "prefetch"]:
-        problems.append("trusted.rs: it takes more functions for granted than pop_first and prefetch")
+    if re.findall(r"(?<!spec )\bfn (\w+)", code_of(TRUSTED)) != ["hashing_works", "pop_first"]:
+        problems.append("trusted.rs: it takes more functions for granted than pop_first")
     # Only spec and proof functions may have a body there, and only the interface declares others.
     for path in (SRC / "spec").rglob("*.rs"):
         for kind, name, end in re.findall(r"((?:[\w()]+ )*)\bfn (\w+)[^;{]*([;{])", code_of(path)):

@@ -2,7 +2,7 @@
 
 use crate::spec::*;
 #[cfg(verus_keep_ghost)]
-use crate::trusted::*;
+use crate::{lemmas::*, trusted::*};
 use alloy_primitives::{B256, map::FbBuildHasher};
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -49,12 +49,12 @@ pub open spec fn hashes_unique(txs: Map<TxKey, PooledTx>) -> bool {
 }
 
 impl<T> Index<T> {
-    pub closed spec fn wf(self) -> bool {
-        self.is_indexed(None)
+    pub open spec fn wf(self) -> bool {
+        self.is_indexed(Set::empty())
     }
 
-    /// Finds every transaction, except that this slot was taken out already.
-    pub closed spec fn is_indexed(self, taken: Option<B256>) -> bool {
+    /// Finds every transaction, except that these slots were taken out already.
+    pub closed spec fn is_indexed(self, taken: Set<TxKey>) -> bool {
         &&& keys_are_lawful()
         &&& hash_map_inv(&self.by_hash)
         &&& hash_map_inv(&self.expiring)
@@ -70,9 +70,10 @@ impl<T> Index<T> {
             let stored = self.expiring@[id];
             stored@.tx.key == TxKey::Expiring(id) && self@.contains_key(stored@.tx.key) && self@[stored@.tx.key] == stored@
         }
-        &&& forall|id: B256| #[trigger] self@.contains_key(TxKey::Expiring(id)) ==> taken == Some(id)
-            || self.expiring@.contains_key(id)
-        &&& taken matches Some(id) ==> !self.expiring@.contains_key(id)
+        &&& forall|id: B256| #[trigger] self@.contains_key(TxKey::Expiring(id)) ==> taken.contains(
+            TxKey::Expiring(id),
+        ) || self.expiring@.contains_key(id)
+        &&& forall|id: B256| #[trigger] self.expiring@.contains_key(id) ==> !taken.contains(TxKey::Expiring(id))
     }
 
     pub fn new() -> (index: Self)
@@ -212,41 +213,84 @@ impl<T> Index<T> {
     }
 
     /// Takes an expiring nonce transaction out by its slot. It is still found by its hash until
-    /// forget_taken.
-    pub fn take_expiring(&mut self, id: &B256) -> (taken: Option<Stored<T>>)
+    /// forget.
+    pub fn take_expiring(&mut self, id: &B256, Ghost(taken): Ghost<Set<TxKey>>) -> (found: Option<Stored<T>>)
         requires
-            old(self).wf(),
+            old(self).is_indexed(taken),
         ensures
             final(self)@ == old(self)@,
-            match taken {
+            match found {
                 Some(stored) => {
-                    &&& final(self).is_indexed(Some(*id))
-                    &&& stored@.tx.key == TxKey::Expiring(*id)
-                    &&& final(self)@.contains_key(stored@.tx.key) && final(self)@[stored@.tx.key] == stored@
+                    let key = TxKey::Expiring(*id);
+                    &&& final(self).is_indexed(taken.insert(key))
+                    &&& stored@.tx.key == key
+                    &&& !taken.contains(key)
+                    &&& final(self)@.contains_key(key) && final(self)@[key] == stored@
                 },
-                None => final(self).wf() && !final(self)@.contains_key(TxKey::Expiring(*id)),
+                None => final(self).is_indexed(taken) && (taken.contains(TxKey::Expiring(*id))
+                    || !final(self)@.contains_key(TxKey::Expiring(*id))),
             },
     {
         let ghost expiring = self.expiring@;
-        let taken = self.expiring.remove(id);
-        if taken.is_none() {
+        let found = self.expiring.remove(id);
+        if found.is_none() {
             assert(self.expiring@ =~= expiring);
         }
-        taken
+        found
     }
 
-    pub fn forget_taken(&mut self, stored: &Stored<T>, Ghost(id): Ghost<B256>)
+    /// Forgets the hash of one that take_expiring took out.
+    pub fn forget_taken(&mut self, stored: &Stored<T>, Ghost(taken): Ghost<Set<TxKey>>)
         requires
-            old(self).is_indexed(Some(id)),
-            stored@.tx.key == TxKey::Expiring(id),
+            old(self).is_indexed(taken),
+            taken.contains(stored@.tx.key),
             old(self)@.contains_key(stored@.tx.key),
             old(self)@[stored@.tx.key] == stored@,
         ensures
-            final(self).wf(),
+            final(self).is_indexed(taken.remove(stored@.tx.key)),
             final(self)@ == old(self)@.remove(stored@.tx.key),
     {
         self.by_hash.remove(&stored.tx.facts.hash);
         self.txs = Ghost(self@.remove(stored@.tx.key));
+    }
+
+    /// Forgets the hashes of those that take_expiring took out.
+    pub fn forget(&mut self, all: &Vec<Stored<T>>)
+        requires
+            old(self).is_indexed(keys_of(all@).to_set()),
+            are_some_of(old(self)@, all@),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.remove_keys(keys_of(all@).to_set()),
+    {
+        let ghost before = self@;
+        let ghost keys = keys_of(all@);
+        proof {
+            assert(keys.to_set().difference(keys.take(0).to_set()) =~= keys.to_set());
+            assert(before.remove_keys(keys.take(0).to_set()) =~= before);
+        }
+        for i in 0..all.len()
+            invariant
+                keys == keys_of(all@),
+                are_some_of(before, all@),
+                self.is_indexed(keys.to_set().difference(keys.take(i as int).to_set())),
+                self@ == before.remove_keys(keys.take(i as int).to_set()),
+        {
+            let ghost key = keys[i as int];
+            let ghost done = keys.take(i as int);
+            assert(keys.contains(key) && !done.contains(key));
+            self.forget_taken(&all[i], Ghost(keys.to_set().difference(done.to_set())));
+            proof {
+                assert(keys.take(i + 1) =~= done.push(key));
+                done.lemma_push_to_set_commute(key);
+                assert(keys.to_set().difference(done.to_set()).remove(key) =~= keys.to_set().difference(done.push(key).to_set()));
+                assert(self@ =~= before.remove_keys(done.push(key).to_set()));
+            }
+        }
+        proof {
+            assert(keys.take(all.len() as int) =~= keys);
+            assert(keys.to_set().difference(keys.to_set()) =~= Set::empty());
+        }
     }
 }
 
