@@ -215,6 +215,12 @@ impl TempoPooledTransaction {
         self.pool_facts.get_or_init(|| PoolFacts::new(self))
     }
 
+    /// Returns where [`Self::pool_facts`] are kept, without reading them.
+    #[inline]
+    pub(crate) fn pool_facts_cell(&self) -> &OnceLock<PoolFacts> {
+        &self.pool_facts
+    }
+
     /// Returns whether this is a payment transaction according to the T5-T14 builder criteria.
     pub fn is_payment_v2(&self) -> bool {
         self.is_payment_v2

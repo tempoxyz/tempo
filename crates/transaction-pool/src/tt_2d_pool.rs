@@ -658,6 +658,26 @@ impl PoolTx for PoolTxRef {
     fn share(&self) -> Self {
         self.clone()
     }
+
+    #[inline]
+    fn prefetch(&self) {
+        let facts = self.0.transaction.pool_facts_cell();
+        // The reference count is in the cache line before the transaction.
+        load_into_cache(Arc::as_ptr(&self.0).cast::<u8>().wrapping_sub(1), 1);
+        load_into_cache(std::ptr::from_ref(facts).cast(), size_of_val(facts));
+    }
+}
+
+/// Asks the CPU to load this memory, without waiting for it.
+#[inline]
+#[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables))]
+fn load_into_cache(start: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    for offset in (0..len).step_by(64) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: Every x86-64 CPU has this instruction, and it accepts any address.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(offset).cast()) };
+    }
 }
 
 fn transaction_of(stored: &Stored) -> &ValidTx {

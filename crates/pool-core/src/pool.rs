@@ -14,6 +14,9 @@ use vstd::std_specs::hash::*;
 
 verus! {
 
+/// How many changes of a block ahead transactions start loading from memory.
+const LOOKAHEAD: usize = 4;
+
 broadcast use group_hash_axioms;
 
 pub struct IndexedPool<T> {
@@ -1740,6 +1743,9 @@ impl<T: PoolTx> IndexedPool<T> {
             decreases changes.len() - i,
         {
             let change = changes[i];
+            if changes.len() - i > LOOKAHEAD {
+                self.prefetch(changes[i + LOOKAHEAD]);
+            }
             self.apply(change, &mut mined, &mut promoted);
             proof {
                 reveal_with_fuel(Seq::fold_left, 2);
@@ -1760,6 +1766,22 @@ impl<T: PoolTx> IndexedPool<T> {
             }
         }
         Updated { mined, promoted, evicted }
+    }
+
+    /// Starts loading the transaction that this change removes, while the changes before
+    /// it are applied. Otherwise each removal waits for memory on its own.
+    #[inline]
+    fn prefetch(&self, change: Change)
+        requires
+            self.wf(),
+    {
+        if let NonceId::Slot(slot) = change.id {
+            if change.nonce != 0 {
+                if let Some(stored) = self.index.get_expiring(&slot) {
+                    stored.tx.prefetch();
+                }
+            }
+        }
     }
 
     /// Adds what it takes out to mined, and what becomes pending to promoted.

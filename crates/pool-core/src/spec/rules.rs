@@ -98,6 +98,9 @@ pub trait PoolTx: Sized {
         ensures
             shared == *self,
     ;
+
+    /// Starts loading it into the CPU cache, for when it is read soon. Changes nothing else.
+    fn prefetch(&self);
 }
 
 /// A transaction in the pool.
