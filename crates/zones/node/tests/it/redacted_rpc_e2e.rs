@@ -1416,8 +1416,8 @@ async fn test_block_access_control() -> eyre::Result<()> {
     Ok(())
 }
 
-/// `eth_getBlockBy*` and `eth_subscribe("newHeads")` return exactly the caller's view of the
-/// full block: only the transactions it sent, in either transaction form.
+/// `eth_getBlockBy*` returns exactly the caller's view of the full block: only the transactions it
+/// sent, in either transaction form. `eth_subscribe("newHeads")` pushes the redacted header alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -1489,7 +1489,12 @@ async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
                 .await?;
             let view: zone_rpc::block_view::RpcBlock =
                 serde_json::from_value(resp["result"].clone())?;
-            zone_rpc::block_view::verify(&source, |sender| sender == owner, full, &view)?;
+            zone_rpc::block_view::test_utils::verify(
+                &source,
+                |sender| sender == owner,
+                full,
+                &view,
+            )?;
             let hashes = view.transactions.hashes().collect::<Vec<_>>();
             assert_eq!(hashes, [owner_hash], "{method} full={full}");
         }
@@ -1502,10 +1507,9 @@ async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
             break notification;
         }
     };
-    let view: zone_rpc::block_view::RpcBlock =
-        serde_json::from_value(notification["params"]["result"].clone())?;
-    zone_rpc::block_view::verify(&source, |sender| sender == owner, false, &view)?;
-    assert_eq!(view.transactions.hashes().collect::<Vec<_>>(), [owner_hash]);
+    let head = &notification["params"]["result"];
+    assert_eq!(head["gasUsed"], "0x0");
+    assert!(head.get("transactions").is_none(), "{head}");
 
     Ok(())
 }

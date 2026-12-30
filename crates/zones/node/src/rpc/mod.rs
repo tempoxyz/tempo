@@ -108,7 +108,7 @@ use zone_precompiles::{is_zone_precompile, zone_identity::audit_reads};
 use zone_primitives::constants::MAX_WITHDRAWAL_GAS_LIMIT;
 use zone_rpc::{
     auth::AuthContext,
-    block_view::filter_block,
+    block_view::{filter_block, redact_header},
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
@@ -1865,59 +1865,40 @@ where
         })
     }
 
-    /// Each new block as the subscriber sees it, with the hashes of the transactions it may read:
-    /// the header fields a `newHeads` client expects, plus `transactions` as `eth_getBlockByHash`
-    /// returns them with `full` unset.
-    fn ws_subscribe_new_heads(&self, auth: AuthContext) -> BoxWsSubscriptionFut<'_> {
+    fn ws_subscribe_new_heads(&self, _auth: AuthContext) -> BoxWsSubscriptionFut<'_> {
         Box::pin(async move {
             let api = self.eth.api.clone();
-            let caller = auth.caller;
-            let stream = self
-                .eth
-                .api
-                .provider()
+            let provider = self.eth.api.provider().clone();
+            let stream = provider
                 .canonical_state_stream()
-                // Built in order on a blocking task; a failed view is skipped, not fatal.
-                .then(move |new_chain| {
+                .flat_map(move |new_chain| {
                     let api = api.clone();
-                    async move {
-                        let views = api
-                            .spawn_blocking_io(move |api| {
-                                let committed = new_chain.committed();
-                                Ok(read_access::readable_accounts(
-                                    api.provider(),
-                                    caller,
-                                    committed
-                                        .blocks_iter()
-                                        .flat_map(|block| block.senders().iter().copied()),
-                                )
-                                .map(|readable| {
-                                    committed
-                                        .blocks_iter()
-                                        .filter_map(|block| {
-                                            redact_block(&api, block.as_ref(), false, &readable)
-                                                .and_then(|view| to_raw(&view))
-                                                .inspect_err(|err| {
-                                                    let hash = block.hash();
-                                                    tracing::error!(%hash, ?err, "failed to build newHeads block view");
-                                                })
-                                                .ok()
-                                        })
-                                        .map(Ok)
-                                        .collect::<Vec<_>>()
-                                }))
-                            })
-                            .await
-                            .map_err(JsonRpcError::from)
-                            .and_then(|views| views.map_err(eyre_internal))
-                            .unwrap_or_else(|err| {
-                                tracing::error!(?err, "failed to build newHeads block views");
-                                Vec::new()
-                            });
-                        futures::stream::iter(views)
-                    }
+                    let headers = new_chain
+                        .committed()
+                        .blocks_iter()
+                        .filter_map(move |block| {
+                            match api.converter().convert_header(
+                                block.clone_sealed_header(),
+                                Some(block.rlp_length()),
+                            ) {
+                                Ok(header) => Some(header),
+                                Err(err) => {
+                                    tracing::error!(
+                                        target: "rpc",
+                                        %err,
+                                        "Failed to convert header"
+                                    );
+                                    None
+                                }
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    futures::stream::iter(headers)
                 })
-                .flatten();
+                .map(move |mut header| {
+                    redact_header(&mut header);
+                    to_raw(&header)
+                });
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
             Ok(stream)
         })

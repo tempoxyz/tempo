@@ -201,5 +201,6 @@ test-utils = [
   "zone-chainspec/test-utils",
   "zone-node/test-utils",
   "zone-precompiles/test-utils",
+  "zone-rpc/test-utils",
   "tempo-alloy/test-utils",
 ]
