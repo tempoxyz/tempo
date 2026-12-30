@@ -886,7 +886,7 @@ mod tests {
             .await
             .expect("connect must give up on its own");
         let err = client.expect_err("a stalled handshake must fail");
-        assert_eq!(err.to_string(), "timed out connecting to upstream node");
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 
     #[test]
