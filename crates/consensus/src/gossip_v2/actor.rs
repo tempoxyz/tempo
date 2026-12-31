@@ -395,6 +395,46 @@ struct Successor {
     receipt: Receipt,
 }
 
+/// Everything the actor sends out: frames to peers, closed connections,
+/// reputation changes and metrics.
+///
+/// Kept apart from the peer map so that a handler can call it while it holds
+/// a peer's state.
+struct Outbox<P> {
+    sender: TransportSender,
+    peer_control: P,
+    metrics: Metrics,
+}
+
+impl<P: PeerControl> Outbox<P> {
+    /// Queues a request for `peer`.
+    ///
+    /// A request that cannot be queued leaves the two sides with different
+    /// views of the link, so the connection is closed and both start over.
+    fn send(&self, peer: Session, message: &wire::Message) -> bool {
+        let frame = wire::encode(message);
+        let sent = self.sender.try_send(peer, Delivery::Ordered, frame).is_ok();
+        if !sent {
+            self.metrics.relay_dropped.inc();
+            self.disconnect(peer);
+        }
+        sent
+    }
+
+    fn penalize(&self, peer: Session) {
+        self.peer_control.penalize(peer.peer_id);
+        self.metrics.penalties.inc();
+    }
+
+    /// Closes the connection behind `peer` and leaves the peer's reputation
+    /// alone. The peer may connect again, and a connection it has already
+    /// replaced this one with stays up.
+    fn disconnect(&self, peer: Session) {
+        self.sender.close(peer);
+        self.metrics.disconnects.inc();
+    }
+}
+
 /// Inputs and limits for the gossip actor.
 pub(crate) struct Config<K, P, M = crate::alias::marshal::Mailbox> {
     /// Maximum inbound certificate judgements per second across all peers.
@@ -430,14 +470,24 @@ pub(super) fn init<TContext, K, P, M>(
 where
     TContext: Clock + RuntimeMetrics + Spawner,
 {
+    let Config {
+        verify_rate,
+        transport,
+        ingest,
+        epoch_strategy,
+        finalized_floor,
+        peer_control,
+        driver,
+        marshal,
+    } = config;
+
     let metrics = Metrics::init(&context);
-    let quota = Quota::per_second(config.verify_rate);
+    let quota = Quota::per_second(verify_rate);
     let limiter_context = context.child("verify_limiter");
-    let info = config
-        .epoch_strategy
-        .containing(config.finalized_floor)
+    let info = epoch_strategy
+        .containing(finalized_floor)
         .expect("fixed epoch strategy supports every height");
-    let latest_processed_epoch = if info.last() == config.finalized_floor {
+    let latest_processed_epoch = if info.last() == finalized_floor {
         info.epoch().next()
     } else {
         info.epoch()
@@ -446,8 +496,13 @@ where
     Actor {
         verify_limiter: RateLimiter::direct_with_clock(quota, limiter_context),
         context: ContextCell::new(context),
-        config,
+        ingest,
+        epoch_strategy,
+        driver,
+        marshal,
         mailbox,
+        control: transport.control,
+        frames: transport.frames,
         latest_processed_epoch,
         peers: BTreeMap::new(),
         regraft_at: BTreeMap::new(),
@@ -465,14 +520,29 @@ where
         rotated_at: None,
         deadline: OptionFuture::none(),
         deadline_at: None,
-        metrics,
+        outbox: Outbox {
+            sender: transport.sender,
+            peer_control,
+            metrics,
+        },
     }
 }
 
 pub(crate) struct Actor<TContext: Clock, K, P, M = crate::alias::marshal::Mailbox> {
     context: ContextCell<TContext>,
-    config: Config<K, P, M>,
+    /// See [`Config::ingest`].
+    ingest: bool,
+    /// See [`Config::epoch_strategy`].
+    epoch_strategy: FixedEpocher,
+    /// See [`Config::driver`].
+    driver: K,
+    /// See [`Config::marshal`].
+    marshal: M,
     mailbox: mpsc::UnboundedReceiver<Message>,
+    /// Peer lifecycle events from the transport.
+    control: mpsc::UnboundedReceiver<PeerEvent>,
+    /// Inbound frames from the transport.
+    frames: mpsc::Receiver<Frame>,
 
     /// Keying peer state by session keeps queued frames and pending judgements
     /// from being attributed to a reconnect with the same peer ID.
@@ -525,7 +595,7 @@ pub(crate) struct Actor<TContext: Clock, K, P, M = crate::alias::marshal::Mailbo
     deadline_at: Option<SystemTime>,
 
     verify_limiter: RateLimiter<TContext>,
-    metrics: Metrics,
+    outbox: Outbox<P>,
 }
 
 impl<TContext, K, P, M> Actor<TContext, K, P, M>
@@ -564,11 +634,11 @@ where
                     self.on_deadline();
                 }
 
-                Some(event) = self.config.transport.control.recv() => self.on_peer(event),
+                Some(event) = self.control.recv() => self.on_peer(event),
 
                 Some(message) = self.mailbox.recv() => self.on_message(message).await,
 
-                Some(frame) = self.config.transport.frames.recv() => self.on_frame(frame),
+                Some(frame) = self.frames.recv() => self.on_frame(frame),
             }
 
             // The certificates that waited are judged first, so that only
@@ -590,32 +660,27 @@ where
                 let mut state = Peer::new();
 
                 if let Some(latest) = &self.latest {
-                    match state.tell(
-                        &self.config.transport.sender,
-                        peer,
-                        latest.round,
-                        &latest.announce,
-                    ) {
+                    match state.tell(&self.outbox.sender, peer, latest.round, &latest.announce) {
                         Ok(true) => {
-                            self.metrics.relayed.inc();
+                            self.outbox.metrics.relayed.inc();
                         }
                         Ok(false) => {}
                         Err(_) => {
-                            self.metrics.relay_dropped.inc();
+                            self.outbox.metrics.relay_dropped.inc();
                         }
                     }
                 }
 
                 self.peers.insert(peer, state);
-                self.metrics.peers.set(self.peers.len() as i64);
+                self.outbox.metrics.peers.set(self.peers.len() as i64);
             }
             PeerEvent::Down(peer) => {
                 if self.peers.remove(&peer).is_some() {
                     if self.parent.take_if(|parent| parent.peer == peer).is_some() {
                         debug!(peer = %peer.peer_id, "parent disconnected");
-                        self.metrics.parent_changed(false);
+                        self.outbox.metrics.parent_changed(false);
                     }
-                    self.metrics.peers.set(self.peers.len() as i64);
+                    self.outbox.metrics.peers.set(self.peers.len() as i64);
                     self.update_slot_metrics();
                     self.update_pushing_metric();
                 }
@@ -631,13 +696,13 @@ where
         } = frame;
 
         if !self.peers.contains_key(&peer) {
-            self.metrics.dropped_disconnected_peer.inc();
+            self.outbox.metrics.dropped_disconnected_peer.inc();
             return;
         }
 
         let Ok(message) = wire::decode(&frame) else {
-            self.metrics.dropped_malformed.inc();
-            self.penalize(peer);
+            self.outbox.metrics.dropped_malformed.inc();
+            self.outbox.penalize(peer);
             return;
         };
 
@@ -658,7 +723,7 @@ where
             .get_mut(&peer)
             .expect("on_frame checked that the peer is connected");
 
-        let source = if self.config.ingest {
+        let source = if self.ingest {
             state.link.on_certificate()
         } else {
             None
@@ -666,8 +731,8 @@ where
         // A validator asks for nothing. A certificate that was not asked for
         // closes the connection and leaves the peer's reputation alone.
         let Some(source) = source else {
-            self.metrics.unsolicited.inc();
-            self.disconnect(peer);
+            self.outbox.metrics.unsolicited.inc();
+            self.outbox.disconnect(peer);
             return;
         };
         state.answer_due = None;
@@ -676,10 +741,10 @@ where
         {
             parent.pushed = true;
         }
-        let receipt = self.metrics.received(source, round);
+        let receipt = self.outbox.metrics.received(source, round);
 
         if state.sent_round.is_some_and(|sent| sent >= round) {
-            self.metrics.dropped_replay.inc();
+            self.outbox.metrics.dropped_replay.inc();
             self.schedule_rescue();
             return;
         }
@@ -694,7 +759,7 @@ where
         self.schedule_rescue();
 
         if round <= self.latest_verified_round {
-            self.metrics.dropped_stale.inc();
+            self.outbox.metrics.dropped_stale.inc();
             return;
         }
 
@@ -726,7 +791,7 @@ where
                         receipt,
                     };
                     if state.successor.replace(successor).is_some() {
-                        self.metrics.dropped_locked_replacement.inc();
+                        self.outbox.metrics.dropped_locked_replacement.inc();
                     }
                     return;
                 }
@@ -781,7 +846,7 @@ where
     }
 
     fn on_announce(&mut self, peer: Session, round: Round) {
-        if !self.config.ingest {
+        if !self.ingest {
             return;
         }
 
@@ -792,13 +857,13 @@ where
             .get_mut(&peer)
             .expect("on_frame checked that the peer is connected");
         if state.has_seen(round) {
-            self.metrics.dropped_replay.inc();
+            self.outbox.metrics.dropped_replay.inc();
             return;
         }
         state.observe(round);
 
         if round <= self.latest_verified_round {
-            self.metrics.dropped_stale.inc();
+            self.outbox.metrics.dropped_stale.inc();
             return;
         }
         // While a certificate waits for its epoch, newer ones would wait too.
@@ -807,7 +872,7 @@ where
             return;
         }
 
-        self.metrics.announced(round, peer.peer_id, now);
+        self.outbox.metrics.announced(round, peer.peer_id, now);
         self.follow_up(peer, now);
     }
 
@@ -869,7 +934,7 @@ where
 
     /// Asks `peer` to push every certificate and makes it the parent.
     fn graft(&mut self, peer: Session, now: SystemTime) {
-        if !self.send(peer, &wire::Message::Graft) {
+        if !self.outbox.send(peer, &wire::Message::Graft) {
             return;
         }
         let state = self
@@ -888,8 +953,8 @@ where
             pushed: false,
         });
         debug!(peer = %peer.peer_id, "grafted parent");
-        self.metrics.grafts.inc();
-        self.metrics.parent_changed(true);
+        self.outbox.metrics.grafts.inc();
+        self.outbox.metrics.parent_changed(true);
     }
 
     /// Asks the parent to stop pushing and leaves this node without a parent.
@@ -897,8 +962,8 @@ where
         let Some(parent) = self.parent.take() else {
             return;
         };
-        self.metrics.parent_changed(false);
-        if !self.send(parent.peer, &wire::Message::Prune) {
+        self.outbox.metrics.parent_changed(false);
+        if !self.outbox.send(parent.peer, &wire::Message::Prune) {
             return;
         }
         let state = self
@@ -910,11 +975,11 @@ where
         state.choke_due = Some(due);
         self.arm(due);
         debug!(peer = %parent.peer.peer_id, "pruned parent");
-        self.metrics.prunes.inc();
+        self.outbox.metrics.prunes.inc();
     }
 
     fn on_choke(&mut self, peer: Session) {
-        if !self.config.ingest {
+        if !self.ingest {
             return;
         }
 
@@ -944,10 +1009,10 @@ where
                 }
                 self.defer_graft(peer.peer_id, now);
                 if self.parent.take_if(|parent| parent.peer == peer).is_some() {
-                    self.metrics.parent_changed(false);
+                    self.outbox.metrics.parent_changed(false);
                 }
                 debug!(peer = %peer.peer_id, "peer refused graft or stopped pushing");
-                self.metrics.choked.inc();
+                self.outbox.metrics.choked.inc();
             }
             Choked::Prune => state.choke_due = None,
             Choked::Nothing => {}
@@ -971,8 +1036,8 @@ where
 
         if pushed >= MAX_PUSHED_PEERS {
             debug!(peer = %peer.peer_id, "refused graft");
-            self.metrics.grafts_refused.inc();
-            self.send(peer, &wire::Message::Choke);
+            self.outbox.metrics.grafts_refused.inc();
+            self.outbox.send(peer, &wire::Message::Choke);
             self.rotate();
             return;
         }
@@ -983,18 +1048,13 @@ where
         state.pushed_ticket = self.next_pushed_ticket;
         self.next_pushed_ticket += 1;
         if let Some(latest) = &self.latest {
-            match state.offer(
-                &self.config.transport.sender,
-                peer,
-                latest.round,
-                &latest.certificate,
-            ) {
+            match state.offer(&self.outbox.sender, peer, latest.round, &latest.certificate) {
                 Ok(true) => {
-                    self.metrics.relayed.inc();
+                    self.outbox.metrics.relayed.inc();
                 }
                 Ok(false) => {}
                 Err(_) => {
-                    self.metrics.relay_dropped.inc();
+                    self.outbox.metrics.relay_dropped.inc();
                 }
             }
         }
@@ -1033,7 +1093,7 @@ where
         let state = self.peers.get_mut(&peer).expect("peer is connected");
         if state.link.stop() {
             debug!(peer = %peer.peer_id, "stopped pushing");
-            self.send(peer, &wire::Message::Choke);
+            self.outbox.send(peer, &wire::Message::Choke);
             self.update_pushing_metric();
         }
     }
@@ -1109,8 +1169,7 @@ where
 
         if let Some(latest) = newer.filter(|_| allowed)
             && self
-                .config
-                .transport
+                .outbox
                 .sender
                 .try_send(peer, CERTIFICATE, latest.certificate.clone())
                 .is_ok()
@@ -1123,7 +1182,7 @@ where
             state.answered_at = Some(now);
             state.waiting_since = None;
             self.answers_full_at = self.answers_full_at.max(now) + ANSWER_INTERVAL;
-            self.metrics.requests_answered.inc();
+            self.outbox.metrics.requests_answered.inc();
             return;
         }
 
@@ -1138,27 +1197,8 @@ where
         }
 
         // Every request is answered, so the peer knows not to wait.
-        self.metrics.requests_refused.inc();
-        self.send(peer, &wire::Message::Choke);
-    }
-
-    /// Queues a request for `peer`.
-    ///
-    /// A request that cannot be queued leaves the two sides with different
-    /// views of the link, so the connection is closed and both start over.
-    fn send(&mut self, peer: Session, message: &wire::Message) -> bool {
-        let frame = wire::encode(message);
-        let sent = self
-            .config
-            .transport
-            .sender
-            .try_send(peer, Delivery::Ordered, frame)
-            .is_ok();
-        if !sent {
-            self.metrics.relay_dropped.inc();
-            self.disconnect(peer);
-        }
-        sent
+        self.outbox.metrics.requests_refused.inc();
+        self.outbox.send(peer, &wire::Message::Choke);
     }
 
     /// Wakes the actor at `at` unless it already wakes earlier.
@@ -1173,20 +1213,16 @@ where
     fn on_deadline(&mut self) {
         let now = self.context.current();
 
-        let mut silent = Vec::new();
         for (peer, state) in &mut self.peers {
             // The request stays open on the link, which leaves the peer out
             // until it answers.
             if state.answer_due.take_if(|due| *due <= now).is_some() {
-                self.metrics.requests_unanswered.inc();
+                self.outbox.metrics.requests_unanswered.inc();
             }
+            // The peer kept the right to push after it was told to stop.
             if state.choke_due.take_if(|due| *due <= now).is_some() {
-                silent.push(*peer);
+                self.outbox.disconnect(*peer);
             }
-        }
-        // The peer kept the right to push after it was told to stop.
-        for peer in silent {
-            self.disconnect(peer);
         }
 
         self.rescue(now);
@@ -1254,15 +1290,12 @@ where
 
         // A peer is asked once for what it announced, also if the request
         // cannot be queued. Only its refusal has it asked again.
-        self.peers
-            .get_mut(&peer)
-            .expect("the peer was just found")
-            .ask_at = None;
+        let state = self.peers.get_mut(&peer).expect("the peer was just found");
+        state.ask_at = None;
         let after = self.latest_verified_round;
-        if !self.send(peer, &wire::Message::Get { after }) {
+        if !self.outbox.send(peer, &wire::Message::Get { after }) {
             return;
         }
-        let state = self.peers.get_mut(&peer).expect("the peer was just found");
         state.link.get();
         let due = now + ANSWER_WITHIN;
         state.answer_due = Some(due);
@@ -1273,7 +1306,7 @@ where
         self.rescued_at = Some(now);
         self.arm(due);
         debug!(peer = %peer.peer_id, %after, "requested late certificate");
-        self.metrics.rescues.inc();
+        self.outbox.metrics.rescues.inc();
     }
 
     /// Wakes the actor when [`Self::rescue`] next has something to do.
@@ -1360,7 +1393,7 @@ where
             rescued,
             "replaced slow parent",
         );
-        self.metrics.parent_changes.inc();
+        self.outbox.metrics.parent_changes.inc();
     }
 
     /// Whether a certificate waits for the scheme of an epoch this node has not
@@ -1377,7 +1410,7 @@ where
     async fn on_message(&mut self, message: Message) {
         match message {
             Message::FinalizedTip { round, height } => {
-                let Some(certificate) = self.config.marshal.get_finalization(height).await else {
+                let Some(certificate) = self.marshal.get_finalization(height).await else {
                     debug!(%height, "finalized tip is missing its persisted certificate");
                     return;
                 };
@@ -1390,7 +1423,6 @@ where
             }
             Message::FinalizedBlock { height } => {
                 let info = self
-                    .config
                     .epoch_strategy
                     .containing(height)
                     .expect("fixed epoch strategy supports every height");
@@ -1480,10 +1512,12 @@ where
         }
 
         self.latest_verified_round = round;
-        self.metrics
+        self.outbox
+            .metrics
             .latest_verified_epoch
             .set(round.epoch().get() as i64);
-        self.metrics
+        self.outbox
+            .metrics
             .latest_verified_view
             .set(round.view().get() as i64);
 
@@ -1534,7 +1568,7 @@ where
         };
 
         if let Err(not_until) = self.verify_limiter.check() {
-            self.metrics.shed.inc();
+            self.outbox.metrics.shed.inc();
             let wait = not_until.wait_time_from(self.context.current());
             self.budget_wakeup.replace(self.context.sleep(wait).boxed());
             return;
@@ -1561,11 +1595,11 @@ where
             )
         };
 
-        let receiver = self.config.driver.process_certificate(certificate);
+        let receiver = self.driver.process_certificate(certificate);
         self.pending
             .replace(async move { (pending, receiver.await.ok()) }.boxed());
 
-        self.metrics.dispatched.inc();
+        self.outbox.metrics.dispatched.inc();
     }
 
     /// Picks the ready peer that has waited longest.
@@ -1600,7 +1634,7 @@ where
             // No result will arrive. Settle the frame so the actor does not send
             // the same slot again on every loop and consume the full budget.
             debug!("no judgement for certificate; treating it as settled");
-            self.metrics.unanswered.inc();
+            self.outbox.metrics.unanswered.inc();
             let _peers = self.remove_certificate_slots(pending.id);
             return;
         };
@@ -1619,7 +1653,7 @@ where
                         .map(|first| field::debug(now.duration_since(first.at).unwrap_or_default())),
                     "verified certificate",
                 );
-                self.metrics.verified(
+                self.outbox.metrics.verified(
                     pending.receipt,
                     pending.round,
                     self.parent
@@ -1635,11 +1669,11 @@ where
                     self.on_delivered(pending.peer, pending.round);
                 }
                 self.advance_latest_verified_round(pending.round);
-                self.metrics.settled.inc();
+                self.outbox.metrics.settled.inc();
                 self.promote(pending.peer, successor);
             }
             Err(CertificateError::Invalid) => {
-                self.metrics.invalid.inc();
+                self.outbox.metrics.invalid.inc();
                 let mut peers = self.remove_certificate_slots(pending.id);
                 // Reputation belongs to the peer. If a new session submitted
                 // the same invalid certificate, penalize the sender only once.
@@ -1650,11 +1684,11 @@ where
                     peers.push(pending.peer);
                 }
                 for peer in peers {
-                    self.penalize(peer);
+                    self.outbox.penalize(peer);
                     // The peer sent this because it was asked to. Stop asking
                     // it.
                     if self.peers.contains_key(&peer) {
-                        self.disconnect(peer);
+                        self.outbox.disconnect(peer);
                     }
                 }
             }
@@ -1662,7 +1696,7 @@ where
                 // The driver verified this round another way and did not check
                 // this certificate, so its sender delivered nothing.
                 self.advance_latest_verified_round(pending.round);
-                self.metrics.dropped_stale.inc();
+                self.outbox.metrics.dropped_stale.inc();
                 self.promote(pending.peer, successor);
             }
             Err(CertificateError::NeedsScheme { epoch }) => {
@@ -1670,7 +1704,7 @@ where
                 // honest after an identity rotation. A boundary update can race
                 // with this judgement, so check the retained watermark after
                 // quarantining instead of relying only on the update.
-                self.metrics.needs_scheme.inc();
+                self.outbox.metrics.needs_scheme.inc();
                 if self.quarantine(&pending, epoch) {
                     // The certificate that followed needs the same scheme or
                     // a later one, so it waits with this one.
@@ -1702,14 +1736,14 @@ where
             return;
         };
         if successor.certificate.round() <= self.latest_verified_round {
-            self.metrics.dropped_stale.inc();
+            self.outbox.metrics.dropped_stale.inc();
             return;
         }
         let Some(state) = self.peers.get_mut(&peer) else {
             return;
         };
         if state.slot.is_some() {
-            self.metrics.dropped_locked_replacement.inc();
+            self.outbox.metrics.dropped_locked_replacement.inc();
             return;
         }
         state.slot = Some(Slot {
@@ -1726,7 +1760,7 @@ where
         let Some(latest) = &self.latest else {
             return;
         };
-        let sender = &self.config.transport.sender;
+        let sender = &self.outbox.sender;
         let mut sent = 0u64;
         let mut full = 0u64;
         for (peer, state) in &mut self.peers {
@@ -1742,8 +1776,8 @@ where
             }
         }
 
-        self.metrics.relayed.inc_by(sent);
-        self.metrics.relay_dropped.inc_by(full);
+        self.outbox.metrics.relayed.inc_by(sent);
+        self.outbox.metrics.relay_dropped.inc_by(full);
     }
 
     /// Removes every slot that holds the same certificate and returns the owning peers.
@@ -1799,8 +1833,8 @@ where
             }
         }
 
-        self.metrics.slots.set(slots);
-        self.metrics.quarantined.set(quarantined);
+        self.outbox.metrics.slots.set(slots);
+        self.outbox.metrics.quarantined.set(quarantined);
     }
 
     fn update_pushing_metric(&self) {
@@ -1809,19 +1843,6 @@ where
             .values()
             .filter(|state| state.link.is_pushing())
             .count();
-        self.metrics.pushing.set(pushing as i64);
-    }
-
-    fn penalize(&mut self, peer: Session) {
-        self.config.peer_control.penalize(peer.peer_id);
-        self.metrics.penalties.inc();
-    }
-
-    /// Closes the connection behind `peer` and leaves the peer's reputation
-    /// alone. The peer may connect again, and a connection it has already
-    /// replaced this one with stays up.
-    fn disconnect(&mut self, peer: Session) {
-        self.config.transport.sender.close(peer);
-        self.metrics.disconnects.inc();
+        self.outbox.metrics.pushing.set(pushing as i64);
     }
 }
