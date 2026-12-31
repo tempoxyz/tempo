@@ -262,8 +262,9 @@ impl TipFeeManager {
 
     /// Mints LP tokens by depositing validator-token into a pool.
     ///
-    /// On first deposit the pool is initialized with equal reserves and [`MIN_LIQUIDITY`] is
-    /// permanently locked. Subsequent deposits mint pro-rata to existing supply. Both tokens
+    /// On first deposit the whole amount goes to the validator-token reserve, the LP share is half
+    /// the deposit minus [`MIN_LIQUIDITY`], and [`MIN_LIQUIDITY`] is permanently locked.
+    /// Subsequent deposits mint pro-rata to existing supply. Both tokens
     /// must be distinct, USD-denominated TIP-20s.
     ///
     /// NOTE: Validators who also provide liquidity have an information advantage over non-validator
@@ -482,16 +483,6 @@ impl TipFeeManager {
                 .ok_or(TempoPrecompileError::under_overflow())?,
         )?;
         let total_supply = self.get_total_supply(pool_id)?;
-        #[cfg(feature = "fuzz")]
-        antithesis_sdk::assert_always_or_unreachable!(
-            liquidity <= total_supply,
-            "Fee AMM LP burn stays within the pool's LP total supply",
-            &serde_json::json!({
-                "pool_id": pool_id.to_string(),
-                "liquidity": liquidity.to_string(),
-                "total_supply": total_supply.to_string(),
-            })
-        );
         self.set_total_supply(
             pool_id,
             total_supply

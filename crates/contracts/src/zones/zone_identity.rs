@@ -40,8 +40,8 @@ crate::sol! {
         function setL1Policy(uint64 orgId, address[] calldata tokens, L1Policy policy) external;
         function setReader(uint64 orgId, address[] calldata readers, bool allowed) external;
 
-        // Views. Membership is visible to whoever may read the account and to the registrar; an org's
-        // admin, edges, targets and policy to its admin, its readers and the registrar.
+        // Views. Membership is visible to whoever may read the account; an org's admin, edges,
+        // targets and policy to its admin and its readers.
         function orgAdmin(uint64 orgId) external view returns (address);
         function orgOf(address account) external view returns (uint64 orgId);
         function edge(uint64 fromOrg, uint64 toOrg, address token) external view returns (bool allowed);

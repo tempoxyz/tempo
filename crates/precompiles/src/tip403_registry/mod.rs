@@ -22,6 +22,7 @@ use tempo_precompiles_macros::{Storable, contract};
 
 use crate::{
     RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
+    account_keychain::AccountKeychain,
     error::{Result, TempoPrecompileError},
     storage::{Handler, Mapping},
     tip20::TIP20Token,
@@ -508,6 +509,10 @@ impl TIP403Registry {
     ) -> Result<()> {
         if msg_sender.is_virtual() {
             return Err(TIP403RegistryError::virtual_address_not_allowed().into());
+        }
+
+        if self.storage.spec().is_t16() && AccountKeychain::new().is_access_key_call(msg_sender)? {
+            return Err(TIP403RegistryError::unauthorized().into());
         }
 
         let recovery_address = call.recoveryAuthority;
@@ -1310,6 +1315,44 @@ mod tests {
                     recoveryAuthority: recovery,
                 },
             )]);
+
+            Ok(())
+        })
+    }
+
+    #[test_case(TempoHardfork::T15, Address::random(), true, true ; "pre_t16_access_key")]
+    #[test_case(TempoHardfork::T16, Address::random(), true, false ; "t16_access_key")]
+    #[test_case(TempoHardfork::T16, Address::ZERO, true, true ; "t16_root_key")]
+    #[test_case(TempoHardfork::T16, Address::random(), false, true ; "t16_contract_caller")]
+    fn test_set_receive_policy_access_key(
+        spec: TempoHardfork,
+        transaction_key: Address,
+        caller_is_origin: bool,
+        allowed: bool,
+    ) -> eyre::Result<()> {
+        let [account, recovery] = actors();
+        with_storage(spec, || {
+            let mut keychain = AccountKeychain::new();
+            keychain.set_tx_origin(if caller_is_origin {
+                account
+            } else {
+                Address::random()
+            })?;
+            keychain.set_transaction_key(transaction_key)?;
+
+            let result = TIP403Registry::new().set_receive_policy(
+                account,
+                ITIP403Registry::setReceivePolicyCall {
+                    senderPolicyId: REJECT_ALL_POLICY_ID,
+                    tokenFilterId: ALLOW_ALL_POLICY_ID,
+                    recoveryAuthority: recovery,
+                },
+            );
+            if allowed {
+                result?;
+            } else {
+                assert_eq!(result, Err(TIP403RegistryError::unauthorized().into()));
+            }
 
             Ok(())
         })

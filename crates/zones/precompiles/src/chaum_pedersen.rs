@@ -34,7 +34,7 @@ pub(crate) fn charge_gas() -> tempo_precompiles::Result<()> {
 /// Verify a Chaum-Pedersen DLOG equality proof on secp256k1.
 ///
 /// Proves knowledge of scalar `x` such that `pubSeq = x*G` AND `sharedSecret = x*ephemeralPub`.
-pub(crate) fn verify(
+pub fn verify(
     ephemeral_pub_x: &[u8; 32],
     ephemeral_pub_y_parity: u8,
     shared_secret_x: &[u8; 32],

@@ -64,7 +64,7 @@ use tempo_payload_types::{
     Estimator, TempoBuiltPayload, TempoPayloadAttributes, ValidationLatencyWorkload,
     estimator::FinishedBuild,
 };
-use tempo_primitives::{TempoHeader, TempoReceipt, TempoTxEnvelope};
+use tempo_primitives::{AASigned, TempoHeader, TempoReceipt, TempoTxEnvelope};
 use tempo_transaction_pool::{
     StateAwareBestTransactions, TempoTransactionPool, best::BestTransaction,
     transaction::TempoPoolTransactionError,
@@ -78,6 +78,11 @@ use tracing::{Level, Span, debug, debug_span, info, instrument, trace, warn};
 /// this margin together with known transaction, withdrawal, and extra-data lengths for Osaka size
 /// checks and pacing estimates.
 const NON_TRANSACTION_SIZE_ESTIMATE: usize = 2048;
+
+/// Most SLH-DSA signature verifications (TIP-1190) the builder includes in one block, as counted by
+/// [`AASigned::slh_dsa_verification_count`]. This bounds the time a block's SLH-DSA verification
+/// takes; it is builder policy, not a consensus rule.
+pub const MAX_BLOCK_SLH_DSA_VERIFICATIONS: usize = 256;
 
 /// Source of transactions for payload building.
 enum PayloadTransactions {
@@ -381,6 +386,7 @@ where
         let mut cumulative_gas_used = 0;
         let mut cumulative_state_gas_used = 0u64;
         let mut non_payment_gas_used = 0;
+        let mut slh_dsa_verifications = 0;
         let mut estimated_rlp_block_size = attributes
             .withdrawals
             .as_ref()
@@ -593,11 +599,6 @@ where
             // If the tx is not a payment and will exceed the general gas limit
             // mark the tx as invalid and continue
             if !is_payment && non_payment_gas_used + max_regular_gas_used > general_gas_limit {
-                #[cfg(feature = "fuzz")]
-                antithesis_sdk::assert_reachable!(
-                    "Payload builder defers a non-payment transaction at the general gas limit",
-                    &serde_json::json!({ "general_gas_used": non_payment_gas_used, "general_gas_limit": general_gas_limit })
-                );
                 best_txs.mark_invalid(
                     &pool_tx,
                     InvalidPoolTransactionError::Other(Box::new(
@@ -606,6 +607,22 @@ where
                 );
                 self.metrics
                     .inc_pool_tx_skipped("exceeds_general_gas_limit");
+                continue;
+            }
+
+            let tx_slh_dsa_verifications = tx
+                .transaction
+                .inner()
+                .as_aa()
+                .map_or(0, AASigned::slh_dsa_verification_count);
+            if slh_dsa_verifications + tx_slh_dsa_verifications > MAX_BLOCK_SLH_DSA_VERIFICATIONS {
+                best_txs.mark_invalid(
+                    &pool_tx,
+                    InvalidPoolTransactionError::Other(Box::new(
+                        TempoPoolTransactionError::ExceedsBlockSlhDsaLimit,
+                    )),
+                );
+                self.metrics.inc_pool_tx_skipped("exceeds_slh_dsa_limit");
                 continue;
             }
 
@@ -686,20 +703,11 @@ where
                             // This exact transaction is already included, typically in the parent
                             // block before pool maintenance evicted it. Skip it without marking it
                             // invalid.
-                            #[cfg(feature = "fuzz")]
-                            antithesis_sdk::assert_reachable!(
-                                "Payload builder skips an expiring nonce transaction already included"
-                            );
                             trace!(%error, tx = %tx_debug_repr, "skipping already included expiring nonce transaction");
                             self.metrics.inc_pool_tx_skipped("expiring_nonce_replay");
                         } else {
                             // if the transaction is invalid, we can skip it and all of its
                             // descendants
-                            #[cfg(feature = "fuzz")]
-                            antithesis_sdk::assert_reachable!(
-                                "Payload builder evicts a pool transaction that fails execution",
-                                &serde_json::json!({ "error": error.to_string() })
-                            );
                             trace!(%error, tx = %tx_debug_repr, "skipping invalid transaction and its descendants");
                             best_txs.mark_invalid(
                                 &pool_tx,
@@ -740,6 +748,7 @@ where
 
             trace!("Transaction executed");
             pool_transactions_included += 1;
+            slh_dsa_verifications += tx_slh_dsa_verifications;
             estimated_rlp_block_size += tx_rlp_length;
             let receipt = executor.receipts().last().unwrap().clone();
             if !receipt.success {
@@ -1046,60 +1055,6 @@ where
             ?builder_finish_elapsed,
             "Built payload"
         );
-
-        #[cfg(feature = "fuzz")]
-        {
-            let consensus = tempo_evm::consensus::TempoConsensus::new(chain_spec);
-            let sealed_block = block.sealed_block();
-            antithesis_sdk::assert_always_less_than_or_equal_to!(
-                block.gas_used(),
-                block.gas_limit(),
-                "Payload builder keeps block gas used within the gas limit"
-            );
-            antithesis_sdk::assert_always!(
-                execution_result.receipts.len() == total_transactions,
-                "Payload builder produces one receipt per included transaction",
-                &serde_json::json!({ "receipts": execution_result.receipts.len(), "transactions": total_transactions })
-            );
-            let header = reth_consensus::HeaderValidator::validate_header(
-                &consensus,
-                sealed_block.sealed_header(),
-            );
-            antithesis_sdk::assert_always!(
-                header.is_ok(),
-                "Payload builder block header passes consensus header validation",
-                &serde_json::json!({ "block_number": block.number(), "error": header.err().map(|err| err.to_string()) })
-            );
-            let against_parent = reth_consensus::HeaderValidator::validate_header_against_parent(
-                &consensus,
-                sealed_block.sealed_header(),
-                &parent_header,
-            );
-            antithesis_sdk::assert_always!(
-                against_parent.is_ok(),
-                "Payload builder block header is a valid child of its parent",
-                &serde_json::json!({ "block_number": block.number(), "error": against_parent.err().map(|err| err.to_string()) })
-            );
-            let pre_execution =
-                reth_consensus::Consensus::validate_block_pre_execution(&consensus, sealed_block);
-            antithesis_sdk::assert_always!(
-                pre_execution.is_ok(),
-                "Payload builder block body passes consensus pre-execution validation",
-                &serde_json::json!({ "block_number": block.number(), "error": pre_execution.err().map(|err| err.to_string()) })
-            );
-            let post_execution = reth_consensus::FullConsensus::<tempo_primitives::TempoPrimitives>::validate_block_post_execution(
-                &consensus,
-                &block,
-                execution_result,
-                None,
-                None,
-            );
-            antithesis_sdk::assert_always!(
-                post_execution.is_ok(),
-                "Payload builder execution outputs pass consensus post-execution validation",
-                &serde_json::json!({ "block_number": block.number(), "error": post_execution.err().map(|err| err.to_string()) })
-            );
-        }
 
         let block = Arc::new(block);
         let execution_block_encoder = ExecutionBlockEncoder::new(

@@ -45,9 +45,9 @@ jobs:
       jit: ${{ github.event_name != 'pull_request' || contains(fromJSON(steps.filter.outputs.changes), 'jit') }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
-      - uses: tempoxyz/gh-actions/actions/changed-paths@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/actions/changed-paths@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         id: filter
         with:
           # Run the Rust jobs when Rust sources, manifests, Cargo.lock or their CI config change.
@@ -72,11 +72,7 @@ jobs:
               - '.github/scripts/{native-libs.sh,check_no_std.sh,warn_flaky_e2e.py,test_warn_flaky_e2e.py}'
               - '.github/workflows/{test,lint,bench}.yml'
               - '!crates/corpus/**'
-              - '!crates/fuzz-engine/**'
-              - '!crates/zones/fuzz-harness/**'
-              - '!crates/fuzz-harness/**'
               - '!crates/fuzz-types/**'
-              - '!crates/invariants/**'
               - '!crates/nitro-attestation/fuzz/**'
             # Only skip JIT on PRs confined to documentation outside the Rust crates.
             jit:
@@ -94,7 +90,7 @@ jobs:
       id-token: write
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -127,7 +123,7 @@ jobs:
           ref: ${{ steps.zones-inputs.outputs.earn-sha }}
           path: earn
           persist-credentials: false
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         if: steps.zones-cache.outputs.cache-hit != 'true'
       - name: Restore Earn's solar compiler
         # Present when Earn compiles with solar (solar.lock at the checkout root or in earn/).
@@ -145,7 +141,7 @@ jobs:
           echo "EARN_ROOT=$root" >> "$GITHUB_ENV"
       - name: Install Foundry
         if: steps.zones-cache.outputs.cache-hit != 'true'
-        uses: tempoxyz/gh-actions/actions/setup-foundry@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/setup-foundry@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           version: nightly-fc14f674bd853bc817c308a5202faa5be8df05e7
 
@@ -171,14 +167,14 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/actions/setup-mold@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           version: v0.15.0
       - uses: $/.github/actions/native-libs
@@ -206,7 +202,10 @@ jobs:
     name: test (${{ matrix.partition }}/2)
     if: needs.changes.outputs.rust == 'true'
     needs: [changes, zones-artifacts]
-    runs-on: depot-ubuntu-latest-32
+    runs-on: runs-on=${{ github.run_id }}-test-${{ github.run_attempt }}-${{ strategy.job-index }}/runner=32cpu-linux-x64/family=m8i/volume=200gb:gp3:250mbs:8000iops/extras=s3-cache
+    env:
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
     timeout-minutes: 30
     permissions:
       id-token: write
@@ -217,20 +216,29 @@ jobs:
         partition: [1, 2]
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          deploy-on-self-hosted-vm: true
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/actions/setup-mold@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           version: v0.15.0
+      - name: Start sccache
+        run: |
+          if [[ -z "${RUNS_ON_MAGIC_CACHE_URL:-}" ]] || ! sccache --start-server; then
+            echo "::warning::Remote sccache unavailable; compiling without the wrapper"
+            echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: --workspace
-      - uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           tool: nextest@0.9.127
       - name: Download Zones test artifacts
@@ -247,7 +255,7 @@ jobs:
     name: e2e (${{ matrix.partition }}/4)
     needs: changes
     if: needs.changes.outputs.node == 'true'
-    runs-on: depot-ubuntu-latest-32
+    runs-on: runs-on=${{ github.run_id }}-e2e-${{ github.run_attempt }}-${{ strategy.job-index }}/runner=32cpu-linux-x64/family=m8i/volume=200gb:gp3:250mbs:8000iops/extras=s3-cache
     timeout-minutes: 30
     permissions:
       id-token: write
@@ -257,27 +265,38 @@ jobs:
       matrix:
         partition: [1, 2, 3, 4]
     env:
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
       # Set to 8 MiB because some tests run into stack overflows with jemalloc
       RUST_MIN_STACK: 8388608
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          deploy-on-self-hosted-vm: true
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/actions/setup-mold@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           version: v0.15.0
+      - name: Start sccache
+        run: |
+          if [[ -z "${RUNS_ON_MAGIC_CACHE_URL:-}" ]] || ! sccache --start-server; then
+            echo "::warning::Remote sccache unavailable; compiling without the wrapper"
+            echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo-e2e
-      - uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           tool: nextest@0.9.127
-      - uses: tempoxyz/gh-actions/vendor/astral-sh/setup-uv@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/astral-sh/setup-uv@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         continue-on-error: true
         with:
           version: "0.12.16"
@@ -306,29 +325,41 @@ jobs:
     name: JIT equivalence
     needs: changes
     if: needs.changes.outputs.jit == 'true'
-    runs-on: depot-ubuntu-latest-16
+    runs-on: runs-on=${{ github.run_id }}-jit-${{ github.run_attempt }}/runner=16cpu-linux-x64/family=m8i/volume=180gb:gp3:250mbs:8000iops/extras=s3-cache
+    env:
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
     timeout-minutes: 30
     permissions:
       id-token: write
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          deploy-on-self-hosted-vm: true
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/actions/setup-mold@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           version: v0.15.0
+      - name: Start sccache
+        run: |
+          if [[ -z "${RUNS_ON_MAGIC_CACHE_URL:-}" ]] || ! sccache --start-server; then
+            echo "::warning::Remote sccache unavailable; compiling without the wrapper"
+            echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
       - name: Install LLVM
         run: .github/scripts/install_llvm.sh
       - uses: $/.github/actions/native-libs
         with:
           cargo-args: -p tempo --features jit
-      - uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           tool: nextest@0.9.127
       # The out-of-process run uses the tempo binary as its compiler helper.
@@ -353,14 +384,14 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/actions/setup-mold@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           version: v0.15.0
       - uses: $/.github/actions/native-libs
@@ -380,7 +411,7 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -408,16 +439,16 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           toolchain: "1.100" # MSRV
-      - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/actions/setup-mold@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           version: v0.15.0
       - uses: $/.github/actions/native-libs
@@ -445,10 +476,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Decide whether the needed jobs succeeded or failed
-        uses: tempoxyz/gh-actions/actions/check-needs@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/check-needs@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           allowed-skips: >-
             ${{ needs.changes.outputs.rust != 'true' && 'genesis,test,e2e,cli,msrv' || needs.changes.outputs.node != 'true' && 'genesis,e2e,cli' || '' }}

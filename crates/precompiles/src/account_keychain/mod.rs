@@ -8,9 +8,10 @@
 
 pub mod dispatch;
 
-use std::collections::HashSet;
-
-use alloy::sol_types::SolCall;
+use alloy::{
+    primitives::map::{AddressSet, SelectorSet},
+    sol_types::SolCall,
+};
 use tempo_contracts::precompiles::{AccountKeychainError, AccountKeychainEvent, ITIP20};
 pub use tempo_contracts::precompiles::{
     IAccountKeychain,
@@ -23,7 +24,7 @@ pub use tempo_contracts::precompiles::{
     },
     authorizeKeyCall, authorizeKeyWithWitnessCall, getAllowedCallsReturn, getRemainingLimitReturn,
 };
-use tempo_primitives::TempoAddressExt;
+use tempo_primitives::{TempoAddressExt, transaction::SignatureType as PrimitiveSignatureType};
 
 use crate::{
     ACCOUNT_KEYCHAIN_ADDRESS,
@@ -42,7 +43,7 @@ const TIP20_APPROVE_SELECTOR: [u8; 4] = ITIP20::approveCall::SELECTOR;
 const TIP20_TRANSFER_WITH_MEMO_SELECTOR: [u8; 4] = ITIP20::transferWithMemoCall::SELECTOR;
 
 /// (T7+) Alias for zero remaining periodic spend, used to avoid clearing the storage slot.
-const ZERO_PERIODIC_REMAINING_SENTINEL: U256 = U256::MAX;
+pub const ZERO_PERIODIC_REMAINING_SENTINEL: U256 = U256::MAX;
 
 #[inline]
 pub fn is_constrained_tip20_selector(selector: [u8; 4]) -> bool {
@@ -83,6 +84,8 @@ pub enum StoredSignatureType {
     P256,
     WebAuthn,
     ConfigurableAccount,
+    SlhDsa128,
+    MlDsa65,
 }
 
 impl TryFrom<SignatureType> for StoredSignatureType {
@@ -94,6 +97,8 @@ impl TryFrom<SignatureType> for StoredSignatureType {
             SignatureType::P256 => Ok(Self::P256),
             SignatureType::WebAuthn => Ok(Self::WebAuthn),
             SignatureType::ConfigurableAccount => Ok(Self::ConfigurableAccount),
+            SignatureType::SlhDsa128 => Ok(Self::SlhDsa128),
+            SignatureType::MlDsa65 => Ok(Self::MlDsa65),
             _ => Err(AccountKeychainError::invalid_signature_type().into()),
         }
     }
@@ -106,6 +111,21 @@ impl From<StoredSignatureType> for SignatureType {
             StoredSignatureType::P256 => Self::P256,
             StoredSignatureType::WebAuthn => Self::WebAuthn,
             StoredSignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            StoredSignatureType::SlhDsa128 => Self::SlhDsa128,
+            StoredSignatureType::MlDsa65 => Self::MlDsa65,
+        }
+    }
+}
+
+impl From<StoredSignatureType> for PrimitiveSignatureType {
+    fn from(value: StoredSignatureType) -> Self {
+        match value {
+            StoredSignatureType::Secp256k1 => Self::Secp256k1,
+            StoredSignatureType::P256 => Self::P256,
+            StoredSignatureType::WebAuthn => Self::WebAuthn,
+            StoredSignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            StoredSignatureType::SlhDsa128 => Self::SlhDsa128s,
+            StoredSignatureType::MlDsa65 => Self::MlDsa65,
         }
     }
 }
@@ -252,7 +272,8 @@ impl AccountKeychain {
     /// - `KeyAlreadyExists` — a key with this ID is already registered
     /// - `KeyAlreadyRevoked` — revoked keys cannot be re-authorized
     /// - `InvalidKeyId` — from T14, a ConfigurableAccount `keyId` that is the caller, has
-    ///   incompatible code or is reserved (precompile, TIP-20, virtual or zone portal)
+    ///   incompatible code or is reserved (precompile, TIP-20, virtual or zone portal);
+    ///   from T16, any grant to the caller itself
     /// - `InvalidSignatureType` — unsupported type, including ConfigurableAccount before T14, or
     ///   from T14 a primitive type for a `keyId` with a nonzero configuration commitment
     pub fn authorize_key(
@@ -296,7 +317,7 @@ impl AccountKeychain {
         let is_delegate_grant =
             signature_type == SignatureType::ConfigurableAccount && self.storage.spec().is_t14();
         // Admin keys are explicit access-key rows; the root key remains implicit.
-        if (is_admin || is_delegate_grant) && key_id == msg_sender {
+        if key_id == msg_sender && (is_admin || is_delegate_grant || self.storage.spec().is_t16()) {
             return Err(AccountKeychainError::invalid_key_id().into());
         }
         if is_delegate_grant {
@@ -345,7 +366,8 @@ impl AccountKeychain {
         // TIP-1011 fields are hardfork-gated at T3, so reject them before mutating state.
         let allowed_call_configs = if is_t3 {
             if config.enforceLimits {
-                let mut seen_tokens = HashSet::with_capacity(config.limits.len());
+                let mut seen_tokens =
+                    AddressSet::with_capacity_and_hasher(config.limits.len(), Default::default());
                 for limit in &config.limits {
                     if !seen_tokens.insert(limit.token) {
                         return Err(AccountKeychainError::invalid_spending_limit().into());
@@ -1089,7 +1111,7 @@ impl AccountKeychain {
             return Ok(());
         }
 
-        let mut seen_targets = HashSet::new();
+        let mut seen_targets = AddressSet::default();
         for scope in scopes {
             if !seen_targets.insert(scope.target) {
                 return Err(AccountKeychainError::invalid_call_scope().into());
@@ -1149,7 +1171,7 @@ impl AccountKeychain {
             return Err(AccountKeychainError::invalid_call_scope().into());
         }
 
-        let mut selectors = HashSet::new();
+        let mut selectors = SelectorSet::default();
         for rule in rules {
             if !sort_selectors && !selectors.insert(rule.selector) {
                 return Err(AccountKeychainError::invalid_call_scope().into());
@@ -1206,6 +1228,11 @@ impl AccountKeychain {
         }
 
         Ok(())
+    }
+
+    /// Returns true when `account` is the tx origin and signed with an access key.
+    pub fn is_access_key_call(&self, account: Address) -> Result<bool> {
+        Ok(!self.transaction_key.t_read()?.is_zero() && self.tx_origin.t_read()? == account)
     }
 
     /// Internal predicate for root/admin status.
@@ -1306,6 +1333,7 @@ impl AccountKeychain {
     /// - `KeyNotFound` — no key is registered under the given `key_id`
     /// - `KeyExpired` — `current_timestamp` is at or past the key's expiry
     /// - `SignatureTypeMismatch` — the key does not accept `expected_sig_type`
+    /// - `InvalidKeyId` — from T16, the key ID is the account itself
     pub fn validate_keychain_authorization(
         &self,
         account: Address,
@@ -1313,6 +1341,10 @@ impl AccountKeychain {
         current_timestamp: u64,
         expected_sig_type: Option<u8>,
     ) -> Result<AuthorizedKey> {
+        // Pre-T16 self-grants remain readable and revocable, but cannot sign.
+        if key_id == account && self.storage.spec().is_t16() {
+            return Err(AccountKeychainError::invalid_key_id().into());
+        }
         let key = self.load_active_key(account, key_id, current_timestamp)?;
 
         // Validate that the signature type matches the key type stored in the keychain
@@ -1668,18 +1700,16 @@ impl AccountKeychain {
         self.verify_and_update_spending(account, transaction_key, token, approval_increase)
     }
 
-    /// Rejects the ConfigurableAccount signature type before T14.
+    /// Rejects a signature type not active at this fork ([`PrimitiveSignatureType::is_active_at`]).
     fn ensure_signature_type_active(&self, signature_type: StoredSignatureType) -> Result<()> {
-        if signature_type == StoredSignatureType::ConfigurableAccount
-            && !self.storage.spec().is_t14()
-        {
+        if !PrimitiveSignatureType::from(signature_type).is_active_at(self.storage.spec()) {
             return Err(AccountKeychainError::invalid_signature_type().into());
         }
         Ok(())
     }
 
     /// Returns whether `key` accepts a signature of `signature_type`
-    /// (0=Secp256k1, 1=P256, 2=WebAuthn, 3=ConfigurableAccount).
+    /// (0=Secp256k1, 1=P256, 2=WebAuthn, 3=ConfigurableAccount, 4=SlhDsa128, 5=MlDsa65).
     ///
     /// A signature must have the key's stored type. From T14, a primitive key also accepts a
     /// configurable account signature when its key ID has a nonzero configuration commitment: the
@@ -2009,6 +2039,46 @@ mod tests {
             keychain.revoke_key(account, revokeKeyCall { keyId: admin_key })?;
             assert!(!keychain.is_admin_key(account, admin_key)?);
 
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn self_grant_across_t16() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        let account = Address::random();
+        let grant = authorizeKeyCall {
+            keyId: account,
+            signatureType: SignatureType::Secp256k1,
+            config: KeyRestrictions::unrestricted(),
+        };
+        StorageCtx::enter(&mut storage, || {
+            let mut keychain = AccountKeychain::initialized()?;
+            keychain.set_tx_origin(account)?;
+            authorize_key(&mut keychain, account, grant.clone())?;
+            keychain.validate_keychain_authorization(account, account, 0, Some(0))?;
+            Ok::<_, TempoPrecompileError>(())
+        })?;
+
+        storage.set_spec(TempoHardfork::T16);
+        StorageCtx::enter(&mut storage, || {
+            let mut keychain = AccountKeychain::new();
+            keychain.set_tx_origin(account)?;
+            assert_invalid_key_id(authorize_key(&mut keychain, account, grant).unwrap_err());
+            assert!(keychain.is_admin_key(account, account)?);
+            let query = getKeyCall {
+                account,
+                keyId: account,
+            };
+            assert_eq!(keychain.get_key(query.clone())?.keyId, account);
+            assert_invalid_key_id(
+                keychain
+                    .validate_keychain_authorization(account, account, 0, None)
+                    .unwrap_err(),
+            );
+            keychain.revoke_key(account, revokeKeyCall { keyId: account })?;
+            assert!(keychain.get_key(query)?.isRevoked);
+            assert!(keychain.is_admin_key(account, account)?);
             Ok(())
         })
     }

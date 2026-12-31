@@ -124,7 +124,7 @@ impl GenerateShadowfork {
         let consensus_config = consensus_config
             .ok_or_eyre("no consensus config generated; did you provide --validators?")?;
 
-        let mut rng = StdRng::seed_from_u64(seed.unwrap_or_else(rand_08::random::<u64>));
+        let mut rng = seed.map_or_else(StdRng::from_os_rng, StdRng::seed_from_u64);
         let mut node_outputs = vec![];
         for (idx, validator) in consensus_config.validators.iter().enumerate() {
             let (execution_p2p_signing_key, execution_p2p_identity) = {

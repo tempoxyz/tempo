@@ -32,7 +32,7 @@ use tempo_contracts::precompiles::{
     ICurrentCommittee, INITIAL_FACTORY_OWNER, InitialZoneFactoryAccount,
     RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS,
     TIP20_CHANNEL_RESERVE_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, initial_zone_factory_state,
-    t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state,
+    t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state, t16_zone_factory_state,
 };
 use tempo_primitives::{SubBlockMetadata, TempoReceipt, TempoTxEnvelope, TempoTxType};
 use tracing::trace;
@@ -438,9 +438,12 @@ impl<'a> TempoBlockExecutor<'a> {
     }
 
     /// Installs the shared Zone runtime set for `fork`, as returned by [`zone_runtime_fork`].
-    /// T14 pause-gates refund claims, and T15 adds the transfer opt-in and unbounded deposit queue.
+    /// T14 pause-gates refund claims, T15 adds the transfer opt-in and unbounded deposit queue,
+    /// and T16 adds withdrawal returns.
     fn upgrade_zone_runtimes(&mut self, fork: TempoHardfork) -> Result<(), BlockExecutionError> {
-        let [_, portal, verifier, messenger] = if fork.is_t15() {
+        let [_, portal, verifier, messenger] = if fork.is_t16() {
+            t16_zone_factory_state(INITIAL_FACTORY_OWNER)
+        } else if fork.is_t15() {
             t15_zone_factory_state(INITIAL_FACTORY_OWNER)
         } else if fork.is_t14() {
             t14_zone_factory_state(INITIAL_FACTORY_OWNER)
@@ -663,7 +666,7 @@ impl<'a> TempoBlockExecutor<'a> {
 
     /// Pre-validate a transaction before execution, returning whether it is a system transaction.
     ///
-    /// Reject reserved subblock nonces and restrict system transactions to explicitly
+    /// Reject reserved subblock nonces before T16 and restrict system transactions to explicitly
     /// allowed actions, since they bypass regular block gas limit checks.
     pub(crate) fn validate_tx_pre_execution(
         &self,
@@ -671,7 +674,7 @@ impl<'a> TempoBlockExecutor<'a> {
     ) -> Result<bool, BlockValidationError> {
         if tx.is_system_tx() {
             self.validate_system_tx(tx).map(|()| true)
-        } else if tx.has_sub_block_nonce_key_prefix() {
+        } else if !self.evm().config_spec_id().is_t16() && tx.has_sub_block_nonce_key_prefix() {
             Err(BlockValidationError::msg(
                 "subblock transactions are not supported",
             ))
@@ -1121,7 +1124,9 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
 /// Like every other fork boundary, this follows the EVM spec, so an out-of-order schedule such as
 /// T15 at genesis and T13 later runs the T15 runtimes from genesis.
 fn zone_runtime_fork(spec: TempoHardfork) -> Option<TempoHardfork> {
-    if spec.is_t15() {
+    if spec.is_t16() {
+        Some(TempoHardfork::T16)
+    } else if spec.is_t15() {
         Some(TempoHardfork::T15)
     } else if spec.is_t14() {
         Some(TempoHardfork::T14)
@@ -1237,8 +1242,8 @@ mod tests {
         },
         zones::{
             T13_ZONE_MESSENGER_RUNTIME, T13_ZONE_PORTAL_RUNTIME, T13_ZONE_VERIFIER_RUNTIME,
-            T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME, ZONE_MESSENGER_RUNTIME,
-            ZONE_PORTAL_RUNTIME, ZONE_VERIFIER_RUNTIME,
+            T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME, T16_ZONE_PORTAL_RUNTIME,
+            ZONE_MESSENGER_RUNTIME, ZONE_PORTAL_RUNTIME, ZONE_VERIFIER_RUNTIME,
         },
     };
     use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
@@ -1274,10 +1279,15 @@ mod tests {
         T13_ZONE_VERIFIER_RUNTIME,
         T13_ZONE_MESSENGER_RUNTIME,
     ];
-    /// `t13Time`, `t14Time` and `t15Time`.
-    const FORKS_IN_ORDER: [u64; 3] = [10, 15, 20];
+    const T16_ZONE_RUNTIMES: [Bytes; 3] = [
+        T16_ZONE_PORTAL_RUNTIME,
+        T13_ZONE_VERIFIER_RUNTIME,
+        T13_ZONE_MESSENGER_RUNTIME,
+    ];
+    /// `t13Time`, `t14Time`, `t15Time` and `t16Time`.
+    const FORKS_IN_ORDER: [u64; 4] = [10, 15, 20, 25];
     /// What `--t13-time 200` without `--hardfork` generates.
-    const T15_BEFORE_T13: [u64; 3] = [200, 0, 0];
+    const T16_BEFORE_T13: [u64; 4] = [200, 0, 0, 0];
 
     fn system_calls_chainspec() -> Arc<TempoChainSpec> {
         let mut spec = TempoChainSpec::from_genesis(DEV.genesis().clone());
@@ -2406,7 +2416,7 @@ mod tests {
     #[test]
     fn test_subblock_nonce_rejected_before_execution_and_commit() {
         let chainspec = DEV.clone();
-        for spec in [TempoHardfork::T3, TempoHardfork::T4, TempoHardfork::T11] {
+        for spec in [TempoHardfork::T3, TempoHardfork::T4, TempoHardfork::T15] {
             let mut db = InMemoryDB::default();
             let mut executor = TestExecutorBuilder::default()
                 .with_spec(spec)
@@ -2428,6 +2438,17 @@ mod tests {
             );
             assert_eq!(err.to_string(), "subblock transactions are not supported");
         }
+    }
+
+    #[test]
+    fn test_subblock_nonce_allowed_from_t16() {
+        let chainspec = DEV.clone();
+        let mut db = InMemoryDB::default();
+        let executor = TestExecutorBuilder::default()
+            .with_spec(TempoHardfork::T16)
+            .build(&mut db, &chainspec);
+        let tx = create_subblock_tx();
+        assert!(!executor.validate_tx_pre_execution(&tx).unwrap());
     }
 
     #[test]
@@ -3156,7 +3177,7 @@ mod tests {
                 .extra_fields
                 .insert_value("t13Time".into(), activation)
                 .unwrap();
-            for fork in ["t14Time", "t15Time"] {
+            for fork in ["t14Time", "t15Time", "t16Time"] {
                 genesis
                     .config
                     .extra_fields
@@ -3233,10 +3254,12 @@ mod tests {
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
-        genesis
-            .config
-            .extra_fields
-            .insert("t15Time".into(), serde_json::Value::Null);
+        for fork in ["t15Time", "t16Time"] {
+            genesis
+                .config
+                .extra_fields
+                .insert(fork.into(), serde_json::Value::Null);
+        }
         for (key, activation) in [("t13Time", t13_activation), ("t14Time", t14_activation)] {
             genesis
                 .config
@@ -3279,19 +3302,24 @@ mod tests {
     #[test_case(FORKS_IN_ORDER, 15, TempoHardfork::T14, T14_ZONE_RUNTIMES)]
     #[test_case(FORKS_IN_ORDER, 19, TempoHardfork::T14, T14_ZONE_RUNTIMES)]
     #[test_case(FORKS_IN_ORDER, 20, TempoHardfork::T15, T15_ZONE_RUNTIMES)]
-    #[test_case(FORKS_IN_ORDER, 21, TempoHardfork::T15, T15_ZONE_RUNTIMES)]
-    // The spec is T15 from genesis, whose allocations supply the T15 runtimes, so the
+    #[test_case(FORKS_IN_ORDER, 24, TempoHardfork::T15, T15_ZONE_RUNTIMES)]
+    #[test_case(FORKS_IN_ORDER, 25, TempoHardfork::T16, T16_ZONE_RUNTIMES)]
+    #[test_case(FORKS_IN_ORDER, 26, TempoHardfork::T16, T16_ZONE_RUNTIMES)]
+    // The spec is T16 from genesis, whose allocations supply the T16 runtimes, so the
     // executor never upgrades the runtimes it finds, even once T13's own time passes.
-    #[test_case(T15_BEFORE_T13, 199, TempoHardfork::T15, INITIAL_ZONE_RUNTIMES)]
-    #[test_case(T15_BEFORE_T13, 200, TempoHardfork::T15, INITIAL_ZONE_RUNTIMES)]
-    fn zone_runtime_upgrade_activates_at_t15(
-        schedule: [u64; 3],
+    #[test_case(T16_BEFORE_T13, 199, TempoHardfork::T16, INITIAL_ZONE_RUNTIMES)]
+    #[test_case(T16_BEFORE_T13, 200, TempoHardfork::T16, INITIAL_ZONE_RUNTIMES)]
+    fn zone_runtime_upgrade_activates_in_fork_order(
+        schedule: [u64; 4],
         timestamp: u64,
         spec: TempoHardfork,
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
-        for (fork, activation) in ["t13Time", "t14Time", "t15Time"].into_iter().zip(schedule) {
+        for (fork, activation) in ["t13Time", "t14Time", "t15Time", "t16Time"]
+            .into_iter()
+            .zip(schedule)
+        {
             genesis
                 .config
                 .extra_fields

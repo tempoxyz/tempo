@@ -8,7 +8,6 @@ use eyre as _;
 
 #[cfg(feature = "cli")]
 pub mod cli;
-mod consensus;
 #[cfg(feature = "corpus")]
 pub mod corpus;
 mod deposit_allowlist;
@@ -31,11 +30,11 @@ pub mod version;
 #[cfg(feature = "cli")]
 pub mod state_bloat;
 
-pub use consensus::ZoneConsensus;
 pub use deposit_allowlist::{
-    DepositAllowlist, DepositAllowlistAdmin, DepositAllowlistError, DepositAllowlistSnapshot,
-    SequencerAllowlistStatus,
+    DepositAdmission, DepositAllowlist, DepositAllowlistAdmin, DepositAllowlistError,
+    DepositAllowlistSnapshot, SequencerAllowlistStatus,
 };
 pub use engine::{EngineExit, ProductionPermit, ZoneEngine};
 pub use node::{ZoneExecutorBuilder, ZoneNode, ZoneRedactedRpcConfig, ZoneSequencerAddOnsConfig};
 pub use version::init_version_metadata;
+pub use zone_evm::ZoneConsensus;

@@ -31,7 +31,6 @@ const E2E_LOCAL_RETH_ARGS = [
     "--trusted-only"
     "--tempo.bootnodes-endpoint" "none"
     "--consensus.no-legacy-archive"
-    "--consensus.verification-mode" "deferred"
     "--engine.share-execution-cache-with-payload-builder"
     "--builder.disable-prewarming=false"
     "--rpc.max-connections" "10000"
@@ -991,12 +990,6 @@ def build-valscope-static-reports [
     benchmark_id: string,
     valscope_dir: string,
 ] {
-    let manifest = $"($valscope_dir)/apps/api/Cargo.toml"
-    if not ($manifest | path exists) {
-        print $"Error: ValScope API Cargo manifest not found at ($manifest)"
-        exit 1
-    }
-
     let vm_url = ($env | get -o VICTORIAMETRICS_URL | default "")
     let vlogs_url = ($env | get -o VICTORIALOGS_URL | default "")
     if $vm_url == "" {
@@ -1010,25 +1003,39 @@ def build-valscope-static-reports [
 
     print "Generating ValScope static reports with configured VM/VLogs datasources"
     let out_dir = $"($results_dir)/valscope-static"
-    let web_dir = $"($valscope_dir)/apps/web"
-    let web_dist = $"($web_dir)/dist"
-    let npm_ci = (run-external "npm" "--prefix" $web_dir "ci" | complete)
-    if $npm_ci.stdout != "" { print $npm_ci.stdout }
-    if $npm_ci.stderr != "" { print $npm_ci.stderr }
-    if $npm_ci.exit_code != 0 {
-        print $"Error: ValScope web dependency install failed with exit code ($npm_ci.exit_code)"
-        exit $npm_ci.exit_code
+    let prebuilt_bin = $"($valscope_dir)/valscope-bench-report"
+    let prebuilt_web_dist = $"($valscope_dir)/web-dist"
+
+    let result = if ($prebuilt_bin | path exists) and ($prebuilt_web_dist | path exists) {
+        with-env { VICTORIAMETRICS_URL: $vm_url, VICTORIALOGS_URL: $vlogs_url } {
+            run-external $prebuilt_bin "--results-dir" $results_dir "--out-dir" $out_dir "--web-dist" $prebuilt_web_dist "--benchmark-id" $benchmark_id | complete
+        }
+    } else {
+        let manifest = $"($valscope_dir)/apps/api/Cargo.toml"
+        if not ($manifest | path exists) {
+            print $"Error: ValScope report builder not found at ($prebuilt_bin) or ($manifest)"
+            exit 1
+        }
+        let web_dir = $"($valscope_dir)/apps/web"
+        let web_dist = $"($web_dir)/dist"
+        let npm_ci = (run-external "npm" "--prefix" $web_dir "ci" | complete)
+        if $npm_ci.stdout != "" { print $npm_ci.stdout }
+        if $npm_ci.stderr != "" { print $npm_ci.stderr }
+        if $npm_ci.exit_code != 0 {
+            print $"Error: ValScope web dependency install failed with exit code ($npm_ci.exit_code)"
+            exit $npm_ci.exit_code
+        }
+        let web_build = (run-external "npm" "--prefix" $web_dir "run" "build:static-report-app" | complete)
+        if $web_build.stdout != "" { print $web_build.stdout }
+        if $web_build.stderr != "" { print $web_build.stderr }
+        if $web_build.exit_code != 0 {
+            print $"Error: ValScope static web build failed with exit code ($web_build.exit_code)"
+            exit $web_build.exit_code
+        }
+        with-env { VICTORIAMETRICS_URL: $vm_url, VICTORIALOGS_URL: $vlogs_url } {
+            run-external "cargo" "run" "--manifest-path" $manifest "--bin" "valscope-bench-report" "--" "--results-dir" $results_dir "--out-dir" $out_dir "--web-dist" $web_dist "--benchmark-id" $benchmark_id | complete
+        }
     }
-    let web_build = (run-external "npm" "--prefix" $web_dir "run" "build:static-report-app" | complete)
-    if $web_build.stdout != "" { print $web_build.stdout }
-    if $web_build.stderr != "" { print $web_build.stderr }
-    if $web_build.exit_code != 0 {
-        print $"Error: ValScope static web build failed with exit code ($web_build.exit_code)"
-        exit $web_build.exit_code
-    }
-    let result = (with-env { VICTORIAMETRICS_URL: $vm_url, VICTORIALOGS_URL: $vlogs_url } {
-        run-external "cargo" "run" "--manifest-path" $manifest "--bin" "valscope-bench-report" "--" "--results-dir" $results_dir "--out-dir" $out_dir "--web-dist" $web_dist "--benchmark-id" $benchmark_id | complete
-    })
     if $result.stdout != "" { print $result.stdout }
     if $result.stderr != "" { print $result.stderr }
     if $result.exit_code != 0 {

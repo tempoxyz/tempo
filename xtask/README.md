@@ -8,8 +8,7 @@ A polyfill to perform various operations on the codebase.
 Subcommands currently supported:
 
 + `generate-config`: generates a set of validators to run a local network.
-+ `add-hardfork --hardfork T11`: generates the mechanical plumbing for a new hardfork and rotates
-  the `default`/`next` Foundry profiles.
++ `add-hardfork --hardfork T11`: generates the mechanical plumbing for a new hardfork.
 + `get-verifier-pcrs --chain moderato`: queries the RPC for the newest successful Nitro
   batch verification in the active hardfork and prints PCR0/1/2 as JSON, alongside the
   transaction, block, portal and verifier that accepted them. Use `--rpc-url` to override the

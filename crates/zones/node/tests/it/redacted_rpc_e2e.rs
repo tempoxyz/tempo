@@ -8,7 +8,7 @@
 //! - Method tier enforcement (restricted/disabled/unknown methods)
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, TIP20_TX_GAS, ZoneLaunch, l1_dev_signer, now_secs,
+    DEFAULT_TIMEOUT, TIP20_TX_GAS, WithdrawalArgs, ZoneLaunch, l1_dev_signer, now_secs,
     start_zone_with_redacted_rpc, start_zone_with_redacted_rpc_l1,
     start_zone_with_redacted_rpc_l1_with_encryption, start_zone_with_redacted_rpc_launch,
 };
@@ -17,7 +17,7 @@ use alloy::{
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_provider::ProviderBuilder;
+use alloy_provider::{Provider as _, ProviderBuilder};
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
 use futures::{SinkExt, StreamExt};
@@ -32,8 +32,8 @@ use tempo_contracts::{
         account_keychain::IAccountKeychain::SignatureType as KeyInfoSignatureType,
     },
     zones::{
-        IZoneInbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS,
+        IZoneInbox, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
+        ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
     },
 };
 use tempo_precompiles::{
@@ -48,6 +48,7 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+use zone_rpc::types::EstimateWithdrawalFeeResponse;
 
 fn corrupt_token_hex(token: &str) -> String {
     let mut bytes = hex::decode(token).expect("token hex should decode");
@@ -1333,12 +1334,15 @@ async fn test_simulation_validation_rejects_create_and_overrides() -> eyre::Resu
             .await?;
         assert_eq!(
             create_resp["error"]["code"].as_i64().unwrap(),
-            -32602,
-            "{method} should reject create-style requests",
+            -32003,
+            "{method} should reject create-style requests: {create_resp}",
         );
-        assert_eq!(
-            create_resp["error"]["message"].as_str().unwrap(),
-            "contract creation not supported on zones",
+        assert!(
+            create_resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("contract creation is not supported"),
+            "{method} unexpected create error: {create_resp}",
         );
 
         let user_override_resp = ctx
@@ -1366,28 +1370,10 @@ async fn test_simulation_validation_rejects_create_and_overrides() -> eyre::Resu
         );
     }
 
-    let fill_resp = ctx
-        .call_as_user(
-            "eth_fillTransaction",
-            json!([
-                {
-                    "gas": "0x5208",
-                }
-            ]),
-            &user_signer,
-        )
-        .await?;
-    assert_eq!(fill_resp["error"]["code"].as_i64().unwrap(), -32602);
-    assert_eq!(
-        fill_resp["error"]["message"].as_str().unwrap(),
-        "contract creation not supported on zones",
-    );
-
     Ok(())
 }
 
-/// Block access control: full=true is rejected for all callers;
-/// full=false returns redacted blocks without activity-derived commitments.
+/// A caller with no transactions in a block gets it redacted, with or without full transactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_block_access_control() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -1397,22 +1383,17 @@ async fn test_block_access_control() -> eyre::Result<()> {
 
     let user_signer = PrivateKeySigner::random();
 
-    // full=true → rejected with -32005
-    let resp = ctx
-        .call_as_user(
-            "eth_getBlockByNumber",
-            serde_json::json!(["latest", true]),
-            &user_signer,
-        )
-        .await?;
-    let error = resp.get("error").expect("full=true should be rejected");
-    assert_eq!(
-        error["code"].as_i64().unwrap(),
-        -32005,
-        "full=true should return -32005"
-    );
+    for full in [true, false] {
+        let resp = ctx
+            .call_as_user(
+                "eth_getBlockByNumber",
+                serde_json::json!(["latest", full]),
+                &user_signer,
+            )
+            .await?;
+        assert_redacted_block(resp.get("result").expect("should have result"));
+    }
 
-    // full=false → redacted block (empty txs, zeroed logsBloom)
     let resp = ctx
         .call_as_user(
             "eth_getBlockByNumber",
@@ -1421,7 +1402,6 @@ async fn test_block_access_control() -> eyre::Result<()> {
         )
         .await?;
     let block = resp.get("result").expect("should have result");
-    assert_redacted_block(block);
 
     let block_hash = block["hash"].as_str().expect("block should have hash");
     let resp = ctx
@@ -1432,6 +1412,104 @@ async fn test_block_access_control() -> eyre::Result<()> {
         )
         .await?;
     assert_redacted_block(resp.get("result").expect("should have result"));
+
+    Ok(())
+}
+
+/// `eth_getBlockBy*` returns exactly the caller's view of the full block: only the transactions it
+/// sent, in either transaction form. `eth_subscribe("newHeads")` pushes the redacted header alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let owner_signer = l1_dev_signer();
+    let owner = owner_signer.address();
+    let outsider_signer = PrivateKeySigner::random();
+    let spender = PrivateKeySigner::random().address();
+
+    for signer in [&owner_signer, &outsider_signer] {
+        ctx.inject_deposit(
+            PATH_USD_ADDRESS,
+            signer.address(),
+            signer.address(),
+            1_000_000,
+        )
+        .await?;
+    }
+
+    let mut owner_ws =
+        connect_redacted_rpc_ws(&ctx.redacted_rpc_url, &ctx.user_token(&owner_signer)).await?;
+    let subscription = ws_subscribe(&mut owner_ws, json!(["newHeads"])).await?;
+
+    let mut pending = Vec::new();
+    for (signer, amount) in [(&owner_signer, 111u64), (&outsider_signer, 222u64)] {
+        let provider = ProviderBuilder::new()
+            .wallet(signer.clone())
+            .connect_http(ctx.zone.http_url().clone());
+        pending.push(
+            ContractTip20::new(PATH_USD_ADDRESS, &provider)
+                .approve(spender, U256::from(amount))
+                .gas_price(u128::from(TEMPO_T0_BASE_FEE))
+                .gas(TIP20_TX_GAS)
+                .send()
+                .await?,
+        );
+    }
+    let owner_hash = *pending[0].tx_hash();
+    ctx.fixture.inject_empty_block(ctx.zone.deposit_queue());
+    let mut receipts = Vec::new();
+    for pending in pending {
+        receipts.push(pending.get_receipt().await?);
+    }
+    let block_hash = receipts[0]
+        .block_hash
+        .expect("owner receipt should name its block");
+    assert_eq!(
+        receipts[1].block_hash,
+        Some(block_hash),
+        "both approvals should share a block"
+    );
+
+    let source: zone_rpc::block_view::RpcBlock = ProviderBuilder::new()
+        .connect_http(ctx.zone.http_url().clone())
+        .raw_request("eth_getBlockByHash".into(), (block_hash, true))
+        .await?;
+
+    let block_number = receipts[0]
+        .block_number
+        .expect("owner receipt should name its block number");
+    for (method, id) in [
+        ("eth_getBlockByHash", json!(block_hash)),
+        ("eth_getBlockByNumber", json!(format!("{block_number:#x}"))),
+    ] {
+        for full in [true, false] {
+            let resp = ctx
+                .call_as_user(method, json!([id, full]), &owner_signer)
+                .await?;
+            let view: zone_rpc::block_view::RpcBlock =
+                serde_json::from_value(resp["result"].clone())?;
+            zone_rpc::block_view::test_utils::verify(
+                &source,
+                |sender| sender == owner,
+                full,
+                &view,
+            )?;
+            let hashes = view.transactions.hashes().collect::<Vec<_>>();
+            assert_eq!(hashes, [owner_hash], "{method} full={full}");
+        }
+    }
+
+    let notification = loop {
+        let notification = ws_next_json(&mut owner_ws).await?;
+        assert_eq!(notification["params"]["subscription"], subscription);
+        if notification["params"]["result"]["hash"] == block_hash.to_string() {
+            break notification;
+        }
+    };
+    let head = &notification["params"]["result"];
+    assert_eq!(head["gasUsed"], "0x0");
+    assert!(head.get("transactions").is_none(), "{head}");
 
     Ok(())
 }
@@ -1751,6 +1829,119 @@ async fn test_zone_get_encryption_key_reads_latest_l1_key() -> eyre::Result<()> 
             "yParity": second_prefix,
             "keyIndex": "0x1",
         })
+    );
+
+    Ok(())
+}
+
+/// `zone_estimateWithdrawalFee` prices a withdrawal from the outbox with the callback gas limit it
+/// simulates on Tempo.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let ctx = start_zone_with_redacted_rpc_l1().await?;
+    let caller = ctx.l1().user_signer();
+    let zone_provider = ctx.zone.provider();
+    let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &zone_provider);
+    let amount = 1_000_000u128;
+
+    let plain = ctx
+        .call_as_user(
+            "zone_estimateWithdrawalFee",
+            json!([{ "token": PATH_USD_ADDRESS, "to": caller.address(), "amount": U256::from(amount) }]),
+            &caller,
+        )
+        .await?;
+    assert_eq!(
+        plain["result"],
+        json!({
+            "gasLimit": "0x0",
+            "withdrawalFee": U256::from(outbox.calculateWithdrawalFee(0).call().await?),
+        }),
+        "{plain}"
+    );
+
+    let router = ctx
+        .l1()
+        .deploy_router(ctx.l1().native_zone_factory().await?)
+        .await?;
+    let callback = WithdrawalArgs::cross_zone_via_router(
+        ctx.l1(),
+        amount,
+        router,
+        ctx.portal_address(),
+        PATH_USD_ADDRESS,
+        caller.address(),
+        caller.address(),
+    )
+    .await?;
+    let mut params = json!([{
+        "token": PATH_USD_ADDRESS,
+        "to": router,
+        "amount": U256::from(amount),
+        "data": callback.data,
+    }]);
+
+    // The portal rejects a callback to an unregistered gateway, and the estimate returns that
+    // revert.
+    let rejected = ctx
+        .call_as_user("zone_estimateWithdrawalFee", params.clone(), &caller)
+        .await?;
+    assert_eq!(rejected["error"]["code"], 3, "{rejected}");
+    assert_eq!(
+        rejected["error"]["data"],
+        json!(hex::encode_prefixed(
+            ZonePortal::InvalidCallbackTarget::SELECTOR
+        )),
+        "{rejected}"
+    );
+
+    ctx.zone.set_gateway(router, true).await?;
+    // The portal pays the callback out of the zone's deposits.
+    ctx.l1().fund_user(ctx.portal_address(), amount).await?;
+
+    // The caller is in no org, so revealing it gives the callback org 0.
+    params[0]["revealOrg"] = json!(true);
+    let response = ctx
+        .call_as_user("zone_estimateWithdrawalFee", params, &caller)
+        .await?;
+    let estimate: EstimateWithdrawalFeeResponse =
+        serde_json::from_value(response["result"].clone())
+            .map_err(|err| eyre::eyre!("{err}: {response}"))?;
+    let gas_limit = estimate.gas_limit.to::<u64>();
+    assert_eq!(
+        estimate.withdrawal_fee.to::<u128>(),
+        outbox.calculateWithdrawalFee(gas_limit).call().await?
+    );
+
+    let l1_provider = ctx.l1().provider();
+    let portal = ZonePortal::new(ctx.portal_address(), &l1_provider);
+
+    // The callback succeeds with the estimated gas limit and fails with 2% less.
+    let deliver = |gas_limit| {
+        portal
+            .deliverWithdrawal(
+                PATH_USD_ADDRESS,
+                router,
+                amount,
+                B256::ZERO,
+                0,
+                gas_limit,
+                callback.data.clone(),
+            )
+            .from(ctx.portal_address())
+    };
+    deliver(gas_limit).call().await?;
+    let error = deliver(gas_limit * 98 / 100)
+        .call()
+        .await
+        .expect_err("the callback succeeded with less than the estimated gas limit");
+    assert!(
+        error
+            .as_decoded_error::<ZonePortal::CallbackRejected>()
+            .is_some(),
+        "{error}"
     );
 
     Ok(())

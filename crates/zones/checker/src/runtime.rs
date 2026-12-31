@@ -4,22 +4,16 @@ use std::{collections::BTreeSet, future::Future, time::Duration};
 
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::BlockNumHash;
-use alloy_provider::{DynProvider, Provider as _, ProviderBuilder};
-use alloy_rpc_client::{ConnectionConfig, RpcClient, WebSocketConfig};
-#[cfg(feature = "fuzz")]
-use antithesis_sdk::{assert_always, assert_unreachable};
+use alloy_provider::DynProvider;
 use futures::{StreamExt as _, TryStreamExt as _, future};
 use reth_chainspec::ChainSpecProvider;
 use reth_exex::{ExExContext, ExExHead, ExExNotification};
 use reth_node_api::{FullNodeComponents, NodePrimitives, NodeTypes};
 use reth_primitives_traits::RecoveredBlock;
 use reth_storage_api::{BlockHashReader as _, StateProviderFactory};
-#[cfg(feature = "fuzz")]
-use serde_json::json;
 use tempo_alloy::TempoNetwork;
 use tempo_chainspec::spec::TempoHardforks;
 use tempo_primitives::{TempoPrimitives, TempoReceipt};
-use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 
 use crate::{
     AttemptError, CheckerConfig,
@@ -191,15 +185,6 @@ where
             Err(BlockError::Finding { zone, error }) => {
                 snapshot = store.load()?;
                 tracing::error!(target: "zone::checker", %error, zone_block = zone.number, zone_hash = %zone.hash, "checker divergence");
-                #[cfg(feature = "fuzz")]
-                assert_unreachable!(
-                    "Zone checker records a divergence",
-                    &json!({
-                        "zone_block": zone.number,
-                        "zone_hash": zone.hash,
-                        "error": format!("{error:#}"),
-                    })
-                );
                 snapshot = store.record_finding(
                     &snapshot,
                     Finding {
@@ -218,28 +203,15 @@ where
 }
 
 async fn connect(url: &str) -> eyre::Result<DynProvider<TempoNetwork>> {
-    let provider = retry_transient(
+    retry_transient(
         || async {
-            let client = RpcClient::builder()
-                .connect_with_config(url, rpc_connection_config())
+            zone_l1::rpc::connect_provider(url, None)
                 .await
-                .map_err(classify_rpc_error)?;
-            Ok(ProviderBuilder::new_with_network::<TempoNetwork>()
-                .connect_client(client)
-                .erased())
+                .map_err(classify_rpc_error)
         },
         "Tempo RPC connection",
     )
-    .await?;
-    Ok(provider)
-}
-
-fn rpc_connection_config() -> ConnectionConfig {
-    ConnectionConfig::new().with_ws_config(
-        WebSocketConfig::default()
-            .max_frame_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE))
-            .max_message_size(Some(MAX_WS_FRAME_AND_MESSAGE_SIZE)),
-    )
+    .await
 }
 
 /// Retry transient failures up to the acquisition bound.
@@ -480,15 +452,6 @@ where
             .into_iter()
             .map(|evidence| (evidence.token, evidence.total_supply, evidence.balances)),
     );
-    #[cfg(feature = "fuzz")]
-    assert_always!(
-        zone_state.is_ok(),
-        "Zone balances and supply match bridge accounting",
-        &json!({
-            "zone_block": zone.number,
-            "error": zone_state.as_ref().err().map(ToString::to_string),
-        })
-    );
     zone_state.map_err(|error| fail(error.into()))?;
 
     let balances = loop {
@@ -514,15 +477,6 @@ where
         }
     };
     let custody = state.verify_portal_balances(balances);
-    #[cfg(feature = "fuzz")]
-    assert_always!(
-        custody.is_ok(),
-        "Portal custody covers zone liabilities",
-        &json!({
-            "zone_block": zone.number,
-            "error": custody.as_ref().err().map(ToString::to_string),
-        })
-    );
     custody.map_err(|error| fail(error.into()))?;
 
     let next = store

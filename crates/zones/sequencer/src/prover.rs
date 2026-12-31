@@ -18,13 +18,9 @@ use alloy_eips::eip2718::Encodable2718 as _;
 use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_provider::DynProvider;
 use alloy_sol_types::{SolCall as _, SolInterface as _};
-#[cfg(feature = "fuzz")]
-use antithesis_sdk::assert_always;
 use eyre::{Context as _, OptionExt as _, Result, bail, ensure};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use reth_primitives_traits::RecoveredBlock;
-#[cfg(feature = "fuzz")]
-use serde_json::json;
 use tempo_alloy::TempoNetwork;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::{
@@ -346,16 +342,6 @@ async fn validate_candidate<P: ZoneSequencerProvider>(
 
     let started = Instant::now();
     let comparison = compare_output(&output, batch, batch.prev_block_hash);
-    #[cfg(feature = "fuzz")]
-    assert_always!(
-        comparison.is_ok(),
-        "Prover output matches the sequencer batch",
-        &json!({
-            "zone_from": job.from,
-            "zone_to": job.to,
-            "error": comparison.as_ref().err().map(|error| format!("{error:#}")),
-        })
-    );
     comparison?;
     metrics
         .output_validation_duration_seconds
@@ -815,12 +801,23 @@ fn extract_zone_block(block: &RecoveredBlock<Block>) -> Result<ZoneBlock> {
                         format!("decode ZoneInbox call in Zone block {}", header.number())
                     })?;
                 match call {
-                    ZoneInbox::IZoneInboxCalls::advanceTempo(call) => {
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_0(call) => {
                         decode_tempo_header(&call.header)?;
                         tempo_import = Some(TempoImport::Full {
                             header_rlp: call.header,
                             deposits: call.deposits,
                             decryptions: call.decryptions,
+                            symmetric_openings: None,
+                            enabled_tokens: call.enabledTokens,
+                        });
+                    }
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_1(call) => {
+                        decode_tempo_header(&call.header)?;
+                        tempo_import = Some(TempoImport::Full {
+                            header_rlp: call.header,
+                            deposits: call.deposits,
+                            decryptions: call.decryptions,
+                            symmetric_openings: Some(call.symmetricOpenings),
                             enabled_tokens: call.enabledTokens,
                         });
                     }
@@ -1337,6 +1334,7 @@ mod tests {
                 header_rlp: Bytes::new(),
                 deposits: Vec::new(),
                 decryptions: Vec::new(),
+                symmetric_openings: None,
                 enabled_tokens: Vec::new(),
             },
             finalize_withdrawal_batch_count: None,

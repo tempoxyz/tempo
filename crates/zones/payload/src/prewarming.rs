@@ -90,11 +90,17 @@ where
     pub(crate) fn start(self: &Arc<Self>, prepared: &PreparedL1Block) -> Prewarming {
         let handle = Prewarming::default();
         let mut decryptions = prepared.decryptions.iter();
+        let mut symmetric_openings = prepared.symmetric_openings.iter();
 
         // The pool bounds concurrency; cancelled queued jobs skip EVM initialization.
         for deposit in &prepared.queued_deposits {
             let decryptions = (deposit.depositType == DepositType::Deposit)
                 .then(|| decryptions.next().cloned())
+                .flatten()
+                .into_iter()
+                .collect();
+            let symmetric_openings = (deposit.depositType == DepositType::SymmetricDeposit)
+                .then(|| symmetric_openings.next().cloned())
                 .flatten()
                 .into_iter()
                 .collect();
@@ -104,6 +110,7 @@ where
                 queued_deposits: vec![deposit.clone()],
                 decryptions,
                 recipients: Vec::new(),
+                symmetric_openings,
                 follows_checkpoint_blocks: false,
             };
             self.spawn(&handle.0, Simulation::Deposit(Box::new(partial)));

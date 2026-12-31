@@ -14,11 +14,11 @@ path = "junit.xml"
 [[profile.ci.overrides]]
 filter = """
   package(tempo-e2e) & (
-    test(/^tests::dkg::fast_sync_after_full_dkg::/) |
-    test(=tests::simple::many_bad_links) |
-    test(=tests::restart::validator_catches_up_with_gap_of_three_epochs) |
-    test(=tests::sync::can_restart_after_joining_from_snapshot) |
-    test(=tests::backfill::validator_joins_on_large_gap_without_triggering_pipeline_sync)
+    test(/^dkg::fast_sync_after_full_dkg::/) |
+    test(=simple::many_bad_links) |
+    test(=restart::validator_catches_up_with_gap_of_three_epochs) |
+    test(=sync::can_restart_after_joining_from_snapshot) |
+    test(=backfill::validator_joins_on_large_gap_without_triggering_pipeline_sync)
   )
 """
 priority = 100
@@ -63,8 +63,8 @@ failure-output = "final"
 [[profile.default.overrides]]
 filter = """
   package(tempo-e2e) & (
-    test(=tests::sync::can_restart_after_joining_from_snapshot) |
-    test(=tests::dkg::fast_sync_after_full_dkg::validator_can_fast_sync_after_full_dkg)
+    test(=sync::can_restart_after_joining_from_snapshot) |
+    test(=dkg::fast_sync_after_full_dkg::validator_can_fast_sync_after_full_dkg)
   )
 """
 threads-required = "num-test-threads"

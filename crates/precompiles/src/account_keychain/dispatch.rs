@@ -14,6 +14,7 @@ use tempo_contracts::precompiles::{
         authorizeKey_2Call,
     },
 };
+use tempo_primitives::transaction::SignatureType as PrimitiveSignatureType;
 
 impl Precompile for AccountKeychain {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
@@ -21,7 +22,7 @@ impl Precompile for AccountKeychain {
             return err;
         }
 
-        if self.rejects_configurable_account_type(calldata) {
+        if self.rejects_inactive_signature_type(calldata) {
             return self.storage.revert_result(Bytes::new());
         }
 
@@ -109,15 +110,15 @@ impl Precompile for AccountKeychain {
 }
 
 impl AccountKeychain {
-    // TODO: remove after T14 is active.
-    /// Whether `calldata` authorizes a ConfigurableAccount key from T11 until T14.
+    // TODO: remove after T15 is active.
+    /// Whether `calldata` authorizes a key of a signature type not active yet, from T11 until T15.
     ///
-    /// From T11 the strict ABI decoder reverts on an out-of-range `signatureType`; until T14,
-    /// value 3 reverts the same way. Peeks the `signatureType` head word (second parameter of all
-    /// four calls) instead of decoding the call twice.
-    fn rejects_configurable_account_type(&self, calldata: &[u8]) -> bool {
+    /// From T11 the strict ABI decoder reverts on an out-of-range `signatureType`; value 3 reverts
+    /// the same way until T14 and values 4 and 5 until T15. Peeks the `signatureType` head word
+    /// (second parameter of all four calls) instead of decoding the call twice.
+    fn rejects_inactive_signature_type(&self, calldata: &[u8]) -> bool {
         let spec = self.storage.spec();
-        if !spec.is_t11() || spec.is_t14() {
+        if !spec.is_t11() || spec.is_t15() {
             return false;
         }
 
@@ -134,11 +135,26 @@ impl AccountKeychain {
             return false;
         }
 
+        // From T14 `authorizeAdminKey` is an unknown selector, whatever its key type.
+        if spec.is_t14() && selector == authorizeAdminKeyCall::SELECTOR {
+            return false;
+        }
+
         // Too short to hold the word: the regular dispatch fails the decode and reverts.
         let Some(signature_type) = calldata.get(36..68) else {
             return false;
         };
-        U256::from_be_slice(signature_type) == U256::from(SignatureType::ConfigurableAccount as u8)
+        // Unknown or non-primitive types fall through to the strict decoder.
+        let Ok(signature_type) = u8::try_from(U256::from_be_slice(signature_type)) else {
+            return false;
+        };
+        let Ok(signature_type) = SignatureType::try_from(signature_type) else {
+            return false;
+        };
+        let Ok(signature_type) = PrimitiveSignatureType::try_from(signature_type) else {
+            return false;
+        };
+        !signature_type.is_active_at(spec)
     }
 }
 

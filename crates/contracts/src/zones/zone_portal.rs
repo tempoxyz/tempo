@@ -87,6 +87,14 @@ crate::sol! {
             bytes16 tag;
         }
 
+        /// TIP-1196 symmetric encrypted payload: AES-256-CBC ciphertext of
+        /// `salt || recipient || memo` and a blinded commitment to the recipient and memo.
+        struct SymmetricPayload {
+            bytes32 c0;
+            bytes32 c1;
+            bytes32 tag;
+        }
+
         /// User deposit stored in the queue.
         struct Deposit {
             address token;
@@ -167,6 +175,20 @@ crate::sol! {
             uint64 depositNumber
         );
         event AddressVersionsRetired(uint8 minimumVersion);
+
+        /// TIP-1196: a deposit with a symmetric encrypted payload was queued.
+        event SymmetricDepositMade(
+            bytes32 indexed newCurrentDepositQueueHash,
+            address indexed sender,
+            address token,
+            uint128 netAmount,
+            uint128 fee,
+            bytes32 c0,
+            bytes32 c1,
+            bytes32 tag,
+            address tempoRefundRecipient,
+            uint64 depositNumber
+        );
 
         /// Event emitted when a new TIP-20 token is enabled for bridging.
         /// Includes token metadata so the zone can create a matching TIP-20.
@@ -310,7 +332,7 @@ crate::sol! {
         error InvalidCiphertextLength(uint256 actual, uint256 expected);
         error InvalidProofOfPossession();
         error DepositTooSmall();
-        error FeeTooHigh(uint128 fee, uint128 maxFee);
+        error DepositGasFloorNotMet();
         error TokenEnablementBlockCapacityExceeded(uint64 maximum);
         error TokenMetadataTooLong();
         error GasFeeRateTooHigh();
@@ -361,7 +383,7 @@ crate::sol! {
             bytes32 memo
         ) external returns (bytes32 newCurrentDepositQueueHash);
         /// TIP-1167: return funds to the source zone of the withdrawal being delivered. Callable
-        /// only by the receiver of the callback being relayed. Active from T15.
+        /// only by the receiver of the callback being relayed. Active from T16.
         function returnToZone(address token, uint128 amount) external returns (bytes32 newCurrentDepositQueueHash);
         function minimumAddressVersion() external view returns (uint8);
         function retireAddressVersionsBelow(uint8 minimumVersion) external;
@@ -399,20 +421,16 @@ crate::sol! {
         function areDepositsActive(address token) external view returns (bool);
         function tokenConfig(address token) external view returns (TokenConfig memory);
         function initialize(uint32 zoneId, address initialToken, bool accessMode, bool gatewayMode, address[] calldata allowedAccounts, address[] calldata zoneGateways, address admin, address messenger, address[] calldata sequencers, uint8 threshold, address verifier, string calldata rpcUrl) external;
-        function deliverWithdrawal(address token, address target, uint128 amount, bytes32 senderTag, uint64 senderOrg, uint64 fallbackNonce, uint64 gasLimit, bytes calldata data) external;
+        function deliverWithdrawal(address token, address target, uint128 amount, bytes32 senderTag, uint64 senderOrg, uint64 gasLimit, bytes calldata data) external;
         function MAX_DEPOSITS_PER_TEMPO_BLOCK() external view returns (uint64);
         /// Pre-T15 only.
         function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64);
         function DEPOSITS_PER_BUCKET() external view returns (uint64);
         function DEPOSIT_BUCKETS_PRUNED_PER_CALL() external view returns (uint64);
-        function DEPOSITS_PER_CONGESTION_TIER() external view returns (uint64);
-        function CONGESTION_MAX_TIER() external view returns (uint64);
-        function CONGESTION_MAX_FEE() external view returns (uint128);
+        function DEPOSIT_GAS_FLOOR() external view returns (uint256);
         function depositBucketBase() external view returns (uint64);
         function nextDepositBucketToPrune() external view returns (uint64);
-        function depositPriceBlock() external view returns (uint64);
-        function depositPriceTier() external view returns (uint64);
-        function depositBuckets(uint256 index) external view returns (bytes32 hash, uint64 cumulativeWeight);
+        function depositBuckets(uint256 index) external view returns (bytes32 hash);
         function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
         function MAX_WITHDRAWAL_GAS_LIMIT() external view returns (uint64);
         function setWithdrawalLimit(address token, uint128 maxAmount, uint64 period) external;
@@ -487,20 +505,11 @@ crate::sol! {
             address tempoRefundRecipient
         ) external returns (bytes32 newCurrentDepositQueueHash);
 
-        function deposit(
+        /// TIP-1196: deposit with a symmetric encrypted payload. Active from T15.
+        function depositSymmetric(
             address token,
             uint128 amount,
-            uint256 keyIndex,
-            DepositPayload calldata encrypted,
-            address tempoRefundRecipient,
-            uint128 maxFee
-        ) external returns (bytes32 newCurrentDepositQueueHash);
-
-        function depositEncrypted(
-            address token,
-            uint128 amount,
-            uint256 keyIndex,
-            DepositPayload calldata encrypted,
+            SymmetricPayload calldata payload,
             address tempoRefundRecipient
         ) external returns (bytes32 newCurrentDepositQueueHash);
 
@@ -509,8 +518,7 @@ crate::sol! {
             uint128 amount,
             uint256 keyIndex,
             DepositPayload calldata encrypted,
-            address tempoRefundRecipient,
-            uint128 maxFee
+            address tempoRefundRecipient
         ) external returns (bytes32 newCurrentDepositQueueHash);
 
         function setSequencerEncryptionKey(

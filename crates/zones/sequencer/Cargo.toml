@@ -20,7 +20,6 @@ tempo-primitives.workspace = true
 zone-chainspec.workspace = true
 zone-l1.workspace = true
 zone-p2p.workspace = true
-zone-primitives.workspace = true
 zone-prover.workspace = true
 zone-rpc.workspace = true
 zone-spf.workspace = true
@@ -41,7 +40,6 @@ alloy-network.workspace = true
 alloy-primitives.workspace = true
 alloy-provider = { workspace = true, features = ["ws"] }
 alloy-rlp.workspace = true
-alloy-rpc-client = { workspace = true, default-features = true }
 alloy-rpc-types-eth.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
@@ -55,7 +53,6 @@ metrics.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, features = ["alloc", "rc"] }
 serde_json = { workspace = true, default-features = true }
-antithesis_sdk = { workspace = true, optional = true }
 schnellru.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
@@ -71,6 +68,3 @@ test-case.workspace = true
 tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 zone-chainspec = { workspace = true, features = ["test-utils"] }
-
-[features]
-fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full"]

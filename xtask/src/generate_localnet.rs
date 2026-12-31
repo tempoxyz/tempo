@@ -81,7 +81,7 @@ impl GenerateLocalnet {
             );
         }
 
-        let mut rng = StdRng::seed_from_u64(seed.unwrap_or_else(rand_08::random::<u64>));
+        let mut rng = seed.map_or_else(StdRng::from_os_rng, StdRng::seed_from_u64);
         let mut trusted_peers = vec![];
 
         let mut all_configs = vec![];

@@ -308,16 +308,24 @@ fn non_valid_parent_delivery_fails_the_build_without_walking_ancestors() {
             let parent = make_block(2, 2, ancestor.digest());
             let digest = parent.digest();
             h.execution.script_new_payload(digest, status);
+            // Hold the independent convergence probe open. The build must
+            // fail without waiting for that probe or fetching the ancestor.
+            let release = h
+                .execution
+                .script_delayed_new_payload(digest, Ok(PayloadStatusEnum::Syncing));
 
             let build = h.build(round(3), digest);
+            h.wait_until(|| h.marshal.waiters(digest) == 2).await;
             h.wait_until(|| h.marshal.fulfill_subscription(digest, parent.clone()))
                 .await;
             build
                 .await
                 .expect_err("only a VALID parent can start a build");
-            assert_eq!(h.execution.new_payloads(), vec![digest]);
+            h.wait_until(|| h.execution.new_payloads() == vec![digest, digest])
+                .await;
             assert_eq!(h.execution.fcus(), vec![STARTUP_FCU]);
-            assert!(h.marshal.subscribe_log().iter().all(|(d, _)| *d == digest));
+            assert_eq!(h.marshal.subscribe_log(), vec![(digest, round(2))]);
+            release.send(()).unwrap();
 
             // Failure releases the slot. The independent convergence target
             // can be superseded and subsequent consensus work still runs.
@@ -618,6 +626,32 @@ fn builds_at_or_below_finality_are_rejected_before_fetching() {
 }
 
 #[test_traced]
+fn a_newer_head_is_fetched_while_a_build_waits_for_its_parent() {
+    deterministic::Runner::default().start(|context| async move {
+        let h = Harness::start_at_genesis(&context);
+        let parent = make_block(1, 1, GENESIS);
+        let digest = parent.digest();
+        let build = h.build(round(2), digest);
+        h.wait_until(|| h.marshal.waiters(digest) == 2).await;
+        assert_eq!(h.marshal.subscribe_log(), vec![(digest, round(1))]);
+
+        let head = make_block(3, 2, digest).digest();
+        h.mailbox
+            .report_pending_head(round(4), (round(3).view(), head))
+            .unwrap();
+        h.wait_until(|| h.marshal.waiters(head) == 1).await;
+        assert_eq!(h.marshal.waiters(digest), 1);
+        assert!(h.execution.new_payloads().is_empty());
+
+        h.execution
+            .script_built_payload(built_payload(&make_block(2, 2, digest)));
+        assert!(h.marshal.fulfill_subscription(digest, parent));
+        build.await.expect("the build keeps its original parent");
+        assert_eq!(h.execution.new_payloads(), vec![digest]);
+    });
+}
+
+#[test_traced]
 fn queued_build_is_checked_against_finality_when_scheduled() {
     deterministic::Runner::default().start(|context| async move {
         let mut h = Harness::start_at_genesis(&context);
@@ -645,6 +679,14 @@ fn queued_build_is_checked_against_finality_when_scheduled() {
                 .is_none()
         );
 
+        // The queued build must not delay fetching a newer head.
+        let d2 = make_block(2, 2, d1).digest();
+        h.mailbox
+            .report_pending_head(round(3), (round(2).view(), d2))
+            .unwrap();
+        h.wait_until(|| h.marshal.open_subscriptions() == vec![(d2, round(2))])
+            .await;
+
         release.send(()).unwrap();
         let _ = verify
             .await
@@ -655,7 +697,7 @@ fn queued_build_is_checked_against_finality_when_scheduled() {
         finalized
             .await
             .expect("rejecting the build should let finalization proceed");
-        assert!(h.marshal.subscribe_log().is_empty());
+        assert_eq!(h.marshal.subscribe_log(), vec![(d2, round(2))]);
         assert!(h.execution.fcus().iter().all(|(_, _, attrs)| !attrs));
         assert_eq!(h.execution.new_payloads(), vec![d1, d1]);
     });

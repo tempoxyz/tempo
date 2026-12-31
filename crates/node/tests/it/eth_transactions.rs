@@ -157,10 +157,6 @@ async fn test_raw_pooled_transaction_recovery_rejects_system_transactions() -> e
         eth_api.recover_raw_pooled_transaction(&raw),
         Err(EthApiError::InvalidTransactionSignature)
     ));
-    assert!(matches!(
-        eth_api.recover_raw_pooled_transactions([&raw]),
-        Err(EthApiError::InvalidTransactionSignature)
-    ));
     // Historical system transactions must remain recoverable.
     assert!(
         eth_api

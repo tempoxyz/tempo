@@ -9,7 +9,7 @@ use minicbor::data::Type;
 use reth_chain_state::PersistedBlockSubscriptions;
 use reth_primitives_traits::SealedBlock;
 use reth_storage_api::{BlockNumReader, BlockReader, StateProviderFactory};
-use tempo_primitives::Block;
+use tempo_primitives::{Block, TempoHeader};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync;
 use tracing::debug;
@@ -24,8 +24,6 @@ use zone_sequencer::{
 pub(crate) struct PeerBlock {
     pub block: Block,
     pub witness: Option<StoredBlockProof>,
-    /// Encoded block and witness bytes retained while this block is pending.
-    pub encoded_size: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -359,6 +357,45 @@ fn encode_block_with_witness(
 
 // Shared envelope for live blocks and backfill: magic/version, one RLP block, then witness CBOR.
 // Settled history and nodes without proof persistence keep using bare RLP blocks.
+
+/// Reads only the block number from an encoded peer block so out-of-order frames can be queued
+/// without decoding transactions or witness data.
+pub(crate) fn decode_peer_block_number(encoded: &[u8]) -> eyre::Result<u64> {
+    let witnessed = encoded.starts_with(EncodedBlock::WITNESS_PREFIX);
+    let mut input = if witnessed {
+        &encoded[EncodedBlock::WITNESS_PREFIX.len()..]
+    } else {
+        encoded
+    };
+    let rlp_header = alloy_rlp::Header::decode(&mut input)
+        .map_err(|err| eyre::eyre!("invalid RLP-encoded zone block: {err}"))?;
+    eyre::ensure!(
+        rlp_header.list,
+        "invalid RLP-encoded zone block: expected RLP list"
+    );
+    // `alloy_rlp::Header::decode` already enforces `input.len() >= rlp_header.payload_length`.
+    let (mut payload, trailing) = input.split_at(rlp_header.payload_length);
+    if witnessed {
+        eyre::ensure!(
+            !trailing.is_empty(),
+            "encoded zone block is missing witness payload"
+        );
+    } else {
+        eyre::ensure!(
+            trailing.is_empty(),
+            "encoded zone block has {} trailing bytes",
+            trailing.len()
+        );
+    }
+    let header = TempoHeader::decode(&mut payload)
+        .map_err(|err| eyre::eyre!("invalid RLP-encoded zone block header: {err}"))?;
+    eyre::ensure!(
+        !payload.is_empty(),
+        "invalid RLP-encoded zone block: missing block body"
+    );
+    Ok(header.number())
+}
+
 pub(crate) fn decode_peer_block(encoded: &[u8]) -> eyre::Result<PeerBlock> {
     let witnessed = encoded.starts_with(EncodedBlock::WITNESS_PREFIX);
     let mut input = if witnessed {
@@ -445,11 +482,7 @@ pub(crate) fn decode_peer_block(encoded: &[u8]) -> eyre::Result<PeerBlock> {
         "encoded zone block has {} trailing bytes",
         input.len()
     );
-    Ok(PeerBlock {
-        block,
-        witness,
-        encoded_size: encoded.len(),
-    })
+    Ok(PeerBlock { block, witness })
 }
 
 const BACKFILL_PAGE_SIZE: u64 = 64;
@@ -623,9 +656,11 @@ mod tests {
 
     use super::{
         Block, BroadcasterShutdown, EncodedPersistedBlock, PersistedBlockSource, PersistedTip,
-        StoredBlockProof, broadcast_persisted_blocks, decode_peer_block, encode_block_with_witness,
+        StoredBlockProof, TempoHeader, broadcast_persisted_blocks, decode_peer_block,
+        decode_peer_block_number, encode_block_with_witness,
     };
     use alloy_primitives::B256;
+    use test_case::test_case;
     use zone_p2p::{EncodedBlock, P2pCommand};
 
     #[derive(Clone)]
@@ -749,12 +784,12 @@ mod tests {
                 .encode(),
             bare
         );
+        assert_eq!(decode_peer_block_number(&bare).unwrap(), 0);
         assert_eq!(
             decode_peer_block(&bare).unwrap(),
             super::PeerBlock {
                 block: block.clone(),
                 witness: None,
-                encoded_size: bare.len(),
             }
         );
         let mut proof = StoredBlockProof {
@@ -773,12 +808,12 @@ mod tests {
         proof.witness.execution_witness.headers = nodes.clone();
         proof.witness.tempo_state = nodes;
         let encoded = witness_envelope(bare.clone(), &proof);
+        assert_eq!(decode_peer_block_number(&encoded).unwrap(), 0);
         assert_eq!(
             decode_peer_block(&encoded).unwrap(),
             super::PeerBlock {
                 block,
                 witness: Some(proof.clone()),
-                encoded_size: encoded.len(),
             }
         );
 
@@ -895,6 +930,100 @@ mod tests {
         assert_eq!(
             decode_peer_block(&stray_break).unwrap_err().to_string(),
             "unexpected CBOR break"
+        );
+    }
+
+    #[test]
+    fn decode_peer_block_number_reads_height_without_decoding_body_or_witness() {
+        let mut block = Block::default();
+        block.header.inner.number = 42;
+        let bare = alloy_rlp::encode(&block);
+        let proof = StoredBlockProof {
+            format_version: 2,
+            witness: Default::default(),
+        };
+        let witnessed = witness_envelope(bare.clone(), &proof);
+        assert_eq!(decode_peer_block_number(&bare).unwrap(), 42);
+        assert_eq!(decode_peer_block_number(&witnessed).unwrap(), 42);
+
+        // Valid header followed by invalid body bytes: height extraction succeeds without
+        // decoding transactions, while full decode at import rejects the body.
+        let mut payload = alloy_rlp::encode(&block.header);
+        payload.push(0x01);
+        let mut bad_body = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut bad_body);
+        bad_body.extend_from_slice(&payload);
+        assert_eq!(decode_peer_block_number(&bad_body).unwrap(), 42);
+        assert!(
+            decode_peer_block(&bad_body)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid RLP-encoded zone block")
+        );
+
+        // Valid header followed by invalid witness CBOR: height extraction does not decode CBOR.
+        let bad_witness = [EncodedBlock::WITNESS_PREFIX, &bare, &[0xff]].concat();
+        assert_eq!(decode_peer_block_number(&bad_witness).unwrap(), 42);
+        assert_eq!(
+            decode_peer_block(&bad_witness).unwrap_err().to_string(),
+            "unexpected CBOR break"
+        );
+    }
+
+    #[test_case(&[], "invalid RLP-encoded zone block")]
+    #[test_case(&[0x01], "expected RLP list")]
+    #[test_case(b"ZWIT\x02\xc0", "expected RLP list")]
+    #[test_case(&[0xc2, 0x01], "input too short")]
+    #[test_case(&[0xc1, 0x01], "invalid RLP-encoded zone block header")]
+    fn decode_peer_block_number_rejects_malformed_framing(input: &[u8], expected_err: &str) {
+        let err = decode_peer_block_number(input).unwrap_err().to_string();
+        assert!(err.contains(expected_err), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn decode_peer_block_number_rejects_missing_body_missing_witness_and_trailing_bytes() {
+        let header = TempoHeader {
+            inner: alloy_consensus::Header {
+                number: 7,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let header_rlp = alloy_rlp::encode(&header);
+        let mut header_only = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: header_rlp.len(),
+        }
+        .encode(&mut header_only);
+        header_only.extend_from_slice(&header_rlp);
+        assert!(
+            decode_peer_block_number(&header_only)
+                .unwrap_err()
+                .to_string()
+                .contains("missing block body")
+        );
+
+        let bare = alloy_rlp::encode(Block::default());
+        let mut bare_trailing = bare.clone();
+        bare_trailing.push(0x00);
+        assert_eq!(
+            decode_peer_block_number(&bare_trailing)
+                .unwrap_err()
+                .to_string(),
+            "encoded zone block has 1 trailing bytes"
+        );
+
+        let missing_witness = [EncodedBlock::WITNESS_PREFIX, &bare].concat();
+        assert_eq!(
+            decode_peer_block_number(&missing_witness)
+                .unwrap_err()
+                .to_string(),
+            "encoded zone block is missing witness payload"
         );
     }
 

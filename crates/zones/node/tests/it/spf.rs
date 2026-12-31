@@ -145,6 +145,7 @@ async fn spf_batch_execute(ancestry_len: u64) -> eyre::Result<()> {
                     header_rlp: Bytes::from(alloy_rlp::encode(&first_tempo_block.header)),
                     deposits: vec![],
                     decryptions: vec![],
+                    symmetric_openings: None,
                     enabled_tokens: vec![],
                 },
                 finalize_withdrawal_batch_count: None,
@@ -162,6 +163,7 @@ async fn spf_batch_execute(ancestry_len: u64) -> eyre::Result<()> {
                     header_rlp: Bytes::from(alloy_rlp::encode(&second_tempo_block.header)),
                     deposits: vec![],
                     decryptions: vec![],
+                    symmetric_openings: None,
                     enabled_tokens: vec![],
                 },
                 finalize_withdrawal_batch_count: Some(U256::ZERO),
@@ -320,6 +322,7 @@ impl BuiltTransactionBlock {
                     header_rlp: Bytes::from(alloy_rlp::encode(&self.tempo_header)),
                     deposits: vec![],
                     decryptions: vec![],
+                    symmetric_openings: None,
                     enabled_tokens: vec![],
                 },
                 finalize_withdrawal_batch_count: Some(U256::ZERO),
@@ -412,7 +415,7 @@ fn state_changing_transaction(recipient: Address) -> TransactionRequest {
 }
 
 fn funded_zone_genesis() -> Genesis {
-    let mut genesis = zone_node::genesis::genesis_template().expect("valid Zone genesis template");
+    let mut genesis = zone_chainspec::genesis_template().expect("valid Zone genesis template");
     let sender = address!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266");
     let fee_balance_slot = sender.mapping_slot(tip20_slots::BALANCES);
     genesis

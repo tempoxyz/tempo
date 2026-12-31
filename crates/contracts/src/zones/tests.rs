@@ -78,37 +78,19 @@ fn test_router_callback_encoding_matches_tuple() {
         encrypted: encrypted.clone(),
         tempo_refund_recipient: address!("0x0000000000000000000000000000000000004002"),
         min_amount_out: 5678,
-        max_fee: None,
     };
 
     let tuple_encoding = (
         callback.token_out,
         callback.target_portal,
         callback.key_index,
-        encrypted.clone(),
+        encrypted,
         callback.tempo_refund_recipient,
         callback.min_amount_out,
     )
         .abi_encode_params();
 
     assert_eq!(callback.abi_encode(), tuple_encoding);
-
-    let callback = SwapAndDepositRouterCallback {
-        max_fee: Some(9012),
-        ..callback
-    };
-    let max_fee_encoding = (
-        callback.token_out,
-        callback.target_portal,
-        callback.key_index,
-        encrypted,
-        callback.tempo_refund_recipient,
-        callback.min_amount_out,
-        9012_u128,
-    )
-        .abi_encode_params();
-
-    assert_eq!(callback.abi_encode(), max_fee_encoding);
 }
 
 /// The runtimes installed by the latest hardfork must be what `crates/zones/contracts` compiles
@@ -116,7 +98,7 @@ fn test_router_callback_encoding_matches_tuple() {
 /// ignored, so comment-only edits don't need a new runtime.
 ///
 /// Needs `forge build --skip test` in `crates/zones/contracts`; the Zones Contracts workflow runs
-/// it. Point it at the next fork's state once a fork after T15 installs new runtimes.
+/// it. Point it at the next fork's state once a fork after T16 installs new runtimes.
 #[test_case("ZonePortal", ZONE_PORTAL_IMPL_ADDRESS)]
 #[test_case("Verifier", ZONE_VERIFIER_ADDRESS)]
 #[test_case("ZoneMessenger", ZONE_MESSENGER_ADDRESS)]
@@ -137,7 +119,7 @@ fn latest_zone_runtime_matches_solidity(contract: &str, address: Address) {
         .unwrap()
         .parse()
         .unwrap();
-    let installed = t15_zone_factory_state(Address::ZERO)
+    let installed = t16_zone_factory_state(Address::ZERO)
         .into_iter()
         .find(|account| account.address == address)
         .unwrap()
@@ -145,7 +127,7 @@ fn latest_zone_runtime_matches_solidity(contract: &str, address: Address) {
 
     assert!(
         without_metadata(&installed) == without_metadata(&compiled),
-        "the {contract} runtime installed by T15 doesn't match crates/zones/contracts: \
+        "the {contract} runtime installed by T16 doesn't match crates/zones/contracts: \
          regenerate it from the forge artifact or install the new runtime in a new hardfork"
     );
 }

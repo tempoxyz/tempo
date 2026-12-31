@@ -70,7 +70,7 @@ COPY --from=prover-builder /app/target/x86_64-unknown-linux-gnu/zones-reproducib
 # rewrite-timestamp only clamps times after it, and a builder clock running behind the
 # commit time would otherwise leave builder-dependent times in the image.
 FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS reproducible-runtime-base
-ARG DEBIAN_SNAPSHOT=20260501T000000Z
+ARG DEBIAN_SNAPSHOT=20261216T000000Z
 ARG SOURCE_DATE_EPOCH
 RUN case "$SOURCE_DATE_EPOCH" in ''|*[!0-9]*) echo "SOURCE_DATE_EPOCH must be numeric" >&2; exit 1;; esac && \
     started="$(date +%s)" && \
@@ -82,6 +82,7 @@ RUN case "$SOURCE_DATE_EPOCH" in ''|*[!0-9]*) echo "SOURCE_DATE_EPOCH must be nu
         >> /etc/apt/sources.list && \
     rm -f /etc/apt/sources.list.d/debian.sources && \
     apt-get -o Acquire::Check-Valid-Until=false update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/* /var/log/* /var/cache/ldconfig/aux-cache && \

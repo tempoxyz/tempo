@@ -8,7 +8,7 @@ use alloy::{
 };
 use tempo_alloy::{
     TempoNetwork,
-    contracts::precompiles::{ITIPFeeAMM, TIP_FEE_MANAGER_ADDRESS},
+    contracts::precompiles::{ITIPFeeAMM, PATH_USD_ADDRESS, TIP_FEE_MANAGER_ADDRESS},
 };
 
 #[tokio::main]
@@ -19,14 +19,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Your issued token
     let your_token = address!("0x20c0000000000000000000000000000000000004");
-    // AlphaUSD
-    let validator_token = address!("0x20c0000000000000000000000000000000000001");
+    // pathUSD
+    let validator_token = PATH_USD_ADDRESS;
 
     let fee_amm = ITIPFeeAMM::new(TIP_FEE_MANAGER_ADDRESS, &provider);
 
     let recipient = address!("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
 
-    // Add 100 AlphaUSD of liquidity to the fee pool
+    // Add 100 pathUSD of liquidity to the fee pool
     fee_amm
         .mint(
             your_token,

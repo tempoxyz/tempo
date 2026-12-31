@@ -19,6 +19,8 @@ import {
     QueuedWithdrawal,
     QueuedWithdrawals,
     Role,
+    SymmetricDeposit,
+    SymmetricPayload,
     TokenConfig,
     TokenEnablementTransition,
     VirtualDeposit,
@@ -65,15 +67,9 @@ contract ZonePortal is IZonePortal {
     /// @dev Matches the replaced runtime's cap, so the first range after bootstrap fits a block.
     uint64 public constant DEPOSITS_PER_BUCKET = 230;
 
-    /// @notice Unsettled queue entries per congestion price tier.
-    /// @dev The first tier is free, matching the depth the replaced runtime admitted.
-    uint64 public constant DEPOSITS_PER_CONGESTION_TIER = 230;
-
-    /// @notice Price tiers over which the congestion premium rises linearly to its cap.
-    uint64 public constant CONGESTION_MAX_TIER = 32;
-
-    /// @notice Maximum congestion premium on a deposit, in token units.
-    uint128 public constant CONGESTION_MAX_FEE = 100_000;
+    /// @notice Gas a user deposit consumes inside the portal, at least (TIP-1171).
+    /// @dev Deposits that use less burn the rest in a call frame that halts (see `burnForwardedGas`).
+    uint256 public constant DEPOSIT_GAS_FLOOR = 900_000;
 
     /// @notice Checkpoints one pruning run may delete.
     /// @dev Appends add at most one checkpoint each, so pruning keeps pace while settlement does.
@@ -278,43 +274,27 @@ contract ZonePortal is IZonePortal {
     /// @dev Set and cleared with `_callbackSenderOrg`; `address(0)` at any other time.
     address internal transient _callbackReceiver;
 
-    /// @notice Fallback nonce of the withdrawal whose callback is running.
-    /// @dev Set and cleared with `_callbackSenderOrg`.
+    /// @notice Fallback nonce of the last callback withdrawal delivered.
+    /// @dev Meaningful only while `_callbackReceiver` is set.
     uint64 internal transient _callbackFallbackNonce;
 
     /// @notice Deposit-queue checkpoints (slot 29). Pruning zeroes entries, keeping indices stable.
     DepositBucket[] public depositBuckets;
 
-    // Every append and settlement writes slot 30, so the per-block price snapshot shares it.
-
-    /// @dev Reserved for the cumulative entry weight appended since bootstrap (slot 30).
-    ///      Unwritten while every entry weighs one unit.
-    uint64 internal depositWeight;
-
-    /// @dev Reserved for the lower bound on the entry weight settled since bootstrap (slot 30).
-    ///      Unwritten while every entry weighs one unit.
-    uint64 internal settledDepositWeight;
-
-    /// @notice Tempo block whose first append or settlement fixed `depositPriceTier` (slot 30).
-    uint64 public depositPriceBlock;
-
-    /// @notice Tier charged in `depositPriceBlock`: start tier, lowered by settlement (slot 30).
-    uint64 public depositPriceTier;
-
-    /// @notice `depositCount` when checkpoints bootstrapped (slot 31).
+    /// @notice `depositCount` when checkpoints bootstrapped (slot 30).
     uint64 public depositBucketBase;
 
-    /// @notice First checkpoint index not yet pruned (slot 31).
+    /// @notice First checkpoint index not yet pruned (slot 30).
     uint64 public nextDepositBucketToPrune;
 
     /// @dev TIP-1094 minimum accepted key version; zero means the initial minimum of 1. Kept out of
     ///      slot 28, which TIP-1180 fills with the identity registrar and enforcement flag.
     uint8 internal _minimumAddressVersion;
 
-    /// @notice TIP-1150 per-token withdrawal limits (slot 32).
+    /// @notice TIP-1150 per-token withdrawal limits (slot 31).
     mapping(address token => WithdrawalLimit) internal _withdrawalLimits;
 
-    /// @notice TIP-1150 per-token queues of withdrawals waiting for limit capacity (slot 33).
+    /// @notice TIP-1150 per-token queues of withdrawals waiting for limit capacity (slot 32).
     mapping(address token => QueuedWithdrawals) internal _queuedWithdrawals;
 
     /*//////////////////////////////////////////////////////////////
@@ -594,6 +574,7 @@ contract ZonePortal is IZonePortal {
 
     /// @notice TIP-1094: raise the minimum accepted address key version. Raise-only.
     function retireAddressVersionsBelow(uint8 minimumVersion) external onlyAdmin {
+        _requireCapabilityActive(Capability.AccessPolicy);
         // One version per call, so a single mistyped value can't retire every issued address.
         if (minimumVersion != minimumAddressVersion() + 1) {
             revert InvalidVersionRetirement(minimumVersion);
@@ -1117,24 +1098,10 @@ contract ZonePortal is IZonePortal {
     /// @return fee The deposit fee in zone token units
     function calculateDepositFee() external view returns (uint128 fee) {
         fee = _operationalDepositFee();
-        // Match _chargeDepositFee: a withdrawal callback's one deposit pays no premium.
-        if (_withdrawalReentrancyStatus != CALLBACK_DEPOSIT_AVAILABLE) {
-            fee += _congestionFee(_unsettledCongestionTier());
-        }
     }
 
     function _operationalDepositFee() internal view returns (uint128) {
         return uint128(FIXED_DEPOSIT_GAS) * zoneGasRate;
-    }
-
-    /// @dev The tier of the entries unsettled in the current state.
-    function _unsettledCongestionTier() internal view returns (uint64) {
-        return (depositCount - lastProcessedDepositNumber) / DEPOSITS_PER_CONGESTION_TIER;
-    }
-
-    function _congestionFee(uint64 tier) internal pure returns (uint128) {
-        uint64 rampedTiers = tier < CONGESTION_MAX_TIER ? tier : CONGESTION_MAX_TIER;
-        return CONGESTION_MAX_FEE * rampedTiers / CONGESTION_MAX_TIER;
     }
 
     /// @notice Calculate the reserved fee for a failed-deposit bounce-back
@@ -1170,13 +1137,12 @@ contract ZonePortal is IZonePortal {
 
     function _collectDepositFunds(
         address _token,
-        uint128 amount,
-        uint128 maxFee
+        uint128 amount
     )
         internal
         returns (uint128 fee, uint128 netAmount)
     {
-        (fee, netAmount) = _chargeDepositFee(amount, maxFee);
+        (fee, netAmount) = _chargeDepositFee(amount);
 
         // TIP-20 transfers revert on failure, so no boolean check is needed here.
         ITIP20(_token).transferFrom(msg.sender, address(this), amount);
@@ -1185,34 +1151,50 @@ contract ZonePortal is IZonePortal {
         }
     }
 
-    /// @dev The fee for one deposit of `amount`, reverting above `maxFee` or when too little is
-    ///      left for a bounce-back.
-    function _chargeDepositFee(
-        uint128 amount,
-        uint128 maxFee
-    )
-        internal
-        returns (uint128 fee, uint128 netAmount)
-    {
+    /// @dev The fee for one deposit of `amount`, reverting when too little is left for a
+    ///      bounce-back.
+    function _chargeDepositFee(uint128 amount) internal returns (uint128 fee, uint128 netAmount) {
         fee = _operationalDepositFee();
-        // A withdrawal callback may return one deposit, which already paid Zone fees.
+        // A withdrawal callback may return one deposit, which skips the deposit gas floor.
         if (_withdrawalReentrancyStatus == CALLBACK_DEPOSIT_AVAILABLE) {
             _withdrawalReentrancyStatus = CALLBACK_DEPOSIT_CONSUMED;
-        } else {
-            // Neither entries nor settlements earlier in the block can raise the tier.
-            fee += _congestionFee(_snapshotCongestionTier());
         }
-        if (fee > maxFee) revert FeeTooHigh(fee, maxFee);
         if (amount < fee + calculateBouncebackFee()) revert DepositTooSmall();
         netAmount = amount - fee;
     }
 
-    /// @dev Returns this block's tier, fixed from the state before the block's first change.
-    function _snapshotCongestionTier() internal returns (uint64 tier) {
-        if (depositPriceBlock == block.number) return depositPriceTier;
-        tier = _unsettledCongestionTier();
-        depositPriceBlock = uint64(block.number);
-        depositPriceTier = tier;
+    /// @dev TIP-1171: a user deposit consumes at least `DEPOSIT_GAS_FLOOR` gas inside the portal,
+    ///      measured from entry to after its event. A withdrawal callback's one returned deposit
+    ///      is exempt, because the sequencer pays its gas.
+    modifier depositGasFloor() {
+        uint256 gasAtEntry = gasleft();
+        bool exempt = _withdrawalReentrancyStatus == CALLBACK_DEPOSIT_AVAILABLE;
+        _;
+        if (!exempt) _burnToDepositGasFloor(gasAtEntry);
+    }
+
+    /// @dev Burns the gas this deposit has used below `DEPOSIT_GAS_FLOOR` by forwarding exactly the
+    ///      shortfall to `burnForwardedGas`, which halts and consumes all of it. Reverts first if
+    ///      the 63/64 forwarding limit would forward less, so a short-gas revert stays cheap.
+    function _burnToDepositGasFloor(uint256 gasAtEntry) internal view {
+        uint256 used = gasAtEntry - gasleft();
+        if (used >= DEPOSIT_GAS_FLOOR) return;
+        uint256 shortfall = DEPOSIT_GAS_FLOOR - used;
+        if (gasleft() - gasleft() / 64 < shortfall) {
+            revert DepositGasFloorNotMet();
+        }
+        // Always fails: the callee halts. The impl is called directly, skipping the proxy hop.
+        (bool ok,) = ZONE_PORTAL_IMPL_ADDRESS.staticcall{ gas: shortfall }(
+            abi.encodeCall(this.burnForwardedGas, ())
+        );
+        ok;
+    }
+
+    /// @notice Halts, consuming all gas forwarded to it. The deposit gas floor calls it.
+    function burnForwardedGas() external pure {
+        assembly ("memory-safe") {
+            invalid()
+        }
     }
 
     /// @dev Appends one entry, checkpointing every `DEPOSITS_PER_BUCKET` entries.
@@ -1230,9 +1212,6 @@ contract ZonePortal is IZonePortal {
             depositBuckets.push().hash = currentDepositQueueHash;
             StdPrecompiles.STORAGE_CREDITS.setMode(IStorageCredits.Mode.Refund);
         }
-
-        // Exempt entries also fix the block's price before they count toward it.
-        _snapshotCongestionTier();
 
         currentDepositQueueHash = newCurrentDepositQueueHash;
         thisDeposit = ++depositCount;
@@ -1274,28 +1253,11 @@ contract ZonePortal is IZonePortal {
         address tempoRefundRecipient
     )
         external
+        depositGasFloor
         whenNotPaused
         returns (bytes32 newCurrentDepositQueueHash)
     {
-        return _deposit(
-            _token, amount, keyIndex, encrypted, tempoRefundRecipient, _operationalDepositFee()
-        );
-    }
-
-    /// @inheritdoc IZonePortal
-    function deposit(
-        address _token,
-        uint128 amount,
-        uint256 keyIndex,
-        DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
-    )
-        external
-        whenNotPaused
-        returns (bytes32 newCurrentDepositQueueHash)
-    {
-        return _deposit(_token, amount, keyIndex, encrypted, tempoRefundRecipient, maxFee);
+        return _deposit(_token, amount, keyIndex, encrypted, tempoRefundRecipient);
     }
 
     /// @notice Deposit with encrypted recipient and memo
@@ -1316,28 +1278,11 @@ contract ZonePortal is IZonePortal {
         address tempoRefundRecipient
     )
         external
+        depositGasFloor
         whenNotPaused
         returns (bytes32 newCurrentDepositQueueHash)
     {
-        return _deposit(
-            _token, amount, keyIndex, encrypted, tempoRefundRecipient, _operationalDepositFee()
-        );
-    }
-
-    /// @inheritdoc IZonePortal
-    function depositEncrypted(
-        address _token,
-        uint128 amount,
-        uint256 keyIndex,
-        DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
-    )
-        external
-        whenNotPaused
-        returns (bytes32 newCurrentDepositQueueHash)
-    {
-        return _deposit(_token, amount, keyIndex, encrypted, tempoRefundRecipient, maxFee);
+        return _deposit(_token, amount, keyIndex, encrypted, tempoRefundRecipient);
     }
 
     /// @notice TIP-1094: queue a TIP-20 transfer to a zone deposit address.
@@ -1352,6 +1297,7 @@ contract ZonePortal is IZonePortal {
         bytes32 memo
     )
         external
+        depositGasFloor
         whenNotPaused
         returns (bytes32 newCurrentDepositQueueHash)
     {
@@ -1382,9 +1328,7 @@ contract ZonePortal is IZonePortal {
             revert ITIP20.PolicyForbids();
         }
 
-        // A plain transfer cannot pass `maxFee`, so it accepts only the operational fee, like the
-        // legacy deposit signatures: during congestion the transfer reverts with `FeeTooHigh`.
-        (uint128 fee, uint128 netAmount) = _chargeDepositFee(grossAmount, _operationalDepositFee());
+        (uint128 fee, uint128 netAmount) = _chargeDepositFee(grossAmount);
         if (fee > 0) {
             ITIP20(token).transfer(admin, fee);
         }
@@ -1416,12 +1360,53 @@ contract ZonePortal is IZonePortal {
     }
 
     /// @inheritdoc IZonePortal
+    function depositSymmetric(
+        address _token,
+        uint128 amount,
+        SymmetricPayload calldata payload,
+        address tempoRefundRecipient
+    )
+        external
+        depositGasFloor
+        whenNotPaused
+        returns (bytes32 newCurrentDepositQueueHash)
+    {
+        _validateDeposit(_token, tempoRefundRecipient);
+        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount);
+
+        SymmetricDeposit memory depositData = SymmetricDeposit({
+            token: _token,
+            sender: msg.sender,
+            amount: netAmount,
+            tempoRefundRecipient: tempoRefundRecipient,
+            payload: payload
+        });
+        newCurrentDepositQueueHash =
+            DepositQueueLib.enqueueSymmetric(currentDepositQueueHash, depositData);
+        uint64 thisDeposit = _recordDeposit(newCurrentDepositQueueHash);
+
+        emit SymmetricDepositMade(
+            newCurrentDepositQueueHash,
+            msg.sender,
+            _token,
+            netAmount,
+            fee,
+            payload.c0,
+            payload.c1,
+            payload.tag,
+            tempoRefundRecipient,
+            thisDeposit
+        );
+    }
+
+    /// @inheritdoc IZonePortal
     /// @dev Needs no pause check: callbacks are relayed only while the portal is unpaused.
     function returnToZone(
         address _token,
         uint128 amount
     )
         external
+        depositGasFloor
         returns (bytes32 newCurrentDepositQueueHash)
     {
         // First, so a call outside a callback reverts the same way whatever its arguments.
@@ -1429,8 +1414,7 @@ contract ZonePortal is IZonePortal {
         _requireAllowedDepositor(msg.sender);
         _validateDepositsActive(_token);
 
-        // The fee comes out of `amount`, so there is no cap to exceed.
-        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount, type(uint128).max);
+        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount);
 
         uint64 fallbackNonce = _callbackFallbackNonce;
         WithdrawalReturnDeposit memory depositData = WithdrawalReturnDeposit({
@@ -1451,17 +1435,8 @@ contract ZonePortal is IZonePortal {
         );
     }
 
-    function _deposit(
-        address _token,
-        uint128 amount,
-        uint256 keyIndex,
-        DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
-    )
-        internal
-        returns (bytes32 newCurrentDepositQueueHash)
-    {
+    /// @dev Checks shared by `deposit` and `depositSymmetric`, in their original order.
+    function _validateDeposit(address _token, address tempoRefundRecipient) internal view {
         if (tempoRefundRecipient == address(0)) revert InvalidBouncebackRecipient();
         // Refunds are claimed by msg.sender, which can never be a TIP-1022 virtual address or a
         // TIP-1094 zone deposit address.
@@ -1481,6 +1456,19 @@ contract ZonePortal is IZonePortal {
         if (!TIP403_REGISTRY.isAuthorizedRecipient(policyId, tempoRefundRecipient)) {
             revert ITIP20.PolicyForbids();
         }
+    }
+
+    function _deposit(
+        address _token,
+        uint128 amount,
+        uint256 keyIndex,
+        DepositPayload calldata encrypted,
+        address tempoRefundRecipient
+    )
+        internal
+        returns (bytes32 newCurrentDepositQueueHash)
+    {
+        _validateDeposit(_token, tempoRefundRecipient);
 
         // Validate ephemeral public key is a valid secp256k1 point
         // Prevents griefing: invalid points make Chaum-Pedersen proofs impossible,
@@ -1511,7 +1499,7 @@ contract ZonePortal is IZonePortal {
             revert EncryptionKeyExpired(keyIndex, key.activationBlock, nextKey.activationBlock);
         }
 
-        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount, maxFee);
+        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount);
 
         // Build the queued deposit.
         Deposit memory depositData = Deposit({
@@ -1618,12 +1606,13 @@ contract ZonePortal is IZonePortal {
             _bounceWithdrawal(withdrawal);
         } else if (
             (isUserWithdrawal
-                    && (_isUnpayableRecipient(withdrawal.to)
-                        || !_canReceivePlainWithdrawal(withdrawal.to))) || !_canPayOut(_token)
+                    && (!_canReceivePlainWithdrawal(withdrawal.to)
+                        || !_isAuthorizedRecipient(_token, withdrawal.to))) || !_canPayOut(_token)
         ) {
-            // No transfer to address(0) or a TIP-20 address can succeed, and a recipient that
-            // fails its role checks would bounce once paid, so such a withdrawal bounces back at
-            // once rather than holding the token queue.
+            // A transfer to a reserved recipient cannot succeed, and a recipient that
+            // fails its role checks, the token's transfer policy or its own receive policy would
+            // bounce once paid, so such a withdrawal bounces back at once rather than holding the
+            // token queue.
             // Every transfer fails while the token is blocked, so the entry fails as it would with
             // no limit: a plain withdrawal bounces back and a deposit bounce-back is parked.
             _payWithdrawal(withdrawal);
@@ -1753,9 +1742,13 @@ contract ZonePortal is IZonePortal {
         address to = entry.to;
         uint64 fallbackNonce = entry.fallbackNonce;
 
-        // A plain withdrawal whose recipient now fails its role checks would bounce once paid, so
-        // its remainder returns to the zone now instead of holding the queue until capacity refills.
-        if (fallbackNonce != 0 && !_canReceivePlainWithdrawal(to)) {
+        // A plain withdrawal to a reserved recipient or one failing role checks, transfer
+        // policy or its own receive policy would bounce once paid, so its remainder returns to
+        // the zone now instead of holding the queue until capacity refills.
+        if (
+            fallbackNonce != 0
+                && !(_canReceivePlainWithdrawal(to) && _isAuthorizedRecipient(token, to))
+        ) {
             _bounceWithdrawal(token, to, entry.senderTag, remaining, fallbackNonce);
             emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
             return (true, available);
@@ -1816,9 +1809,10 @@ contract ZonePortal is IZonePortal {
         emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
     }
 
-    /// @dev True if TIP-20 rejects every transfer to the address: address(0) or a TIP-20 token.
+    /// @dev True if TIP-20 rejects direct transfers to the address.
     function _isUnpayableRecipient(address to) internal pure returns (bool) {
-        return to == address(0) || bytes12(bytes20(to)) == bytes12(0x20c000000000000000000000);
+        return to == address(0) || to == StdPrecompiles.RECEIVE_POLICY_GUARD_ADDRESS
+            || bytes12(bytes20(to)) == bytes12(0x20c000000000000000000000);
     }
 
     /// @dev False while a transfer of token from the portal fails for every recipient: the token
@@ -1850,6 +1844,7 @@ contract ZonePortal is IZonePortal {
                 withdrawal.memo
             );
         }
+        _callbackFallbackNonce = withdrawal.fallbackNonce;
         // Isolate callback effects so failure can be caught without reverting the dequeue.
         try this.deliverWithdrawal(
             withdrawal.token,
@@ -1857,7 +1852,6 @@ contract ZonePortal is IZonePortal {
             withdrawal.amount,
             withdrawal.senderTag,
             withdrawal.senderOrg,
-            withdrawal.fallbackNonce,
             withdrawal.gasLimit,
             withdrawal.callbackData
         ) {
@@ -1889,7 +1883,8 @@ contract ZonePortal is IZonePortal {
     /// @dev Re-checks current roles without reverting, so an in-flight plain withdrawal to a
     ///      revoked account or newly registered gateway bounces without blocking the FIFO.
     function _canReceivePlainWithdrawal(address to) internal view returns (bool) {
-        return (!_isGatewayEnforced || !hasRole(to, Role.CallbackGateway)) && _isAllowed(to);
+        return !_isUnpayableRecipient(to)
+            && (!_isGatewayEnforced || !hasRole(to, Role.CallbackGateway)) && _isAllowed(to);
     }
 
     /// @dev Returns a whole main-queue user withdrawal to its zone fallback recipient.
@@ -1925,7 +1920,6 @@ contract ZonePortal is IZonePortal {
         uint128 amount,
         bytes32 senderTag,
         uint64 senderOrg,
-        uint64 fallbackNonce,
         uint64 gasLimit,
         bytes calldata data
     )
@@ -1944,7 +1938,6 @@ contract ZonePortal is IZonePortal {
         _withdrawalReentrancyStatus = CALLBACK_DEPOSIT_AVAILABLE;
         _callbackSenderOrg = senderOrg;
         _callbackReceiver = target;
-        _callbackFallbackNonce = fallbackNonce;
 
         // We copy whatever the messenger reverts with, so keep its errors small.
         IZoneMessenger(messenger)
@@ -1955,7 +1948,6 @@ contract ZonePortal is IZonePortal {
         _withdrawalReentrancyStatus = WITHDRAWAL_PROCESSING;
         _callbackSenderOrg = 0;
         _callbackReceiver = address(0);
-        _callbackFallbackNonce = 0;
 
         // In closed access, this proves only that some deposit was appended to this portal; it does
         // not bind that deposit to the callback's token, amount, or recipient. Callback data is
@@ -2027,9 +2019,9 @@ contract ZonePortal is IZonePortal {
     }
 
     /// @notice Attempt a TIP-20 transfer without bubbling recipient/policy reverts.
-    /// @dev Returns false if the receive policy blocks direct delivery, or if the token transfer
-    ///      reverts or returns false. Callers decide whether a failed transfer should be ignored,
-    ///      parked for refund, or reverted.
+    /// @dev Returns false if the token's transfer policy or the recipient's receive policy blocks
+    ///      direct delivery, or if the token transfer reverts or returns false. Callers decide
+    ///      whether a failed transfer should be ignored, parked for refund, or reverted.
     /// @param token The TIP-20 token to transfer.
     /// @param to The recipient address.
     /// @param amount The token amount to transfer.
@@ -2062,22 +2054,7 @@ contract ZonePortal is IZonePortal {
         internal
         returns (bool success)
     {
-        address effectiveRecipient;
-        try StdPrecompiles.ADDRESS_REGISTRY.resolveRecipient(to) returns (address resolved) {
-            effectiveRecipient = resolved;
-        } catch {
-            return false;
-        }
-
-        try TIP403_REGISTRY.validateReceivePolicy(
-            token, address(this), effectiveRecipient
-        ) returns (
-            bool authorized, ITIP403Registry.BlockedReason
-        ) {
-            if (!authorized) return false;
-        } catch {
-            return false;
-        }
+        if (!_isAuthorizedRecipient(token, to)) return false;
 
         if (memo != bytes32(0)) {
             try ITIP20(token).transferWithMemo(to, amount, memo) {
@@ -2089,6 +2066,43 @@ contract ZonePortal is IZonePortal {
 
         try ITIP20(token).transfer(to, amount) returns (bool ok) {
             return ok;
+        } catch {
+            return false;
+        }
+    }
+
+    /// @dev True if the token's transfer policy authorizes `to` as a recipient and `to`'s receive
+    ///      policy accepts the token from the portal, resolving a virtual address to its master
+    ///      first. A lookup that reverts counts as unauthorized.
+    function _isAuthorizedRecipient(address token, address to) internal view returns (bool) {
+        address effectiveRecipient;
+        try StdPrecompiles.ADDRESS_REGISTRY.resolveRecipient(to) returns (address resolved) {
+            effectiveRecipient = resolved;
+        } catch {
+            return false;
+        }
+
+        uint64 policyId;
+        try ITIP20(token).transferPolicyId() returns (uint64 id) {
+            policyId = id;
+        } catch {
+            return false;
+        }
+
+        try TIP403_REGISTRY.isAuthorizedRecipient(policyId, effectiveRecipient) returns (
+            bool authorized
+        ) {
+            if (!authorized) return false;
+        } catch {
+            return false;
+        }
+
+        try TIP403_REGISTRY.validateReceivePolicy(
+            token, address(this), effectiveRecipient
+        ) returns (
+            bool authorized, ITIP403Registry.BlockedReason
+        ) {
+            return authorized;
         } catch {
             return false;
         }
@@ -2262,15 +2276,10 @@ contract ZonePortal is IZonePortal {
         );
     }
 
-    /// @dev Advances settlement, may lower this block's tier, then prunes.
+    /// @dev Advances settlement, then prunes.
     /// TODO: weigh entries as TIP-1171 specifies once an entry type weighs more than 1 unit.
     function _settleDeposits(uint64 settled) internal {
-        _snapshotCongestionTier();
         lastProcessedDepositNumber = settled;
-
-        // Appends only raise the tier, so every deposit later in the block can pay the lower one.
-        uint64 tier = _unsettledCongestionTier();
-        if (tier < depositPriceTier) depositPriceTier = tier;
         _pruneDepositBuckets();
     }
 

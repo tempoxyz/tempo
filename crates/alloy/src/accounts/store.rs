@@ -2571,6 +2571,16 @@ fn writable_signature(
                 },
             }
         }
+        PrimitiveSignature::SlhDsa128s(_) => {
+            return Err(TempoAccountsError::InvalidAuthorization(
+                "SLH-DSA authorization signatures have no writable format",
+            ));
+        }
+        PrimitiveSignature::MlDsa65(_) => {
+            return Err(TempoAccountsError::InvalidAuthorization(
+                "ML-DSA-65 authorization signatures have no writable format",
+            ));
+        }
     })
 }
 

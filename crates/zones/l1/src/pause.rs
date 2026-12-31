@@ -88,6 +88,7 @@ pub async fn watch_portal_pause(
 mod tests {
     use super::*;
     use alloy_primitives::Bytes;
+    use alloy_provider::ProviderBuilder;
     use alloy_sol_types::SolCall as _;
     use alloy_transport::mock::Asserter;
     use tempo_alloy::rpc::TempoHeaderResponse;

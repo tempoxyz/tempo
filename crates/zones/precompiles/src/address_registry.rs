@@ -6,7 +6,7 @@
 //! `creator_of`.
 
 use alloy_primitives::{Address, B256, FixedBytes};
-use alloy_sol_types::SolEvent;
+use alloy_sol_types::{SolCall, SolEvent};
 use evm2::precompiles::PrecompileResult;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::{
@@ -22,11 +22,26 @@ use tempo_primitives::TempoAddressExt;
 
 use crate::{
     ZoneResult,
+    execution::CallRules,
     storage::{L1State, L1StorageReader},
 };
 
 /// Exclusive upper bound of the 4-byte master ID space; also the exhausted counter value.
 pub const MASTER_ID_SPACE: u64 = 1 << 32;
+
+// Covers up to four new slots (recipient, creator, request, and the initial counter) at
+// 250,000 gas each, plus cold access, hashing, and the registration event.
+const REGISTER_MASTER_FIXED_GAS: u64 = 1_015_000;
+
+/// Fixed-price execution rules for the Zone registry.
+pub(crate) struct ZoneAddressRegistryRules;
+
+impl CallRules for ZoneAddressRegistryRules {
+    fn fixed_gas(&self, selector: Option<[u8; 4]>) -> Option<u64> {
+        (selector == Some(IZoneAddressRegistry::registerMasterCall::SELECTOR))
+            .then_some(REGISTER_MASTER_FIXED_GAS)
+    }
+}
 
 /// Zone-side TIP-1094 registry. Deployed at the T15 boundary.
 #[contract(addr = ZONE_ADDRESS_REGISTRY_ADDRESS)]
@@ -165,8 +180,14 @@ fn request_hash(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_utils::{
+        MockL1Reader, PrecompileStatus, call_precompile, test_context_with_hardfork,
+        test_precompiles,
+    };
+    use evm2::precompiles::PrecompileHalt;
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_precompiles::storage::{StorageCtx, hashmap::HashMapStorageProvider};
+    use test_case::test_case;
 
     fn with_registry<R>(f: impl FnOnce(&mut ZoneAddressRegistry) -> R) -> R {
         let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
@@ -199,6 +220,58 @@ pub(crate) mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test_case(Address::ZERO)]
+    #[test_case(Address::repeat_byte(0xc0))]
+    fn register_master_charges_the_same_for_allocation_and_retry(
+        creator: Address,
+    ) -> eyre::Result<()> {
+        let mut ctx = test_context_with_hardfork(TempoHardfork::T15);
+        let mut precompiles =
+            test_precompiles(&ctx, L1State::new(MockL1Reader::default(), Address::ZERO));
+        let calldata = IZoneAddressRegistry::registerMasterCall {
+            recipient: Address::repeat_byte(0xb0),
+            creator,
+            salt: B256::repeat_byte(1),
+        }
+        .abi_encode();
+        let fixed_gas = REGISTER_MASTER_FIXED_GAS
+            + tempo_precompiles::input_cost(TempoHardfork::T15, calldata.len())?;
+        let mut call = |gas| {
+            call_precompile(
+                &mut ctx,
+                &mut precompiles,
+                Address::repeat_byte(0xca),
+                &calldata,
+                gas,
+                false,
+                ZONE_ADDRESS_REGISTRY_ADDRESS,
+                ZONE_ADDRESS_REGISTRY_ADDRESS,
+            )
+        };
+
+        // Check admission both before the first allocation and after the tuple exists.
+        assert_eq!(
+            call(fixed_gas - 1)?.status,
+            PrecompileStatus::Halt(PrecompileHalt::OutOfGas)
+        );
+        let allocation = call(fixed_gas)?;
+        assert_eq!(
+            call(fixed_gas - 1)?.status,
+            PrecompileStatus::Halt(PrecompileHalt::OutOfGas)
+        );
+        let retry = call(fixed_gas)?;
+        assert_eq!(retry, allocation);
+        assert_eq!(allocation.status, PrecompileStatus::Success);
+        assert_eq!(allocation.gas_used, fixed_gas);
+        assert_eq!(allocation.state_gas_used, 0);
+        assert_eq!(allocation.gas_refunded, 0);
+        assert_eq!(
+            IZoneAddressRegistry::registerMasterCall::abi_decode_returns(&allocation.bytes)?,
+            FixedBytes::<4>::ZERO
+        );
+        Ok(())
     }
 
     #[test]

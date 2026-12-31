@@ -15,6 +15,11 @@ use std::{iter, str::FromStr};
 /// its key grant. A configurable account acting as an access key or signing a grant is checked
 /// by its own address as well as its owners. Keychain-signed Tempo authorizations are skipped by
 /// execution from T0, so only their delegate is checked.
+///
+/// The validator also checks the fee token resolved at admission, whether the transaction names
+/// it or it comes from the fee payer's stored preference, an inferred token or the fallback list.
+/// This runs once at admission, so a transaction admitted with one fallback token may still pay
+/// with another fallback token at execution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddressFilter {
     addresses: AddressSet,

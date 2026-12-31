@@ -6,19 +6,21 @@ use alloy_consensus::{
     EthereumTxEnvelope, SignableTransaction, TxEip4844, error::ValueError, transaction::Recovered,
 };
 use alloy_network::{NetworkTransactionBuilder, TxSigner};
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, Signature, TxKind, U256};
 use reth_primitives_traits::SealedHeader;
 use reth_rpc_convert::{
     FromConsensusHeader, SignTxRequestError, SignableTxRequest, TryIntoSimTx, TryIntoTxEnv,
 };
 use reth_rpc_eth_types::EthApiError;
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_evm::{RecoveredTxEnvelope, TempoEvmEnv, TempoTxEnv};
 use tempo_primitives::{
     SignatureType, TempoHeader, TempoSignature, TempoTxEnvelope, TempoTxType,
     transaction::{
         ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature,
-        MAX_CONFIGURABLE_ACCOUNT_SIGNATURES, MAX_WEBAUTHN_SIGNATURE_LENGTH, PrimitiveSignature,
+        MAX_CONFIGURABLE_ACCOUNT_SIGNATURES, MAX_WEBAUTHN_SIGNATURE_LENGTH, MlDsa65Signature,
+        PrimitiveSignature, SlhDsa128sSignature,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -52,7 +54,8 @@ impl TryIntoSimTx<TempoTxEnvelope> for TempoTransactionRequest {
     fn try_into_sim_tx(mut self) -> Result<TempoTxEnvelope, ValueError<Self>> {
         match self.output_tx_type() {
             TempoTxType::AA => {
-                let signature = match self.simulated_block_signature() {
+                // The conversion does not know which hardfork the simulated block runs at.
+                let signature = match self.simulated_block_signature(None) {
                     Ok(Some(signature)) => signature,
                     Ok(None) if self.key_type == Some(SignatureType::ConfigurableAccount) => {
                         return Err(ValueError::new(
@@ -121,7 +124,7 @@ impl TryIntoTxEnv<Recovered<TempoTxEnv>, TempoEvmEnv> for TempoTransactionReques
         let key_type = self.key_type.unwrap_or(SignatureType::Secp256k1);
         let key_data = self.key_data.clone();
         let key_id = self.key_id;
-        let signature = match self.simulated_block_signature()? {
+        let signature = match self.simulated_block_signature(Some(evm_env.spec))? {
             Some(signature) => signature,
             None => create_mock_tempo_sig(
                 &key_type,
@@ -164,7 +167,12 @@ impl TempoTransactionRequest {
     /// `None` when the request has no `configurableAccountSimulation`. Stateful configurable
     /// account checks run when the call executes at its position, so only the stateless ones are
     /// done here.
-    fn simulated_block_signature(&mut self) -> Result<Option<TempoSignature>, EthApiError> {
+    ///
+    /// `hardfork` is the one the call executes at, or `None` when it is not known.
+    fn simulated_block_signature(
+        &mut self,
+        hardfork: Option<TempoHardfork>,
+    ) -> Result<Option<TempoSignature>, EthApiError> {
         let invalid = |message: &str| EthApiError::InvalidParams(message.into());
         // `eth_simulateV1` defaults a missing `from` to the zero address before conversion.
         let from = self.inner.from.filter(|from| !from.is_zero());
@@ -176,7 +184,7 @@ impl TempoTransactionRequest {
             let grant = grant
                 .authorization()
                 .clone()
-                .into_signed(spec.mock_signature(spec.signer.unwrap_or(parent))?);
+                .into_signed(spec.mock_signature(spec.signer.unwrap_or(parent), hardfork)?);
             self.set_key_authorization(grant);
         } else if let Some(grant) = &self.key_authorization
             && let Some(signature) = grant.signature().as_configurable_account()
@@ -198,7 +206,7 @@ impl TempoTransactionRequest {
                 "configurable account simulation signer does not match the role account",
             ));
         }
-        let signature = spec.mock_signature(account)?;
+        let signature = spec.mock_signature(account, hardfork)?;
         Ok(Some(if self.key_id.is_some() {
             TempoSignature::Keychain(KeychainSignature::new(parent, signature))
         } else {
@@ -210,14 +218,20 @@ impl TempoTransactionRequest {
 impl ConfigurableAccountSimulationSpec {
     /// Builds dummy owner approvals for `account` after checking the claimed quorum, which
     /// simulation does not recover.
+    ///
+    /// An approval without a key type is modeled as the most expensive type active at `hardfork`.
+    /// Execution rejects an inactive type, so an unknown hardfork gets `WebAuthn`.
     fn mock_signature(
         &self,
         account: Address,
+        hardfork: Option<TempoHardfork>,
     ) -> Result<ConfigurableAccountSignature, EthApiError> {
         let quorum_error =
             |error: ConfigurableAccountQuorumError| EthApiError::InvalidParams(error.to_string());
         let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold)
             .map_err(quorum_error)?;
+        let slh_dsa_active =
+            hardfork.is_some_and(|hardfork| SignatureType::SlhDsa128s.is_active_at(hardfork));
         let mut signatures = Vec::with_capacity(
             self.approvals
                 .len()
@@ -232,6 +246,11 @@ impl ConfigurableAccountSimulationSpec {
                 .record_owner(approval.owner, owner_weight)
                 .map_err(quorum_error)?;
             signatures.push(match approval.key_type {
+                None if slh_dsa_active => create_mock_primitive_signature(
+                    PrimitiveSignatureType::SlhDsa128,
+                    None,
+                    MAX_OWNER_WEBAUTHN_DATA_LEN,
+                ),
                 None => mock_webauthn_signature(MAX_OWNER_WEBAUTHN_DATA_LEN),
                 Some(key_type) => create_mock_primitive_signature(
                     key_type,
@@ -248,8 +267,8 @@ impl ConfigurableAccountSimulationSpec {
 
 /// Creates a mock AA signature for gas estimation based on key type hints.
 ///
-/// Returns `None` for a configurable-account key type: a primitive placeholder cannot stand in for
-/// its configuration witness.
+/// Returns `None` for a configurable-account key type, whose configuration witness a primitive
+/// placeholder cannot stand in for.
 fn create_mock_tempo_sig(
     key_type: &SignatureType,
     key_data: Option<&Bytes>,
@@ -259,6 +278,8 @@ fn create_mock_tempo_sig(
 ) -> Option<TempoSignature> {
     let key_type = match key_type {
         SignatureType::ConfigurableAccount => return None,
+        SignatureType::SlhDsa128s => PrimitiveSignatureType::SlhDsa128,
+        SignatureType::MlDsa65 => PrimitiveSignatureType::MlDsa65,
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
@@ -309,6 +330,18 @@ fn create_mock_primitive_signature(
                 DEFAULT_WEBAUTHN_SIZE
             };
             mock_webauthn_signature(size.min(max_webauthn_data_len))
+        }
+        PrimitiveSignatureType::SlhDsa128 => {
+            PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
+                public_key: B256::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
+        }
+        PrimitiveSignatureType::MlDsa65 => {
+            PrimitiveSignature::MlDsa65(Box::new(MlDsa65Signature {
+                public_key: FixedBytes::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
         }
     }
 }

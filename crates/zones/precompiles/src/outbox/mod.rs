@@ -65,6 +65,19 @@ impl ZoneOutbox {
         Ok(())
     }
 
+    fn ensure_pending_withdrawals_caller<P: L1StorageReader>(
+        &self,
+        l1: &L1State<P>,
+        caller: Address,
+    ) -> ZoneResult<()> {
+        if !caller.is_zero()
+            && (self.storage.spec().is_t15() || !l1.has_portal_role(caller, Role::Sequencer)?)
+        {
+            return Err(ZoneOutboxError::only_sequencer().into());
+        }
+        Ok(())
+    }
+
     fn validate_withdrawal_policy<P: L1StorageReader>(
         &self,
         l1: &L1State<P>,
@@ -177,9 +190,9 @@ impl ZoneOutbox {
         {
             return Err(ZoneOutboxError::invalid_fallback_recipient().into());
         }
-        // +T15: A callback's receiver can return funds to the fallback recipient (TIP-1167), so it
+        // +T16: A callback's receiver can return funds to the fallback recipient (TIP-1167), so it
         // must be the withdrawing account.
-        if self.storage.spec().is_t15()
+        if self.storage.spec().is_t16()
             && call.gasLimit != 0
             && call.zoneFallbackRecipient != caller
         {
@@ -231,8 +244,12 @@ impl ZoneOutbox {
         };
         self.enforce_withdrawal_block_cap()?;
 
-        // If necessary, validate reveal
-        if !call.revealTo.is_empty() && decode_compressed_public_key(&call.revealTo).is_none() {
+        // +T15 (TIP-1202): `revealTo` must be empty. Its ECIES reveal is not post-quantum, and the
+        // ciphertext stays on Tempo for good.
+        if !call.revealTo.is_empty()
+            && (self.storage.spec().is_t15()
+                || decode_compressed_public_key(&call.revealTo).is_none())
+        {
             return Err(ZoneOutboxError::invalid_reveal_to().into());
         }
 
@@ -427,7 +444,7 @@ impl ZoneOutbox {
         l1: &L1State<P>,
         caller: Address,
     ) -> ZoneResult<U256> {
-        self.ensure_sequencer(l1, caller)?;
+        self.ensure_pending_withdrawals_caller(l1, caller)?;
         self.pending_withdrawals
             .len()
             .map(U256::from)
@@ -439,7 +456,7 @@ impl ZoneOutbox {
         l1: &L1State<P>,
         caller: Address,
     ) -> ZoneResult<Vec<IZoneOutbox::PendingWithdrawal>> {
-        self.ensure_sequencer(l1, caller)?;
+        self.ensure_pending_withdrawals_caller(l1, caller)?;
         let len = self.pending_withdrawals.len()?;
         let mut pending = Vec::with_capacity(len);
         for index in 0..len {

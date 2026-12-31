@@ -26,12 +26,41 @@ use crate::{
     error::{AuthError, AuthenticateError},
     handlers::{self, ZoneRpcApi},
     metrics::{RedactedRpcAuthMetrics, RedactedRpcCallMetrics},
-    types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse},
+    types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, Method},
     ws::handle_ws_upgrade,
 };
 
 /// Maximum number of requests in a single JSON-RPC batch.
 pub(crate) const MAX_BATCH_SIZE: usize = 100;
+
+/// Methods served to requests without an `X-Authorization-Token`. Their handlers must not read
+/// the caller from the [`AuthContext`].
+pub(crate) const UNAUTHENTICATED_METHODS: &[Method] = &[Method::ZoneIssueDepositCodes];
+
+/// Whether `body` is a single request or a batch made only of [`UNAUTHENTICATED_METHODS`].
+fn is_unauthenticated_request(body: &str) -> bool {
+    let allowed = |request: &JsonRpcRequest| {
+        Method::from_name(&request.method)
+            .is_some_and(|method| UNAUTHENTICATED_METHODS.contains(&method))
+    };
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<JsonRpcRequest>>(trimmed).is_ok_and(|requests| {
+            !requests.is_empty() && requests.len() <= MAX_BATCH_SIZE && requests.iter().all(allowed)
+        })
+    } else {
+        serde_json::from_str::<JsonRpcRequest>(trimmed).is_ok_and(|request| allowed(&request))
+    }
+}
+
+/// The context unauthenticated requests are dispatched with. It names no caller.
+fn unauthenticated_context() -> AuthContext {
+    AuthContext {
+        caller: alloy_primitives::Address::ZERO,
+        expires_at: 0,
+        signer: AuthSigner::Root,
+    }
+}
 
 /// Shared state for the redacted RPC server.
 #[derive(Clone)]
@@ -265,21 +294,27 @@ async fn handle_rpc(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    let body_str = match std::str::from_utf8(&body) {
+        Ok(s) => s,
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, "invalid UTF-8").into_response();
+        }
+    };
+
     let auth = match authenticate(&headers, &state.config, state.api.as_ref()).await {
         Ok(auth) => auth,
+        // TIP-1196: a few methods are served to callers without a token.
+        Err(AuthenticateError::Invalid(AuthError::Missing))
+            if is_unauthenticated_request(body_str) =>
+        {
+            unauthenticated_context()
+        }
         Err(e) => {
             if e.is_invalid() {
                 state.auth_metrics.auth_failures_total.increment(1);
             }
             e.log("http");
             return (e.status_code(), "").into_response();
-        }
-    };
-
-    let body_str = match std::str::from_utf8(&body) {
-        Ok(s) => s,
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, "invalid UTF-8").into_response();
         }
     };
 
@@ -463,6 +498,21 @@ mod tests {
         build_token_with_signature, now_secs, sign_configurable_account_signature,
         sign_keychain_signature, sign_p256_signature,
     };
+
+    #[test]
+    fn only_unauthenticated_methods_skip_authentication() {
+        use super::is_unauthenticated_request as allowed;
+        let issue = r#"{"jsonrpc":"2.0","id":1,"method":"zone_issueDepositCodes","params":[]}"#;
+        let balance = r#"{"jsonrpc":"2.0","id":2,"method":"eth_getBalance","params":[]}"#;
+        assert!(allowed(issue));
+        assert!(allowed(&format!("[{issue},{issue}]")));
+        assert!(!allowed(balance));
+        assert!(!allowed(&format!("[{issue},{balance}]")));
+        assert!(!allowed("[]"));
+        assert!(!allowed("not json"));
+        let oversized = vec![issue; super::MAX_BATCH_SIZE + 1].join(",");
+        assert!(!allowed(&format!("[{oversized}]")));
+    }
 
     const ZONE_ID: u32 = 7;
     const CHAIN_ID: u64 = 99;
@@ -816,6 +866,61 @@ mod tests {
             .await
             .expect("the same key authenticates with a V2 token");
         assert_eq!(auth.caller, root_account);
+    }
+
+    /// Zone tokens accept SLH-DSA and ML-DSA-65 (TIP-1190, TIP-1193): a post-quantum root
+    /// authenticates as its derived address, and a post-quantum access key registered on the zone
+    /// authenticates as its root account when it signs the Keychain V2 digest.
+    #[tokio::test]
+    async fn post_quantum_tokens_authenticate() {
+        use tempo_primitives::{SignatureType, crypto::post_quantum_test_utils};
+
+        let root = Address::repeat_byte(0x55);
+        let now = now_secs();
+        let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
+        for signature_type in [SignatureType::SlhDsa128s, SignatureType::MlDsa65] {
+            let key_id = post_quantum_test_utils::address(signature_type, 7);
+            let sign = |digest: B256| post_quantum_test_utils::sign(signature_type, 7, &digest);
+            let api = TestApi::with_key_info(
+                root,
+                key_id,
+                KeyInfo {
+                    signatureType: signature_type.into(),
+                    keyId: key_id,
+                    expiry: u64::MAX,
+                    enforceLimits: false,
+                    isRevoked: false,
+                },
+            );
+            let keychain =
+                |digest| TempoSignature::Keychain(KeychainSignature::new(root, sign(digest)));
+
+            let token =
+                build_token_with_signature(TempoSignature::Primitive(sign(digest)), &fields);
+            let auth = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect("a post-quantum root token authenticates");
+            assert_eq!(auth.caller, key_id);
+
+            let token = build_token_with_signature(
+                keychain(KeychainSignature::signing_hash(digest, root)),
+                &fields,
+            );
+            let auth = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect("a post-quantum access key token authenticates");
+            assert_eq!(auth.caller, root);
+
+            // An access key that signs the raw digest instead of the V2 signing hash still fails.
+            let token = build_token_with_signature(keychain(digest), &fields);
+            let err = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect_err("a keychain token over the wrong digest must be rejected");
+            assert!(matches!(
+                err,
+                AuthenticateError::Invalid(AuthError::InvalidSignature)
+            ));
+        }
     }
 
     #[tokio::test]

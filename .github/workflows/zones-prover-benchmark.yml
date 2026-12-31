@@ -22,7 +22,7 @@ on:
         type: boolean
         default: true
       tempo-hardfork:
-        description: Tempo L1 hardfork for both phases; empty uses t14 for cold-accounts, else t13.
+        description: Tempo L1 hardfork for both phases; empty uses t15.
         type: string
         required: false
       region:
@@ -180,8 +180,9 @@ jobs:
       BENCH_RUN_KIND: ${{ inputs.run-type || 'manual' }}
       BENCH_PROVER: ${{ (inputs.prover == false || inputs.prover == 'false') && 'false' || 'true' }}
       BENCH_REGION: ${{ inputs.region || 'us-east-1' }}
-      # cold-accounts only makes commitment reads from T14.
-      BENCH_TEMPO_HARDFORK: ${{ inputs['tempo-hardfork'] || (inputs.preset == 'cold-accounts' && 't14') || 't13' }}
+      # The L1 snapshot installs the current ZonePortal runtime, which is T15's. Sequencers encode
+      # processWithdrawals for the active L1 fork's portal, so an earlier fork reverts every batch.
+      BENCH_TEMPO_HARDFORK: ${{ inputs['tempo-hardfork'] || 't15' }}
       BENCH_PRESET: ${{ inputs.preset || 'full-journey' }}
       BENCH_ACCOUNTS: ${{ inputs.accounts || '20' }}
       BENCH_COUNT: ${{ inputs.count }}
@@ -196,7 +197,7 @@ jobs:
       BENCH_WORK_DIR: ${{ github.workspace }}/zones-prover-${{ github.run_id }}-${{ github.run_attempt }}/results
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
       - name: Check out benchmark scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -256,7 +257,7 @@ jobs:
             await updateStatus({github, context, status: 'Running Zones benchmark on AWS...'});
       - name: Mint benchmark repository read token
         id: benchmark-token
-        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/github-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           scope: tempoxyz/tempo-multi-region-benchmark
           policy: bench-e2e-multi-region
@@ -281,7 +282,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: tempoxyz/tempo-multi-region-benchmark
-          ref: 2f9e304e21cbce241a117560b3677b7511aeb3cd # tempo-multi-region-benchmark main (#501)
+          ref: dbc2fe7b073b20f52fab5359fb65979c4dd22aee # tempo-multi-region-benchmark #524 (re-pin to main after merge)
           path: benchmark
           token: ${{ steps.benchmark-token.outputs.token }}
           persist-credentials: false
@@ -321,7 +322,7 @@ jobs:
           ref: main
           path: earn
           persist-credentials: false
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           toolchain: stable
       - name: Restore Earn's solar compiler
@@ -337,25 +338,25 @@ jobs:
         run: |
           root="$(bash .github/scripts/prepare-earn-checkout.sh earn)"
           echo "BENCH_EARN_ROOT=$root" >> "$GITHUB_ENV"
-      - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/actions/setup-mold@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           version: v0.15.0
-      - uses: tempoxyz/gh-actions/actions/setup-foundry@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/actions/setup-foundry@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           version: nightly-fc14f674bd853bc817c308a5202faa5be8df05e7
-      - uses: tempoxyz/gh-actions/actions/setup-terraform@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/actions/setup-terraform@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           version: 1.14.7
-      - uses: tempoxyz/gh-actions/vendor/depot/setup-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/depot/setup-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
       - name: Configure AWS benchmark role
-        uses: tempoxyz/gh-actions/vendor/aws-actions/configure-aws-credentials@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/vendor/aws-actions/configure-aws-credentials@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           role-to-assume: arn:aws:iam::934822761402:role/benchmark-runner
           aws-region: ${{ env.BENCH_REGION }}
           role-duration-seconds: 21600
       - name: Configure S3 transfers
-        run: bash benchmark/scripts/configure_aws_s3_transfer.sh
+        run: bash benchmark/scripts/zones_prover/configure_aws_s3_transfer.sh
       - name: Run matched benchmark phases
         id: bench
         env:

@@ -39,7 +39,7 @@ jobs:
 
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Validate inputs
         id: release
@@ -106,7 +106,7 @@ jobs:
           fi
           echo "pr_base=${pr_base}" >> "$GITHUB_OUTPUT"
 
-          # Every Zones crate shares one version, read from the tempo-zone binary.
+          # Explicit Zones versions must match the tempo-zone binary.
           current_version="$(
             sed -n -E '/^\[package\]$/,/^\[/ s/^version = "([^"]+)"$/\1/p' \
               bin/tempo-zone/Cargo.toml
@@ -116,6 +116,10 @@ jobs:
             exit 1
           fi
           for manifest in bin/tempo-zone/Cargo.toml crates/zones/*/Cargo.toml; do
+            # Workspace-versioned crates follow Tempo, not the Zones release.
+            if sed -n '/^\[package\]$/,/^\[/p' "$manifest" | grep -Eq '^version\.workspace[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$'; then
+              continue
+            fi
             manifest_version="$(
               sed -n -E '/^\[package\]$/,/^\[/ s/^version = "([^"]+)"$/\1/p' "$manifest"
             )"
@@ -194,7 +198,7 @@ jobs:
           echo "existing_commit=${existing_commit}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
-        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Update Zones versions
         shell: bash
@@ -341,7 +345,7 @@ jobs:
 
       - name: Fetch GitHub token via STS
         id: app-token
-        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/github-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           policy: release-pr
 
@@ -390,10 +394,11 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      id-token: write
 
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Dispatch Zones Docker Build (Fuzz)
         shell: bash

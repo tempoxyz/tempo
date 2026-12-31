@@ -152,6 +152,11 @@ on:
       actor:
         type: string
         required: false
+      slack-actor:
+        description: GitHub identity used only for the Slack recipient lookup.
+        type: string
+        required: false
+        default: ""
       mode:
         type: string
         required: false
@@ -367,6 +372,7 @@ jobs:
     env:
       BENCH_PR: ${{ inputs.pr }}
       BENCH_ACTOR: ${{ inputs.actor || github.actor }}
+      BENCH_SLACK_ACTOR: ${{ inputs.slack-actor }}
       BENCH_MODE: ${{ inputs.mode || 'e2e' }}
       BENCH_PRESET: ${{ inputs.preset }}
       BENCH_DURATION: ${{ inputs.duration }}
@@ -419,7 +425,7 @@ jobs:
     steps:
       - name: Secure runner
         id: secure-runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
 
       - name: Reset workspace directory
         run: |
@@ -466,17 +472,17 @@ jobs:
 
       - name: Fetch GitHub token via STS
         id: github-sts
-        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/github-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           policy: bench-e2e
 
-      - name: Fetch ValScope token via STS
-        id: valscope-sts
+      - name: Fetch ValScope Docker Hub token via STS
+        id: valscope-docker-sts
         if: env.BENCH_VALSCOPE == 'true'
-        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/docker-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
-          scope: tempoxyz/valscope
-          policy: tempo-bench-e2e
+          policy: bench-e2e
+          ttl: 15m
 
       - name: Resolve checkout ref
         id: checkout-ref
@@ -485,19 +491,14 @@ jobs:
           INPUT_GITHUB_REF: ${{ github.ref }}
         with:
           script: |
-            // workflow_dispatch: always use the branch ref directly
-            if (context.eventName === 'workflow_dispatch') {
-              core.setOutput('ref', process.env.INPUT_GITHUB_REF);
-              return;
-            }
-            // issue_comment: use pinned SHA from ack job
+            // PR callers supply a pinned candidate; standalone dispatch uses its branch.
             if (!process.env.BENCH_PR) {
               core.setOutput('ref', process.env.INPUT_GITHUB_REF);
               return;
             }
             const sha = process.env.BENCH_PR_HEAD_SHA;
-            if (!sha) {
-              core.setFailed('BENCH_PR_HEAD_SHA is not set — ack job must pin the PR head SHA');
+            if (!/^[0-9a-f]{40}$/.test(sha || '')) {
+              core.setFailed('PR benchmarks require a full candidate SHA');
               return;
             }
             core.info(`PR #${process.env.BENCH_PR}, using pinned head SHA ${sha}`);
@@ -509,15 +510,175 @@ jobs:
           fetch-depth: 0
           ref: ${{ steps.checkout-ref.outputs.ref }}
 
-      - name: Checkout ValScope report builder
+      - name: Download ValScope report builder image
         if: env.BENCH_VALSCOPE == 'true'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          repository: tempoxyz/valscope
-          ref: main
-          path: valscope
-          persist-credentials: false
-          token: ${{ steps.valscope-sts.outputs.token }}
+        shell: bash
+        env:
+          DOCKER_TOKEN: ${{ steps.valscope-docker-sts.outputs.token }}
+          IMAGE_REPO: tempoxyz/valscope-bench-report
+          IMAGE_TAG: latest
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "$DOCKER_TOKEN" ]]; then
+            echo "::error::Docker STS did not issue a Docker Hub token for $IMAGE_REPO"
+            exit 1
+          fi
+
+          rm -rf valscope
+          mkdir -p valscope
+
+          if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/valscope-docker.XXXXXX")"
+            export DOCKER_CONFIG
+            cid=""
+            cleanup() {
+              if [[ -n "$cid" ]]; then
+                docker rm -f "$cid" >/dev/null 2>&1 || true
+              fi
+              rm -rf -- "$DOCKER_CONFIG"
+            }
+            trap cleanup EXIT
+            printf '%s' "$DOCKER_TOKEN" | docker login --username tempoxyz --password-stdin
+            unset DOCKER_TOKEN
+            image_ref="docker.io/${IMAGE_REPO}:${IMAGE_TAG}"
+            docker pull --platform linux/amd64 "$image_ref"
+            cid="$(docker create --platform linux/amd64 "$image_ref")"
+            docker cp "$cid:/app/valscope-bench-report" valscope/valscope-bench-report
+            docker cp "$cid:/app/web-dist" valscope/web-dist
+          else
+            work_dir="$(mktemp -d "$RUNNER_TEMP/valscope-oci.XXXXXX")"
+            trap 'rm -rf -- "$work_dir"' EXIT
+            registry_token="$(
+              printf 'user = "tempoxyz:%s"\n' "$DOCKER_TOKEN" | \
+                curl --proto '=https' --tlsv1.2 -fsSL --max-time 30 --retry 3 --config - \
+                  "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${IMAGE_REPO}:pull" | \
+                jq -er '.token // .access_token'
+            )"
+            unset DOCKER_TOKEN
+            echo "::add-mask::$registry_token"
+
+            accept_header="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+            printf 'header = "Authorization: Bearer %s"\n' "$registry_token" > "$work_dir/auth.cfg"
+            chmod 600 "$work_dir/auth.cfg"
+
+            curl --proto '=https' --tlsv1.2 -fsSL --max-time 30 --retry 3 \
+              --config "$work_dir/auth.cfg" \
+              -H "Accept: $accept_header" \
+              "https://registry-1.docker.io/v2/${IMAGE_REPO}/manifests/${IMAGE_TAG}" \
+              -o "$work_dir/manifest.json"
+
+            if jq -e '.manifests | type == "array"' "$work_dir/manifest.json" >/dev/null; then
+              manifest_digest="$(jq -er '
+                .manifests
+                | map(select(
+                    (.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest"
+                    and .platform.os == "linux"
+                    and .platform.architecture == "amd64"
+                  ))
+                | first
+                | .digest
+                | select(test("^sha256:[a-f0-9]{64}$"))
+              ' "$work_dir/manifest.json")"
+              curl --proto '=https' --tlsv1.2 -fsSL --max-time 30 --retry 3 \
+                --config "$work_dir/auth.cfg" \
+                -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+                "https://registry-1.docker.io/v2/${IMAGE_REPO}/manifests/${manifest_digest}" \
+                -o "$work_dir/manifest.json"
+            fi
+
+            mkdir -p "$work_dir/extract"
+            while IFS= read -r layer_digest; do
+              [[ "$layer_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+                echo "::error::Invalid layer digest: $layer_digest"
+                exit 1
+              }
+              blob="$work_dir/layer.blob"
+              curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 --retry 3 \
+                --config "$work_dir/auth.cfg" \
+                "https://registry-1.docker.io/v2/${IMAGE_REPO}/blobs/${layer_digest}" \
+                -o "$blob"
+              printf '%s  %s\n' "${layer_digest#sha256:}" "$blob" | sha256sum --check >/dev/null
+
+              tar -tf "$blob" > "$work_dir/layer.list"
+
+              opaque_dirs=()
+              whiteout_paths=()
+              members=()
+              while IFS= read -r entry; do
+                [[ -n "$entry" ]] || continue
+                norm="$entry"
+                while [[ "$norm" == ./* ]]; do
+                  norm="${norm#./}"
+                done
+                norm="${norm%/}"
+
+                if [[ "$norm" == ".wh..wh..opq" || "$norm" == ".wh.app" || "$norm" == "app/.wh..wh..opq" || "$norm" == "app/.wh.valscope-bench-report" || "$norm" == "app/.wh.web-dist" || "$norm" == "app/valscope-bench-report" || "$norm" == "app/web-dist" || "$norm" == app/web-dist/* ]]; then
+                  if [[ "$entry" == /* || "$entry" =~ (^|/)\.\.(/|$) ]]; then
+                    echo "::error::Refusing unsafe tar entry: $entry"
+                    exit 1
+                  fi
+                  base="${norm##*/}"
+                  dir=""
+                  if [[ "$norm" == */* ]]; then
+                    dir="${norm%/*}"
+                  fi
+                  if [[ "$base" == ".wh..wh..opq" ]]; then
+                    opaque_dirs+=("$dir")
+                  elif [[ "$base" == .wh..wh.* ]]; then
+                    continue
+                  elif [[ "$base" == .wh.* ]]; then
+                    target_name="${base#.wh.}"
+                    if [[ -z "$target_name" || "$target_name" == "." || "$target_name" == ".." ]]; then
+                      echo "::error::Refusing unsafe whiteout entry: $entry"
+                      exit 1
+                    fi
+                    whiteout_paths+=("${dir:+${dir}/}${target_name}")
+                  else
+                    members+=("$entry")
+                  fi
+                fi
+              done < "$work_dir/layer.list"
+
+              if (( ${#opaque_dirs[@]} > 0 )); then
+                for opaque_dir in "${opaque_dirs[@]}"; do
+                  target_dir="$work_dir/extract${opaque_dir:+/${opaque_dir}}"
+                  if [[ -d "$target_dir" ]]; then
+                    find "$target_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+                  fi
+                done
+              fi
+              if (( ${#whiteout_paths[@]} > 0 )); then
+                for wh_path in "${whiteout_paths[@]}"; do
+                  rm -rf -- "$work_dir/extract/$wh_path"
+                done
+              fi
+              if (( ${#members[@]} > 0 )); then
+                for member in "${members[@]}"; do
+                  member_norm="$member"
+                  while [[ "$member_norm" == ./* ]]; do
+                    member_norm="${member_norm#./}"
+                  done
+                  member_norm="${member_norm%/}"
+                  dst="$work_dir/extract/$member_norm"
+                  if [[ -L "$dst" || ( -e "$dst" && ! -d "$dst" ) ]]; then
+                    rm -f -- "$dst"
+                  fi
+                done
+                tar --no-recursion -xf "$blob" -C "$work_dir/extract" -- "${members[@]}"
+              fi
+              rm -f "$blob" "$work_dir/layer.list"
+            done < <(jq -er '.layers[].digest' "$work_dir/manifest.json")
+
+            cp -a "$work_dir/extract/app/valscope-bench-report" valscope/valscope-bench-report
+            cp -a "$work_dir/extract/app/web-dist" valscope/web-dist
+          fi
+
+          chmod 0755 valscope/valscope-bench-report
+          if [[ ! -x "valscope/valscope-bench-report" || ! -f "valscope/web-dist/index.html" ]]; then
+            echo "::error::ValScope static report builder artifacts missing from image"
+            exit 1
+          fi
 
       - name: Render txgen spec
         run: |
@@ -619,10 +780,10 @@ jobs:
               body: buildBody('Resolving refs...'),
             });
 
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           toolchain: 1.100.0
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         continue-on-error: true
 
       # `--jit` needs a binary built with the `jit` feature; build both sides with it so that
@@ -812,8 +973,8 @@ jobs:
             }
             core.exportVariable('BENCH_PR', pr);
 
-      - name: Create dispatch PR comment
-        if: github.event_name == 'workflow_dispatch'
+      - name: Create benchmark PR comment
+        if: github.event_name == 'workflow_dispatch' || (env.BENCH_PR && env.BENCH_PR_HEAD_SHA && !env.BENCH_COMMENT_ID)
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           INPUT_BASELINE_NAME: ${{ steps.refs.outputs.baseline-name }}
@@ -968,11 +1129,10 @@ jobs:
           [ -n "$BENCH_RUN_TYPE" ] && cmd+=(--run-type "$BENCH_RUN_TYPE")
           [ -n "$BENCH_CLICKHOUSE_RUN" ] && cmd+=(--clickhouse-run "$BENCH_CLICKHOUSE_RUN")
           if [ "$BENCH_VALSCOPE" = "true" ]; then
-            if [ ! -f "valscope/apps/api/Cargo.toml" ]; then
+            if [ ! -x "valscope/valscope-bench-report" ] || [ ! -f "valscope/web-dist/index.html" ]; then
               echo "::error::ValScope static report builder not found"
               exit 1
             fi
-            cmd+=(--valscope-static-report --valscope-dir "valscope")
           fi
 
           quote_arg() {
@@ -1060,6 +1220,27 @@ jobs:
           echo "path=$RESULTS_DIR" >> "$GITHUB_OUTPUT"
           echo "Results directory: $RESULTS_DIR"
 
+      - name: Generate ValScope static reports
+        if: success() && env.BENCH_VALSCOPE == 'true' && steps.results-dir.outputs.path != ''
+        shell: bash
+        env:
+          BENCH_RESULTS_DIR: ${{ steps.results-dir.outputs.path }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VICTORIAMETRICS_URL:-}" ] || [ -z "${VICTORIALOGS_URL:-}" ]; then
+            echo "::error::VICTORIAMETRICS_URL and VICTORIALOGS_URL are required to generate ValScope static reports"
+            exit 1
+          fi
+          out_dir="$BENCH_RESULTS_DIR/valscope-static"
+          if ! ./valscope/valscope-bench-report \
+            --results-dir "$BENCH_RESULTS_DIR" \
+            --out-dir "$out_dir" \
+            --web-dist "valscope/web-dist" \
+            --benchmark-id "$BENCHMARK_ID"; then
+            rm -rf "$out_dir"
+            exit 1
+          fi
+
       - name: Publish ValScope static reports
         id: publish-valscope-static
         if: success() && env.BENCH_VALSCOPE == 'true' && steps.results-dir.outputs.path != '' && hashFiles('bench-results/*/valscope-static/index.html') != ''
@@ -1088,7 +1269,7 @@ jobs:
         id: github-sts-reporting
         if: always() && steps.github-sts.outcome == 'success'
         timeout-minutes: 2
-        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        uses: tempoxyz/gh-actions/actions/github-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           policy: bench-e2e
 

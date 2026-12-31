@@ -12,6 +12,17 @@ abstract contract PortalRuntimeTest is Test {
         vm.etch(ZONE_PORTAL_IMPL_ADDRESS, vm.getDeployedCode("ZonePortal.sol:ZonePortal"));
     }
 
+    /// @dev Mocks the burn call, so deposits skip the deposit gas floor. For tests that measure
+    ///      the portal's own work, or append more deposits than the test gas limit covers.
+    function _skipDepositGasFloor() internal {
+        vm.mockCall(ZONE_PORTAL_IMPL_ADDRESS, abi.encodeCall(ZonePortal.burnForwardedGas, ()), "");
+    }
+
+    /// @dev The burn call the deposit gas floor makes, for `vm.expectCall`.
+    function _burnCall() internal pure returns (bytes memory) {
+        return abi.encodeCall(ZonePortal.burnForwardedGas, ());
+    }
+
     function _portalProxyRuntime() internal pure returns (bytes memory) {
         return abi.encodePacked(
             hex"363d3d373d3d3d363d73", ZONE_PORTAL_IMPL_ADDRESS, hex"5af43d82803e903d91602b57fd5bf3"

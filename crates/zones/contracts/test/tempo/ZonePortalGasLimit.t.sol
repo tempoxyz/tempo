@@ -25,6 +25,10 @@ contract MockPortalToken {
         return true;
     }
 
+    function transferPolicyId() external pure returns (uint64) {
+        return 1;
+    }
+
     function mint(address to, uint256 amount) external {
         balanceOf[to] += amount;
     }

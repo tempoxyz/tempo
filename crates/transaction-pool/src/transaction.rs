@@ -241,7 +241,7 @@ impl TempoPooledTransaction {
     pub fn keychain_subject(&self) -> Option<KeychainSubject> {
         let aa_tx = self.inner().as_aa()?;
         let keychain_sig = aa_tx.signature().as_keychain()?;
-        let key_id = keychain_sig.key_id(&aa_tx.signature_hash()).ok()?;
+        let key_id = aa_tx.access_key_id()?.ok()?;
         let fee_token = self.effective_fee_token();
         Some(KeychainSubject {
             account: keychain_sig.user_address,
@@ -697,6 +697,11 @@ pub enum TempoPoolTransactionError {
     )]
     ExceedsNonPaymentLimit,
 
+    /// Thrown by the payload builder after the transaction is already in the pool, when adding it
+    /// would take the block past its SLH-DSA signature verification limit (TIP-1190).
+    #[error("Transaction exceeds the block's SLH-DSA verification limit")]
+    ExceedsBlockSlhDsaLimit,
+
     /// Canonical updates kept changing the pool while the transaction validated.
     ///
     /// Thrown during pool admission when a canonical update landed during every validation
@@ -921,6 +926,7 @@ impl PoolTransactionError for TempoPoolTransactionError {
                 TempoInvalidTransaction::is_bad_transaction,
             ),
             Self::ExceedsNonPaymentLimit
+            | Self::ExceedsBlockSlhDsaLimit
             | Self::StateChangedDuringValidation
             | Self::InvalidValidBefore(_)
             | Self::InvalidValidAfter(_)
@@ -1683,6 +1689,7 @@ mod tests {
     }
 
     #[test_case(TempoPoolTransactionError::ExceedsNonPaymentLimit => false)]
+    #[test_case(TempoPoolTransactionError::ExceedsBlockSlhDsaLimit => false)]
     #[test_case(TempoPoolTransactionError::InvalidValidBefore(InvalidValidBefore { valid_before: 100, min_allowed: 200 }) => false)]
     #[test_case(TempoPoolTransactionError::InvalidValidAfter(InvalidValidAfter { valid_after: 200, max_allowed: 100 }) => false)]
     #[test_case(TempoPoolTransactionError::Keychain("test error") => false)]

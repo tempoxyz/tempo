@@ -42,7 +42,6 @@ reth-tasks.workspace = true
 reth-transaction-pool.workspace = true
 
 # alloy
-alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
@@ -60,6 +59,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+alloy-consensus.workspace = true
 alloy-provider.workspace = true
 alloy-rpc-types-eth = { workspace = true, features = ["account-ext"] }
 tempo-alloy.workspace = true

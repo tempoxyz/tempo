@@ -36,8 +36,8 @@ use tempo_primitives::{
     transaction::{Call, KeyAuthorization, TempoSignature, TempoTransaction},
 };
 use test_case::test_case;
-use zone_chainspec::ZoneChainSpec;
-use zone_node::{genesis::genesis_template, rpc::auth::build_token_fields};
+use zone_chainspec::{ZoneChainSpec, genesis_template};
+use zone_node::rpc::auth::build_token_fields;
 use zone_spf::{SpfConfig, prove_zone_batch};
 
 use crate::{

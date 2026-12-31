@@ -1,0 +1,361 @@
+//! TIP-1196 symmetric encrypted deposits.
+//!
+//! A deposit code hides `salt (12) || recipient (20) || memo (32)` as two 32-byte AES-256-CBC
+//! ciphertext words `c0 || c1` (zero IV, no padding) under the sequencer's key `K_v`, and commits to
+//! the recipient and memo with
+//!
+//! ```text
+//! blind = keccak256("tempo.zone.deposit.blind.v1" || B_v || c0 || c1)
+//! tag   = keccak256("tempo.zone.deposit.v1" || uint64(zoneChainId) || blind || recipient || memo)
+//! ```
+//!
+//! The inbox only recomputes `tag` from the sequencer's opening. Issuing and opening codes run in
+//! the sequencer's key service.
+
+use alloc::vec::Vec;
+
+use aes::{
+    Aes256,
+    cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray},
+};
+use alloy_primitives::{Address, B256, FixedBytes, Keccak256, keccak256};
+use alloy_sol_types::SolValue;
+use tempo_contracts::zones::{SymmetricOpening, SymmetricPayload};
+
+/// Domain separator prefixed to every TIP-1196 commitment preimage.
+pub const TAG_DOMAIN: &[u8; 21] = b"tempo.zone.deposit.v1";
+
+/// Domain separator prefixed to every TIP-1196 blind preimage.
+pub const BLIND_DOMAIN: &[u8; 27] = b"tempo.zone.deposit.blind.v1";
+
+/// Length of the random plaintext salt.
+pub const SALT_LEN: usize = 12;
+
+const BLOCK_LEN: usize = 16;
+const PLAINTEXT_LEN: usize = 64;
+
+/// One version of the sequencer's TIP-1196 deposit keys.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SymmetricDepositKey {
+    /// Sequencer-local key version, reported in openings and issued codes.
+    pub version: u32,
+    /// AES-256 key `K_v`.
+    pub aes_key: [u8; 32],
+    /// Blinding key `B_v`.
+    pub blind_key: [u8; 32],
+}
+
+impl Drop for SymmetricDepositKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.aes_key);
+        zeroize::Zeroize::zeroize(&mut self.blind_key);
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for SymmetricDepositKey {}
+
+impl core::fmt::Debug for SymmetricDepositKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SymmetricDepositKey")
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A freshly issued deposit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssuedDepositCode {
+    /// First ciphertext word.
+    pub c0: B256,
+    /// Second ciphertext word.
+    pub c1: B256,
+    /// Commitment to the recipient and memo.
+    pub tag: B256,
+    /// Blind for the commitment; lets the holder check `tag` and must not be published.
+    pub blind: B256,
+}
+
+/// Packs the commitment preimage for `tag`.
+///
+/// `zone_chain_id` is the zone's own chain ID (`block.chainid` on the zone).
+pub fn tag_preimage(zone_chain_id: u64, blind: B256, recipient: Address, memo: B256) -> Vec<u8> {
+    (
+        FixedBytes(*TAG_DOMAIN),
+        zone_chain_id,
+        blind,
+        recipient,
+        memo,
+    )
+        .abi_encode_packed()
+}
+
+/// Computes the TIP-1196 commitment `tag` for the zone with chain ID `zone_chain_id`.
+pub fn tag(zone_chain_id: u64, blind: B256, recipient: Address, memo: B256) -> B256 {
+    keccak256(tag_preimage(zone_chain_id, blind, recipient, memo))
+}
+
+/// Computes `blind = keccak256("tempo.zone.deposit.blind.v1" || B_v || c0 || c1)`.
+pub fn blind(blind_key: &[u8; 32], c0: B256, c1: B256) -> B256 {
+    let mut hasher = Keccak256::new();
+    hasher.update(BLIND_DOMAIN);
+    hasher.update(blind_key);
+    hasher.update(c0);
+    hasher.update(c1);
+    hasher.finalize()
+}
+
+/// Derives the plaintext salt `keccak256(r || callerEntropy)[0:12]`.
+pub fn salt(random: &[u8; 32], caller_entropy: B256) -> [u8; SALT_LEN] {
+    let mut input = [0u8; 64];
+    input[..32].copy_from_slice(random);
+    input[32..].copy_from_slice(caller_entropy.as_slice());
+    let mut salt = [0u8; SALT_LEN];
+    salt.copy_from_slice(&keccak256(input)[..SALT_LEN]);
+    salt
+}
+
+/// Issues a deposit code for `recipient` and `memo` under `key`.
+///
+/// `random` must be 32 fresh random bytes drawn inside the key service.
+pub fn issue(
+    key: &SymmetricDepositKey,
+    zone_chain_id: u64,
+    recipient: Address,
+    memo: B256,
+    random: &[u8; 32],
+    caller_entropy: B256,
+) -> IssuedDepositCode {
+    let mut plaintext = [0u8; PLAINTEXT_LEN];
+    plaintext[..SALT_LEN].copy_from_slice(&salt(random, caller_entropy));
+    plaintext[SALT_LEN..32].copy_from_slice(recipient.as_slice());
+    plaintext[32..].copy_from_slice(memo.as_slice());
+
+    let ciphertext = cbc_encrypt(&key.aes_key, plaintext);
+    let c0 = B256::from_slice(&ciphertext[..32]);
+    let c1 = B256::from_slice(&ciphertext[32..]);
+    let blind = blind(&key.blind_key, c0, c1);
+    IssuedDepositCode {
+        c0,
+        c1,
+        tag: tag(zone_chain_id, blind, recipient, memo),
+        blind,
+    }
+}
+
+/// Opens `payload` with the first key in `keys` (newest first) whose recomputed `tag` matches, or
+/// returns an unopened (all-zero) opening when none does.
+pub fn open<'a>(
+    keys: impl IntoIterator<Item = &'a SymmetricDepositKey>,
+    zone_chain_id: u64,
+    payload: &SymmetricPayload,
+) -> SymmetricOpening {
+    let ciphertext = join(payload.c0, payload.c1);
+    keys.into_iter()
+        .find_map(|key| {
+            let plaintext = cbc_decrypt(&key.aes_key, ciphertext);
+            let recipient = Address::from_slice(&plaintext[SALT_LEN..32]);
+            let memo = B256::from_slice(&plaintext[32..]);
+            let blind = blind(&key.blind_key, payload.c0, payload.c1);
+            (tag(zone_chain_id, blind, recipient, memo) == payload.tag).then_some(
+                SymmetricOpening {
+                    opened: true,
+                    keyVersion: key.version,
+                    blind,
+                    recipient,
+                    memo,
+                },
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn join(c0: B256, c1: B256) -> [u8; PLAINTEXT_LEN] {
+    let mut out = [0u8; PLAINTEXT_LEN];
+    out[..32].copy_from_slice(c0.as_slice());
+    out[32..].copy_from_slice(c1.as_slice());
+    out
+}
+
+fn cbc_encrypt(key: &[u8; 32], mut data: [u8; PLAINTEXT_LEN]) -> [u8; PLAINTEXT_LEN] {
+    let cipher = Aes256::new(GenericArray::from_slice(key));
+    let mut previous = [0u8; BLOCK_LEN];
+    for chunk in data.as_chunks_mut::<BLOCK_LEN>().0 {
+        for (byte, prev) in chunk.iter_mut().zip(previous) {
+            *byte ^= prev;
+        }
+        cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+        previous = *chunk;
+    }
+    data
+}
+
+fn cbc_decrypt(key: &[u8; 32], mut data: [u8; PLAINTEXT_LEN]) -> [u8; PLAINTEXT_LEN] {
+    let cipher = Aes256::new(GenericArray::from_slice(key));
+    let mut previous = [0u8; BLOCK_LEN];
+    for chunk in data.as_chunks_mut::<BLOCK_LEN>().0 {
+        let current = *chunk;
+        cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
+        for (byte, prev) in chunk.iter_mut().zip(previous) {
+            *byte ^= prev;
+        }
+        previous = current;
+    }
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{address, b256, hex};
+    use test_case::test_case;
+
+    use super::*;
+
+    const CHAIN_ID: u64 = 42_170_007;
+
+    fn key(version: u32, seed: u8) -> SymmetricDepositKey {
+        SymmetricDepositKey {
+            version,
+            aes_key: [seed; 32],
+            blind_key: [seed.wrapping_add(1); 32],
+        }
+    }
+
+    fn payload(code: IssuedDepositCode) -> SymmetricPayload {
+        SymmetricPayload {
+            c0: code.c0,
+            c1: code.c1,
+            tag: code.tag,
+        }
+    }
+
+    /// NIST SP 800-38A F.2.5 (CBC-AES256), with the IV folded into the first plaintext block so
+    /// the zero-IV construction reproduces it.
+    #[test]
+    fn cbc_matches_nist_vector() {
+        let key = hex!("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4");
+        let iv = hex!("000102030405060708090a0b0c0d0e0f");
+        let plaintext = hex!(
+            "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+            "30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+        );
+        let mut folded = plaintext;
+        for (byte, iv) in folded[..BLOCK_LEN].iter_mut().zip(iv) {
+            *byte ^= iv;
+        }
+        let ciphertext = cbc_encrypt(&key, folded);
+        assert_eq!(
+            ciphertext,
+            hex!(
+                "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d"
+                "39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b"
+            )
+        );
+        assert_eq!(cbc_decrypt(&key, ciphertext), folded);
+    }
+
+    #[test]
+    fn tag_preimage_layout() {
+        let blind = B256::repeat_byte(0xbb);
+        let recipient = address!("0x1111111111111111111111111111111111111111");
+        let memo = B256::repeat_byte(0xcc);
+        let preimage = tag_preimage(CHAIN_ID, blind, recipient, memo);
+        assert_eq!(&preimage[..21], TAG_DOMAIN);
+        assert_eq!(&preimage[21..29], &CHAIN_ID.to_be_bytes());
+        assert_eq!(&preimage[29..61], blind.as_slice());
+        assert_eq!(&preimage[61..81], recipient.as_slice());
+        assert_eq!(&preimage[81..], memo.as_slice());
+    }
+
+    /// Fixed conformance vector, cross-checked against pycryptodome: keys `K = 0x42..`,
+    /// `B = 0x43..`, `r = 0x09..`, zero entropy, zone chain ID 42170007.
+    #[test]
+    fn conformance_vector() {
+        let recipient = address!("0x2222222222222222222222222222222222222222");
+        let memo = b256!("0x00000000000000000000000000000000000000000000000000000000deadbeef");
+        let code = issue(
+            &key(3, 0x42),
+            CHAIN_ID,
+            recipient,
+            memo,
+            &[9; 32],
+            B256::ZERO,
+        );
+        assert_eq!(
+            code,
+            IssuedDepositCode {
+                c0: b256!("0xfb8b66762790f56a41958386ced24d38016784409383b6201e9c3ce0eda9c435"),
+                c1: b256!("0xce051561b27e690c807a2f70e5add6071b08ca3994209e513567e3bfbca03beb"),
+                tag: b256!("0xd8c6e3286d770fa27f259ea4a6226d38b42780b27d82d6f64c584d7f10eec5d1"),
+                blind: b256!("0x9f49c6dbd22964ce326a85508e10996401baaf2da393a43f18d355205f83bd3f"),
+            }
+        );
+    }
+
+    #[test_case(B256::ZERO ; "zero memo")]
+    #[test_case(B256::repeat_byte(0xee) ; "nonzero memo")]
+    fn issue_then_open_round_trips(memo: B256) {
+        let key = key(3, 0x42);
+        let recipient = address!("0x2222222222222222222222222222222222222222");
+        let code = issue(&key, CHAIN_ID, recipient, memo, &[9; 32], B256::ZERO);
+        assert_eq!(code.tag, tag(CHAIN_ID, code.blind, recipient, memo));
+        assert_eq!(
+            open(&[key], CHAIN_ID, &payload(code)),
+            SymmetricOpening {
+                opened: true,
+                keyVersion: 3,
+                blind: code.blind,
+                recipient,
+                memo,
+            }
+        );
+    }
+
+    #[test]
+    fn open_tries_every_held_version() {
+        let old = key(1, 0x01);
+        let new = key(2, 0x02);
+        let recipient = address!("0x3333333333333333333333333333333333333333");
+        let code = issue(&old, CHAIN_ID, recipient, B256::ZERO, &[1; 32], B256::ZERO);
+        let opening = open(&[new, old], CHAIN_ID, &payload(code));
+        assert!(opening.opened);
+        assert_eq!(opening.keyVersion, 1);
+    }
+
+    #[test_case(CHAIN_ID + 1 ; "another zone")]
+    #[test_case(4217 ; "the parent chain")]
+    fn open_rejects_other_chains(chain_id: u64) {
+        let key = key(1, 0x05);
+        let recipient = address!("0x4444444444444444444444444444444444444444");
+        let code = issue(&key, CHAIN_ID, recipient, B256::ZERO, &[2; 32], B256::ZERO);
+        assert_eq!(
+            open(&[key], chain_id, &payload(code)),
+            SymmetricOpening::default()
+        );
+    }
+
+    #[test]
+    fn open_without_matching_key_is_unopened() {
+        let recipient = address!("0x5555555555555555555555555555555555555555");
+        let code = issue(
+            &key(1, 0x06),
+            CHAIN_ID,
+            recipient,
+            B256::ZERO,
+            &[3; 32],
+            B256::ZERO,
+        );
+        assert_eq!(
+            open(&[key(2, 0x07)], CHAIN_ID, &payload(code)),
+            SymmetricOpening::default()
+        );
+    }
+
+    #[test]
+    fn caller_entropy_changes_salt() {
+        let random = [4; 32];
+        assert_ne!(
+            salt(&random, B256::ZERO),
+            salt(&random, B256::repeat_byte(1))
+        );
+    }
+}

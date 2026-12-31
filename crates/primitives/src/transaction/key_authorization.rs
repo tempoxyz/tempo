@@ -176,9 +176,10 @@ impl From<SelectorRule> for AbiSelectorRule {
 ///
 /// RLP encoding: `[chain_id, key_type, key_id, expiry?, limits?, allowed_calls?, witness?, is_admin?, account?]`
 /// - Non-optional fields come first, followed by optional (trailing) fields
-/// - `expiry`: `None` (omitted or 0x80) = key never expires, `Some(timestamp)` = expires at timestamp
-/// - `limits`: `None` (omitted or 0x80) = unlimited spending, `Some([])` = no spending, `Some([...])` = specific limits
-/// - `allowed_calls`: `None` (canonically omitted, explicit 0x80 accepted) = unrestricted,
+/// - A `None` field is omitted when no later field is present, otherwise encoded as 0x80
+/// - `expiry`: `None` = key never expires, `Some(timestamp)` = expires at timestamp
+/// - `limits`: `None` = unlimited spending, `Some([])` = no spending, `Some([...])` = specific limits
+/// - `allowed_calls`: `None` = unrestricted,
 ///   `Some([])` = scoped with no allowed calls, `Some([...])` = scoped calls
 /// - `witness`: `None` (canonically omitted) = no TIP-1053 witness,
 ///   `Some(bytes32)` = arbitrary signed witness checked against the account's burned set.
@@ -199,7 +200,7 @@ pub struct KeyAuthorization {
     pub key_id: Address,
 
     /// Unix timestamp when key expires.
-    /// - `None` (RLP 0x80) = key never expires (stored as u64::MAX in precompile)
+    /// - `None` = key never expires (stored as u64::MAX in precompile)
     /// - `Some(timestamp)` = key expires at this timestamp
     ///
     /// This uses `Option<NonZeroU64>` so `Some(0)` is unrepresentable and cannot silently
@@ -208,13 +209,13 @@ pub struct KeyAuthorization {
     pub expiry: Option<NonZeroU64>,
 
     /// TIP20 spending limits for this key.
-    /// - `None` (RLP 0x80) = unlimited spending (no limits enforced)
+    /// - `None` = unlimited spending (no limits enforced)
     /// - `Some([])` = no spending allowed (enforce_limits=true but no tokens allowed)
     /// - `Some([TokenLimit{...}])` = specific limits enforced
     pub limits: Option<Vec<TokenLimit>>,
 
     /// Optional call scopes for this key.
-    /// - `None` (canonically omitted, explicit 0x80 accepted) = unrestricted calls
+    /// - `None` = unrestricted calls
     /// - `Some([])` = scoped mode with no allowed calls
     /// - `Some([CallScope{...}])` = explicit target/selector scope list
     pub allowed_calls: Option<Vec<CallScope>>,
@@ -1120,24 +1121,25 @@ mod tests {
     }
 
     #[test]
-    fn test_token_limit_decode_accepts_explicit_zero_period_field() {
+    fn test_token_limit_decode_rejects_explicit_zero_period_field() {
         let token = Address::random();
         let limit = U256::from(42);
 
         let mut encoded = Vec::new();
         alloy_rlp::Header {
             list: true,
-            payload_length: token.length() + limit.length(),
+            payload_length: token.length() + limit.length() + 1,
         }
         .encode(&mut encoded);
         token.encode(&mut encoded);
         limit.encode(&mut encoded);
+        encoded.push(alloy_rlp::EMPTY_STRING_CODE);
 
-        let decoded: TokenLimit =
-            <TokenLimit as Decodable>::decode(&mut encoded.as_slice()).expect("decode token limit");
-        assert_eq!(decoded.token, token);
-        assert_eq!(decoded.limit, limit);
-        assert_eq!(decoded.period, 0);
+        let err = <TokenLimit as Decodable>::decode(&mut encoded.as_slice()).unwrap_err();
+        assert_eq!(
+            err,
+            alloy_rlp::Error::Custom("non-zero integer cannot be zero")
+        );
     }
 
     #[test]
@@ -1390,11 +1392,15 @@ mod tests {
         let chain_id = 1u64;
         let key_type = SignatureType::Secp256k1;
         let key_id = Address::random();
+        let witness = B256::repeat_byte(0x11);
 
         let mut payload = Vec::new();
         chain_id.encode(&mut payload);
         key_type.encode(&mut payload);
         key_id.encode(&mut payload);
+        // expiry, limits and allowed_calls as 0x80 placeholders before the witness.
+        payload.extend_from_slice(&[alloy_rlp::EMPTY_STRING_CODE; 3]);
+        witness.encode(&mut payload);
 
         let mut encoded = Vec::new();
         alloy_rlp::Header {
@@ -1412,9 +1418,8 @@ mod tests {
         assert_eq!(decoded.expiry, None);
         assert_eq!(decoded.limits, None);
         assert_eq!(decoded.allowed_calls, None);
-
-        let reencoded = alloy_rlp::encode(&decoded);
-        assert_eq!(reencoded.len(), encoded.len());
+        assert_eq!(decoded.witness, Some(witness));
+        assert_eq!(alloy_rlp::encode(&decoded), encoded);
     }
 
     #[test]
