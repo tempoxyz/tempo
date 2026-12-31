@@ -15,7 +15,6 @@ mod eager_init;
 mod engine;
 pub mod error;
 pub mod evm;
-pub mod expiring_nonces;
 mod fee_manager;
 mod handler;
 mod instructions;
@@ -93,6 +92,9 @@ use tempo_chainspec::{
 use tempo_precompiles::{error::Result as TempoResult, storage::StorageActions};
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
 
+#[cfg(feature = "engine")]
+use rayon as _;
+
 /// Fully resolved Tempo execution environment.
 pub type TempoEvmEnv = EthEvmEnv<TempoEvmTypes>;
 
@@ -150,12 +152,6 @@ impl TempoEvmConfig {
         &self.chain_spec
     }
 
-    /// Returns the expiring nonce set snapshots that block execution and payload assembly
-    /// maintain. The node seeds and repairs them from the canonical chain.
-    pub const fn expiring_nonce_sets(&self) -> &expiring_nonces::ExpiringNonceSets {
-        &self.block_assembler.expiring_nonce_sets
-    }
-
     fn evm_ext(&self) -> TempoEvmExt {
         let mut ext = self.evm_factory.evm_ext(TempoEvmExt::default());
         ext.zone_verifier_pcrs = self.chain_spec.zone_verifier_pcrs.clone();
@@ -182,11 +178,9 @@ impl TempoEvmConfig {
     fn resolved_env(
         &self,
         tempo_spec: tempo_chainspec::hardfork::TempoHardfork,
-        mut block: BlockEnv<TempoEvmTypes>,
+        block: BlockEnv<TempoEvmTypes>,
         blob_params: Option<BlobParams>,
     ) -> TempoEvmEnv {
-        block.ext.t16_activation_timestamp =
-            expiring_nonces::t16_activation_timestamp(self.chain_spec.as_ref());
         let config = tempo_execution_config(tempo_spec, self.chain_spec.chain().id());
         let mut version = *config.version();
         version.tx_gas_limit_cap = tempo_spec.tx_gas_limit_cap().unwrap_or(u64::MAX);
@@ -240,12 +234,7 @@ impl BlockExecutorFactory for TempoEvmConfig {
     where
         Self: 'a,
     {
-        TempoBlockExecutor::new(
-            evm,
-            ctx,
-            self.chain_spec(),
-            self.expiring_nonce_sets().clone(),
-        )
+        TempoBlockExecutor::new(evm, ctx, self.chain_spec())
     }
 
     fn evm_factory(&self) -> &Self::EvmFactory {
@@ -336,7 +325,6 @@ impl ConfigureEvm for TempoEvmConfig {
                     .epoch_length()
                     .unwrap_or(NonZeroU64::MIN),
                 proposer_public_key: header.consensus_context.map(|ctx| ctx.proposer),
-                ..Default::default()
             },
             _non_exhaustive: (),
         };
@@ -380,7 +368,6 @@ impl ConfigureEvm for TempoEvmConfig {
                     .epoch_length()
                     .unwrap_or(NonZeroU64::MIN),
                 proposer_public_key: attributes.consensus_context.map(|ctx| ctx.proposer),
-                ..Default::default()
             },
             _non_exhaustive: (),
         };
@@ -412,8 +399,6 @@ impl ConfigureEvm for TempoEvmConfig {
             general_gas_limit: block.header().general_gas_limit,
             shared_gas_limit: block.header().shared_gas_limit,
             consensus_context: block.header().consensus_context,
-            block_hash: Some(block.hash()),
-            expiring_nonce_root: block.header().expiring_nonce_root,
         })
     }
 
@@ -438,8 +423,6 @@ impl ConfigureEvm for TempoEvmConfig {
             general_gas_limit: attributes.general_gas_limit,
             shared_gas_limit: attributes.shared_gas_limit,
             consensus_context: attributes.consensus_context,
-            block_hash: None,
-            expiring_nonce_root: None,
         })
     }
 }

@@ -3,7 +3,7 @@ use super::*;
 mod regressions;
 use crate::{
     FeeTokenResolver, ProtocolFeeContext, ProtocolFeeManager, ResolvedFeeToken, TempoBlockEnv,
-    TempoEvmConfig, TempoEvmExt, TempoEvmTx, TempoFeeManager, TempoStateAccess, tempo_tx_registry,
+    TempoEvmExt, TempoEvmTx, TempoFeeManager, TempoStateAccess, tempo_tx_registry,
 };
 use alloy_consensus::{SignableTransaction, transaction::Recovered};
 use alloy_primitives::{B256, Bytes, Signature};
@@ -17,15 +17,13 @@ use evm2::{
     interpreter::gas::WARM_STORAGE_READ_COST,
 };
 use proptest::prelude::*;
-use reth_evm::ConfigureEvm;
-use tempo_chainspec::TempoChainSpec;
 use tempo_contracts::precompiles::{AccountKeychainError, IFeeManager};
 use tempo_precompiles::{
     NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
     test_util::{FeeAmmSetup, KeychainSetup, TIP20Setup},
 };
 use tempo_primitives::{
-    AASigned, TempoHeader, TempoSignature, TempoTransaction,
+    AASigned, TempoSignature, TempoTransaction,
     subblock::TEMPO_SUBBLOCK_NONCE_KEY_PREFIX,
     transaction::{
         Call, CallScope, KeyAuthorization, KeychainSignature, SelectorRule, SignatureType,
@@ -1661,46 +1659,6 @@ fn test_2d_nonce_gas_in_intrinsic_gas(spec: TempoHardfork) {
     }
 }
 
-#[test_case(TempoHardfork::T15, 99, 34_000)]
-#[test_case(TempoHardfork::T16, 100, 23_100)]
-#[test_case(TempoHardfork::T16, 399, 23_100)]
-#[test_case(TempoHardfork::T16, 400, 21_000)]
-fn test_expiring_nonce_intrinsic_gas_by_fork(spec: TempoHardfork, timestamp: u64, expected: u64) {
-    let mut chain_spec = TempoChainSpec::moderato();
-    chain_spec.inner.hardforks.insert(
-        TempoHardfork::T16,
-        reth_chainspec::ForkCondition::Timestamp(100),
-    );
-    let config = TempoEvmConfig::new(Arc::new(chain_spec));
-    let env = config
-        .evm_env(&TempoHeader {
-            inner: alloy_consensus::Header {
-                timestamp,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .unwrap();
-    let mut evm = test_evm(spec);
-    evm.set_block(env.block);
-
-    let tx = aa_env(
-        TempoTransaction {
-            nonce_key: TEMPO_EXPIRING_NONCE_KEY,
-            calls: vec![Call::new(Address::ZERO, Bytes::new())],
-            ..Default::default()
-        },
-        secp256k1_signature(),
-    );
-    let aa = tx.as_aa().unwrap();
-    let (regular, state, _) = intrinsic_gas(&evm, aa).unwrap();
-    let (nonce_gas, nonce_state_gas) = nonce_intrinsic_gas(&evm, aa);
-    assert_eq!(
-        (regular + nonce_gas, state + nonce_state_gas),
-        (expected, 0)
-    );
-}
-
 /// Test that T1 hardfork correctly charges 250k gas for nonce == 0.
 ///
 /// This test validates [TIP-1000]'s requirement:
@@ -2249,7 +2207,7 @@ proptest! {
         valid_before in arb_opt_timestamp(),
         block_timestamp in any::<u64>(),
     ) {
-        let result = validate_time_window(valid_after, valid_before, block_timestamp, None);
+        let result = validate_time_window(valid_after, valid_before, block_timestamp);
 
         let after_ok = valid_after.is_none_or(|after| block_timestamp >= after);
         let before_ok = valid_before.is_none_or(|before| block_timestamp < before);
@@ -2263,7 +2221,7 @@ proptest! {
     /// Property: validate_time_window with None constraints always succeeds
     #[test]
     fn proptest_validate_time_window_none_always_valid(block_timestamp in any::<u64>()) {
-        prop_assert!(validate_time_window(None, None, block_timestamp, None).is_ok());
+        prop_assert!(validate_time_window(None, None, block_timestamp).is_ok());
     }
 
     /// Property: validate_time_window with valid_after=0 is equivalent to None
@@ -2277,8 +2235,8 @@ proptest! {
         valid_before in arb_opt_timestamp(),
         block_timestamp in any::<u64>(),
     ) {
-        let with_zero = validate_time_window(Some(0), valid_before, block_timestamp, None);
-        let with_none = validate_time_window(None, valid_before, block_timestamp, None);
+        let with_zero = validate_time_window(Some(0), valid_before, block_timestamp);
+        let with_none = validate_time_window(None, valid_before, block_timestamp);
         prop_assert_eq!(with_zero.is_ok(), with_none.is_ok());
     }
 
@@ -2289,7 +2247,7 @@ proptest! {
         offset in 0u64..1000u64,
     ) {
         let valid_before = valid_after.saturating_sub(offset);
-        let result = validate_time_window(Some(valid_after), Some(valid_before), valid_after, None);
+        let result = validate_time_window(Some(valid_after), Some(valid_before), valid_after);
         prop_assert!(result.is_err(), "Empty window should reject all timestamps");
     }
 

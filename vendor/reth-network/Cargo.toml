@@ -1,0 +1,67 @@
+[package]
+name = "reth-network"
+version = "2.12.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+homepage = "https://paradigmxyz.github.io/reth"
+repository = "https://github.com/paradigmxyz/reth"
+description = "Ethereum network support"
+publish = false
+
+[dependencies]
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", default-features = false }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", default-features = false, optional = true }
+reth-fs-util = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-primitives-traits = { version = "0.9.0", default-features = false }
+reth-net-banlist = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-network-api = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-network-p2p = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-discv4 = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-discv5 = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-net-nat = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-dns-discovery = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", default-features = false }
+reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", default-features = false }
+reth-eth-wire = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-eth-wire-types = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-ecies = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-concurrency = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", default-features = false, features = ["async"] }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-storage-api = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", default-features = false }
+reth-tokio-util = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+reth-consensus = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", default-features = false }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", default-features = false, features = ["net"] }
+reth-network-types = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", features = ["serde"] }
+reth-lru = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043" }
+alloy-consensus = { version = "2.9.1", default-features = false }
+alloy-eips = { version = "2.9.1", default-features = false }
+alloy-primitives = { version = "1.8.1", default-features = false, features = ["map-foldhash"] }
+alloy-rlp = { version = "0.3.16", default-features = false, features = ["core-net", "derive"] }
+enr = { version = "0.14", default-features = false, features = ["serde", "rust-secp256k1"] }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", default-features = false }
+futures = { version = "0.3" }
+pin-project = { version = "1.1.12" }
+tokio = { version = "1.53.3", default-features = false, features = ["io-util", "net", "macros", "rt-multi-thread", "time"] }
+socket2 = { version = "0.6", default-features = false, features = ["all"] }
+tokio-stream = { version = "0.1.11" }
+tokio-util = { version = "0.7.11", features = ["codec"] }
+serde = { version = "1.0", default-features = false, optional = true }
+reth-metrics = { git = "https://github.com/paradigmxyz/reth", rev = "83faa4ab007174438fc6acfb4d14f05af2bcc043", features = ["common"] }
+metrics = { version = "0.24.0" }
+auto_impl = { version = "1" }
+tracing = { version = "0.1.0", default-features = false, features = ["attributes"] }
+rustc-hash = { version = "2.0", default-features = false }
+thiserror = { version = "2.0.20", default-features = false }
+parking_lot = { version = "0.12" }
+rand = { version = "0.9" }
+secp256k1 = { version = "0.33", default-features = false, features = ["global-context", "recovery", "std"] }
+derive_more = { version = "2", default-features = false, features = ["full"] }
+itertools = { version = "0.14", default-features = false }
+smallvec = { version = "1" }
+
+[features]
+fuzz = ["reth-net-banlist/fuzz", "reth-network-types/fuzz", "reth-discv5/fuzz", "reth-net-nat/fuzz", "reth-tasks/fuzz", "reth-concurrency/fuzz", "reth-evm-ethereum?/fuzz", "reth-evm/fuzz", "reth-tokio-util/fuzz", "reth-transaction-pool/fuzz", "reth-discv4/fuzz", "reth-dns-discovery/fuzz", "reth-network-p2p/fuzz"]
+serde = ["dep:serde", "secp256k1/serde", "enr/serde", "reth-dns-discovery/serde", "reth-eth-wire/serde", "reth-eth-wire-types/serde", "alloy-consensus/serde", "alloy-eips/serde", "alloy-primitives/serde", "parking_lot/serde", "rand/serde", "smallvec/serde", "reth-primitives-traits/serde", "reth-ethereum-forks/serde", "reth-transaction-pool/serde", "reth-ethereum-primitives/serde", "reth-network-api/serde", "rand/serde", "reth-storage-api/serde", "reth-network-types/serde"]
+test-utils = ["enr/k256", "reth-transaction-pool/test-utils", "reth-network-types/test-utils", "reth-chainspec/test-utils", "reth-consensus/test-utils", "reth-discv4/test-utils", "reth-network-p2p/test-utils", "reth-primitives-traits/test-utils", "reth-ethereum-primitives/test-utils", "dep:reth-evm-ethereum", "reth-evm-ethereum?/test-utils", "reth-tasks/test-utils", "reth-evm/test-utils"]

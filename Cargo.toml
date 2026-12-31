@@ -11,6 +11,7 @@ keywords = ["blockchain", "ethereum", "evm", "payments", "tempo"]
 publish = false
 
 [workspace]
+exclude = ["vendor/reth-network"]
 members = [
   "bin/tempo",
   "crates/alloy",
@@ -374,7 +375,6 @@ eyre = "0.6.12"
 futures = "0.3.31"
 governor = "0.10.4"
 http = "1.4.0"
-imbl = "7.0.2"
 indexmap = "2.13.0"
 indicatif = "0.18"
 insta = { version = "1", features = ["yaml"] }
@@ -406,7 +406,6 @@ semver = "1"
 serde = { version = "1.0.228", features = ["derive"], default-features = false }
 serde_json = { version = "1.0.149", features = ["alloc", "raw_value"], default-features = false }
 schnellru = "0.2"
-smallvec = "1.15"
 sha2 = { version = "0.10", default-features = false }
 # SHAKE256 for tempo-primitives' HashSLH-DSA rejection test; matches slh-dsa's.
 sha3 = { version = "0.11", default-features = false }
@@ -446,6 +445,9 @@ smolgen = { version = "0.1.2", features = ["build", "cargo", "emit_and_set", "gi
 [patch.crates-io]
 # LLVM 23 support is not released yet.
 inkwell = { git = "https://github.com/TheDan64/inkwell", rev = "c9d9734ae17dbaf1d9902dab3b8ee9d2041781ff" }
+
+[patch."https://github.com/paradigmxyz/reth"]
+reth-network = { path = "vendor/reth-network" }
 
 # [patch."https://github.com/paradigmxyz/reth"]
 # reth-basic-payload-builder = { path = "../reth/crates/payload/basic" }

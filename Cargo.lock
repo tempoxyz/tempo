@@ -10854,7 +10854,6 @@ dependencies = [
 [[package]]
 name = "reth-network"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -14446,12 +14445,9 @@ dependencies = [
  "evm2-jit",
  "evm2-macros",
  "eyre",
- "imbl",
  "indexmap 2.14.2",
  "insta",
- "metrics",
  "p256 0.13.2",
- "parking_lot 0.12.5",
  "proptest",
  "rayon",
  "reth-chainspec",
@@ -14471,12 +14467,9 @@ dependencies = [
  "reth-trie",
  "reth-trie-common",
  "reth-trie-db",
- "reth-trie-sparse",
- "schnellru",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "smallvec",
  "tempo-chainspec",
  "tempo-contracts",
  "tempo-dkg-onchain-artifacts",

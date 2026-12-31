@@ -182,7 +182,6 @@ async fn spf_batch_execute(ancestry_len: u64) -> eyre::Result<()> {
             .iter()
             .map(|header| Bytes::from(alloy_rlp::encode(header)))
             .collect(),
-        expiring_nonce_witness: Vec::new(),
     };
 
     let output = prove_zone_batch(&config, witness)?;
@@ -337,7 +336,6 @@ impl BuiltTransactionBlock {
                 node_pool: tempo_state_nodes,
             },
             tempo_ancestry_headers: vec![],
-            expiring_nonce_witness: Vec::new(),
         }
     }
 }
