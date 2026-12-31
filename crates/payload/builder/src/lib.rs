@@ -28,7 +28,7 @@ use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, MissingPayloadBehaviour, PayloadBuilder, PayloadConfig,
     is_better_payload,
 };
-use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
+use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_engine_tree::tree::{
     CachedStateMetrics, CachedStateMetricsSource, CachedStateProvider,
@@ -57,7 +57,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardforks, spec::SYSTEM_TX_COUNT};
+use tempo_chainspec::{
+    BENCHMARK_CHAIN_IDS, TempoChainSpec, hardfork::TempoHardforks, spec::SYSTEM_TX_COUNT,
+};
 use tempo_evm::{
     StorageActionReplayError, TempoEvmConfig, TempoInvalidTransaction, TempoNextBlockEnvAttributes,
     TempoStateAccess, TempoTxResult,
@@ -69,7 +71,7 @@ use tempo_payload_types::{
 };
 use tempo_primitives::{AASigned, TempoHeader, TempoReceipt, TempoTxEnvelope};
 use tempo_transaction_pool::{
-    StateAwareBestTransactions, TempoTransactionPool, best::BestTransaction,
+    SpeculationParent, StateAwareBestTransactions, TempoTransactionPool, best::BestTransaction,
     transaction::TempoPoolTransactionError,
 };
 use tokio::sync::oneshot;
@@ -172,6 +174,8 @@ pub struct TempoPayloadBuilderConfig {
     pub quitter: bool,
     /// Detach the prepared prefix at claim instead of streaming during consensus pacing.
     pub quitter_immediate: bool,
+    /// Overlap pool selection for adjacent local benchmark views with block sealing.
+    pub quitter_handoff: bool,
 }
 
 impl TempoPayloadBuilderConfig {
@@ -352,6 +356,9 @@ where
         let build_plan =
             payload_build_budget.map(|build_budget| self.estimator.build_plan(start, build_budget));
         let validation_latency = build_plan.and_then(|plan| plan.validation_latency());
+        // Freeze can move the header back across a second. Predict the next
+        // pool timestamp from the original proposal clock, not the adjusted header.
+        let opened_millis = attributes.timestamp_millis();
         let mut streamed = false;
         let mut pacing = Duration::ZERO;
         let prepared = queue.and_then(|queue| {
@@ -591,7 +598,26 @@ where
         if queue.is_some() && !is_quitter {
             ::metrics::counter!("tempo_quitter_fallback_total").increment(1);
         }
+        let observed_millis = || {
+            let elapsed = attributes.local_child_clock?.elapsed();
+            opened_millis.checked_add(u64::try_from(elapsed.as_millis()).ok()?)
+        };
+        let mut selection = None;
         let (roots_tx, roots_rx) = if let Some(mut draft) = prepared.take() {
+            if self.config.quitter_handoff
+                && self.config.skip_state_root
+                && BENCHMARK_CHAIN_IDS.contains(&chain_spec.chain_id())
+                && let Some(&proposer) = attributes.proposer_public_key()
+                && let Some(now) = observed_millis()
+                && let Some(first) = attributes.timestamp_millis().checked_add(1)
+            {
+                selection = draft.preselect(
+                    self.pool.clone(),
+                    &self.executor,
+                    proposer,
+                    now.max(first) / 1000,
+                );
+            }
             if let Some(mut hook) = hook {
                 for update in draft.updates.lock().drain() {
                     hook.on_state(update);
@@ -1320,12 +1346,46 @@ where
         // TIP-1173: the engine inserts this payload without executing it again, so keep its
         // expiring nonce set until finality: the next block may build on it.
         self.evm_config.expiring_nonce_sets().pin(block.hash());
-        let eth_payload = EthBuiltPayload::new(block.clone(), total_fees, requests, bal_bytes);
-
         let execution_output = Arc::new(execution_output);
         if let Some(queue) = queue {
-            queue.remember(block.hash(), execution_output.clone(), &self.executor);
+            let handoff = selection.is_some();
+            queue.remember(
+                block.hash(),
+                execution_output.clone(),
+                selection,
+                &self.executor,
+            );
+            // Only speculate on the complete, locally sealed output. The
+            // executor still verifies the proposal before consensus can use it.
+            if handoff
+                && !cancel.is_cancelled()
+                && let Some(&proposer) = attributes.proposer_public_key()
+                && let Some(observed_millis) = observed_millis()
+                && block
+                    .header()
+                    .consensus_context
+                    .is_some_and(|ctx| B256::from(ctx.proposer) == proposer)
+                && let Some(root) = block.header().expiring_nonce_root
+                && self
+                    .evm_config
+                    .expiring_nonce_sets()
+                    .authoritative(block.hash())
+                    .is_some_and(|set| set.root() == root)
+            {
+                let started = self.pool.speculate_on_local_child(SpeculationParent {
+                    block: block.clone().into(),
+                    access_list: bal_bytes.clone(),
+                    proposer,
+                    observed_millis,
+                });
+                if started {
+                    ::metrics::counter!("tempo_quitter_handoff_started_total").increment(1);
+                }
+                debug!(target: "payload_builder::quitter", head=%block.hash(), started,
+                    "offered sealed local parent");
+            }
         }
+        let eth_payload = EthBuiltPayload::new(block.clone(), total_fees, requests, bal_bytes);
         let executed_block = BuiltPayloadExecutedBlock {
             recovered_block: block,
             execution_output,

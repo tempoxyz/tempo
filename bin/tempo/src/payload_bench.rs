@@ -206,6 +206,7 @@ impl PayloadBench {
                 enable_bal: false,
                 quitter: false,
                 quitter_immediate: false,
+                quitter_handoff: false,
             },
             Estimator::new(EstimatorConfig::default()),
         );

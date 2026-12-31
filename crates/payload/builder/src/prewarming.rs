@@ -529,7 +529,7 @@ fn is_parallel_candidate(tx: &BestTransaction) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use alloy_consensus::{BlockHeader, Header, SignableTransaction, TxLegacy};
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
@@ -623,7 +623,7 @@ mod tests {
         }
     }
 
-    fn test_tx(sender: Address, nonce: u64) -> BestTransaction {
+    pub(crate) fn test_tx(sender: Address, nonce: u64) -> BestTransaction {
         test_tx_with_gas_limit(sender, nonce, 21_000)
     }
 

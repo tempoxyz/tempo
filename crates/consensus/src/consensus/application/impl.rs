@@ -212,7 +212,7 @@ impl Inner {
         );
         let return_budget = proposal_budget.return_budget();
         let build_budget = return_budget.saturating_sub(window_opened.elapsed());
-        let attrs = TempoPayloadAttributes::new(
+        let mut attrs = TempoPayloadAttributes::new(
             Some(proposer_public_key),
             timestamp,
             timestamp_millis_part,
@@ -220,6 +220,19 @@ impl Inner {
             consensus_context,
         )
         .with_payload_build_budget(build_budget);
+        // Never predict across a committee change. The checked proposal is
+        // still announced below, including when early preparation was skipped.
+        let height = parent.height().next();
+        if self.round_robin.is_some()
+            && !self.is_boundary(height)
+            && height
+                .get()
+                .checked_add(1)
+                .is_some_and(|next| !self.is_boundary(Height::new(next)))
+            && self.leads_child(round, height)
+        {
+            attrs.local_child_clock = Some(window_opened);
+        }
 
         // Subscribe to the payload build. The executor owns the build job
         // and runs it to completion; dropping the receiver (for example
@@ -247,7 +260,7 @@ impl Inner {
         let payload_validation_work_elapsed = payload.validation_work_duration;
         let validation_latency_elapsed = payload.validation_latency_duration;
         let proposal = payload.block;
-        if self.leads_child(round, &proposal) {
+        if self.leads_child(round, proposal.height()) {
             self.speculate_on(&proposal, runtime.current().epoch_millis());
         }
         let proposal_elapsed = window_opened.elapsed();
@@ -305,10 +318,10 @@ impl Inner {
 
     /// Warm only the next view. The incoming leader starts on the outgoing
     /// leader's last proposal, not at the start of the outgoing term.
-    fn leads_child(&self, round: Round, block: &Block) -> bool {
+    fn leads_child(&self, round: Round, height: Height) -> bool {
         self.round_robin.as_ref().is_some_and(|elector| {
             self.scheme_provider
-                .leads_child(elector, round, self.is_boundary(block.height()))
+                .leads_child(elector, round, self.is_boundary(height))
         })
     }
 
@@ -577,7 +590,7 @@ where
 
         // Without the sidecar the proposed post-state only exists once execution
         // completes. Announcing it before then loses a round on StateForHashNotFound.
-        let leads_child = self.leads_child(context.round, block.inner());
+        let leads_child = self.leads_child(context.round, block.height());
         let early = block.inner().has_access_list();
         if leads_child && early {
             self.speculate_on(block.inner(), runtime.current().epoch_millis());

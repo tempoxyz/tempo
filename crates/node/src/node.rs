@@ -153,6 +153,10 @@ pub struct TempoNodeArgs {
     #[arg(long = "builder.quitter-immediate", requires = "builder_quitter")]
     pub builder_quitter_immediate: bool,
 
+    /// Select pool candidates for the next local view while sealing a benchmark block.
+    #[arg(long = "builder.quitter-handoff", requires = "builder_quitter")]
+    pub builder_quitter_handoff: bool,
+
     /// Return zero for BLOCKHASH of the immediate parent on T16 benchmark chains.
     /// All nodes on the disposable network must agree on this setting.
     #[arg(long = "builder.bench-lagged-blockhash")]
@@ -191,6 +195,7 @@ impl Default for TempoNodeArgs {
             builder_bal: false,
             builder_quitter: false,
             builder_quitter_immediate: false,
+            builder_quitter_handoff: false,
             bench_lagged_blockhash: false,
             engine_disable_execution_cache_sharing_with_builder: false,
             builder_build_time_multiplier: BuildTimeMultiplier::default(),
@@ -224,6 +229,7 @@ impl TempoNodeArgs {
             enable_bal: self.builder_bal || self.builder_quitter,
             quitter: self.builder_quitter,
             quitter_immediate: self.builder_quitter_immediate,
+            quitter_handoff: self.builder_quitter_handoff,
             build_time_multiplier: self.builder_build_time_multiplier,
             estimator: None,
         }
@@ -1111,6 +1117,8 @@ pub struct TempoPayloadBuilderBuilder {
     pub quitter: bool,
     /// Stop collecting prepared transactions at the proposal request.
     pub quitter_immediate: bool,
+    /// Overlap pool selection with sealing for adjacent local views.
+    pub quitter_handoff: bool,
     /// Initial estimate of total replayable payload build work divided by work
     /// at transaction cutoff.
     ///
@@ -1131,6 +1139,7 @@ impl Default for TempoPayloadBuilderBuilder {
             enable_bal: false,
             quitter: false,
             quitter_immediate: false,
+            quitter_handoff: false,
             build_time_multiplier: BuildTimeMultiplier::default(),
             estimator: None,
         }
@@ -1175,6 +1184,10 @@ where
             !(self.enable_bal || self.quitter) || BENCHMARK_CHAIN_IDS.contains(&chain.id()),
             "BAL building requires a benchmark chain",
         );
+        eyre::ensure!(
+            !self.quitter_handoff || (self.quitter && ctx.config().tree_config().skip_state_root()),
+            "quitter handoff requires --builder.quitter and --debug.skip-state-root",
+        );
         let desired_gas_limit = conf.gas_limit().or_else(|| match chain.kind() {
             ChainKind::Named(NamedChain::Tempo | NamedChain::TempoModerato) => {
                 Some(BLOCK_GAS_LIMIT_500M)
@@ -1202,6 +1215,7 @@ where
                 enable_bal: self.enable_bal,
                 quitter: self.quitter,
                 quitter_immediate: self.quitter_immediate,
+                quitter_handoff: self.quitter_handoff,
             },
             estimator,
         ))
@@ -1283,6 +1297,18 @@ mod tests {
         );
         let paced = Args::try_parse_from(["tempo", "--builder.quitter"]).unwrap();
         assert!(!paced.node.bench_lagged_blockhash);
+        assert!(!paced.node.payload_builder_builder().quitter_handoff);
+        let missing = Args::try_parse_from(["tempo", "--builder.quitter-handoff"])
+            .err()
+            .expect("handoff requires pool speculation");
+        assert_eq!(
+            missing.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let handoff =
+            Args::try_parse_from(["tempo", "--builder.quitter", "--builder.quitter-handoff"])
+                .unwrap();
+        assert!(handoff.node.payload_builder_builder().quitter_handoff);
         let lagged = Args::try_parse_from(["tempo", "--builder.bench-lagged-blockhash"]).unwrap();
         assert!(lagged.node.bench_lagged_blockhash);
         assert!(!lagged.node.payload_builder_builder().quitter);

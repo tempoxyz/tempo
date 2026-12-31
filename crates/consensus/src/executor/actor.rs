@@ -25,8 +25,10 @@
 //! notarized convergence.
 //!
 //! Builds fetch and deliver their parent, then issue the forkchoice update
-//! with payload attributes on VALID, using the finalized state captured when
-//! the build was scheduled. A boundary proposal first waits for the DKG
+//! with payload attributes on VALID. For a benchmark parent with a sidecar,
+//! missing predecessors can be delivered oldest first, before the engine
+//! buffers the parent without its sidecar. Builds use the finalized state
+//! captured when scheduled. A boundary proposal first waits for the DKG
 //! ceremony output, which consensus produces while the parent is delivered.
 //! The build holds the slot while it waits, so no other forkchoice update can
 //! move the finalized state that it captured.
@@ -134,6 +136,11 @@ mod tests;
 
 /// How often to probe whether the execution layer is ready to process blocks.
 const EXECUTION_LAYER_READY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bound the number of sidecar-bearing blocks retained during a benchmark handoff.
+const MAX_BUILD_ANCESTORS: u64 = 4;
+/// One deadline for all local lookups and deliveries at the handoff.
+const BUILD_CATCHUP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Delivery count at which queued finalized blocks are committed by FCU.
 /// Counts verification, convergence, finalized, and build parent deliveries.
@@ -668,10 +675,8 @@ where
     #[instrument(skip_all, err)]
     fn handle_build(&mut self, outcome: BuildOutcome) -> eyre::Result<()> {
         match outcome {
-            BuildOutcome::Aborted { delivery_attempted } => {
-                if delivery_attempted {
-                    self.deliveries_since_forkchoice += 1;
-                }
+            BuildOutcome::Aborted { deliveries } => {
+                self.deliveries_since_forkchoice += deliveries;
                 Ok(())
             }
             BuildOutcome::ParentDeliveryFailed(error) => {
@@ -1704,10 +1709,10 @@ where
                 self.execution_node.clone(),
                 self.marshal.clone(),
                 cause,
-                target,
-                self.network_finalized_tip,
+                (target, self.network_finalized_tip),
                 build,
                 self.built_blocks.get(&parent).cloned(),
+                self.context.sleep(BUILD_CATCHUP_TIMEOUT),
             )
             .map(ExecutionTaskOutcome::Build);
             self.set_execution_task(ExecutionTask::new(ExecutionTaskType::Build, fut));
@@ -2382,7 +2387,7 @@ enum ExecutionTaskOutcome {
 /// executing the FCU. The FCU response is interpreted by the actor.
 enum BuildOutcome {
     /// Cancellation, a missing parent, or a non-VALID parent ends only the build.
-    Aborted { delivery_attempted: bool },
+    Aborted { deliveries: usize },
     /// The parent newPayload call failed; the actor must shut down.
     ParentDeliveryFailed(Report),
     /// The parent was VALID. The FCU may have succeeded, failed, or been skipped.
@@ -2471,10 +2476,13 @@ async fn execute_build(
     execution_node: impl ExecutionLayer,
     marshal: impl Marshal,
     cause: Span,
-    mut target: LocalState,
-    (finalized_round, _, finalized_digest): (Round, Height, Digest),
+    (mut target, (finalized_round, finalized_height, finalized_digest)): (
+        LocalState,
+        (Round, Height, Digest),
+    ),
     build: Box<Build>,
     retained_parent: Option<Digested<Block>>,
+    catchup_deadline: impl Future<Output = ()>,
 ) -> BuildOutcome {
     let Build {
         context,
@@ -2493,16 +2501,14 @@ async fn execute_build(
             %finalized_digest,
             "build parent is stale relative to finality",
         );
-        return BuildOutcome::Aborted {
-            delivery_attempted: false,
-        };
+        return BuildOutcome::Aborted { deliveries: 0 };
     }
     let block = select! {
         biased;
 
         () = response.cancellation() => {
             info!("build subscriber went away");
-            return BuildOutcome::Aborted { delivery_attempted: false };
+            return BuildOutcome::Aborted { deliveries: 0 };
         },
         block = async {
             match retained_parent {
@@ -2514,10 +2520,99 @@ async fn execute_build(
     };
     let Some(block) = block else {
         warn!("marshal dropped the build parent subscription");
-        return BuildOutcome::Aborted {
-            delivery_attempted: false,
-        };
+        return BuildOutcome::Aborted { deliveries: 0 };
     };
+    // Only benchmark T16 blocks can carry a sidecar. Delivering one while
+    // its predecessor is missing leaves the engine with a disconnected body
+    // but no sidecar for parallel replay when the predecessor arrives.
+    let mut deliveries = 0;
+    if block.inner().has_access_list()
+        && block.height() >= finalized_height
+        && let Some(height) = block.height().previous()
+        && matches!(
+            height.get().checked_sub(target.head.0.get()),
+            Some(1..=MAX_BUILD_ANCESTORS)
+        )
+    {
+        let mut deadline = std::pin::pin!(catchup_deadline);
+        let mut walk = AncestryWalk::new(cause.clone(), block.clone());
+        let mut ancestors = Vec::new();
+        loop {
+            // A finalized parent authenticates its own predecessors too.
+            if walk.conflicts_with_finality(finalized_height, finalized_digest) {
+                warn!("build ancestry conflicts with finality");
+                return BuildOutcome::Aborted { deliveries };
+            }
+            if walk.parent_height() == target.head.0 {
+                break;
+            }
+            let digest = walk.cursor.inner().parent_digest();
+            walk.look_up_parent(execution_node.clone(), marshal.clone());
+            let ancestor = select! {
+                biased;
+                () = response.cancellation() => return BuildOutcome::Aborted { deliveries },
+                () = &mut deadline => {
+                    warn!(%digest, "timed out looking up build ancestor");
+                    return BuildOutcome::Aborted { deliveries };
+                }
+                block = walk.next_lookup() => block,
+            };
+            let Some(ancestor) = ancestor else { break };
+            if ancestor.digest() != digest || ancestor.height() != walk.parent_height() {
+                warn!(%digest, "build ancestor does not match its child");
+                return BuildOutcome::Aborted { deliveries };
+            }
+            walk.on_fetched(ancestor.clone());
+            ancestors.push(ancestor);
+        }
+        // Do not deliver a partial chain or guess the common ancestor of a fork.
+        if walk.parent_height() != target.head.0
+            || walk.cursor.inner().parent_digest() != target.head.1
+        {
+            ancestors.clear();
+        }
+        for ancestor in ancestors.into_iter().rev() {
+            let digest = ancestor.digest();
+            let height = ancestor.height();
+            let mut submitted = false;
+            let mut delivery = std::pin::pin!(deliver_block(&execution_node, ancestor));
+            let status = select! {
+                biased;
+                () = response.cancellation() => None,
+                () = &mut deadline => {
+                    warn!(%digest, "timed out delivering build ancestor");
+                    None
+                }
+                result = async {
+                    info!(%digest, %height, "delivering build ancestor before its child");
+                    submitted = true;
+                    deliveries += 1;
+                    delivery.as_mut().await
+                } => Some(result),
+            };
+            let Some(status) = status else {
+                if !submitted {
+                    return BuildOutcome::Aborted { deliveries };
+                }
+                // End the build immediately but drain a submitted engine call:
+                // a transport failure must still shut the actor down.
+                drop(response);
+                return match delivery.await {
+                    Ok(_) => BuildOutcome::Aborted { deliveries },
+                    Err(error) => BuildOutcome::ParentDeliveryFailed(error),
+                };
+            };
+            match status {
+                Ok(PayloadStatusEnum::Valid) => {}
+                Ok(status) => {
+                    warn!(%digest, %status, "build ancestor was not VALID");
+                    return BuildOutcome::Aborted { deliveries };
+                }
+                Err(error) => return BuildOutcome::ParentDeliveryFailed(error),
+            }
+        }
+    }
+    deliveries += 1;
     target.head = (block.height(), parent_digest);
     let status = match deliver_block(&execution_node, block.clone())
         .await
@@ -2528,15 +2623,11 @@ async fn execute_build(
     };
     if !status.is_valid() {
         warn!(%status, "build parent was not VALID");
-        return BuildOutcome::Aborted {
-            delivery_attempted: true,
-        };
+        return BuildOutcome::Aborted { deliveries };
     }
     if response.is_canceled() {
         info!("build subscriber went away");
-        return BuildOutcome::Aborted {
-            delivery_attempted: true,
-        };
+        return BuildOutcome::Aborted { deliveries };
     }
     if let Some(deferred) = deferred_ceremony_output {
         let output = select! {
@@ -2544,9 +2635,7 @@ async fn execute_build(
 
             () = response.cancellation() => {
                 info!("build subscriber went away while the build waited for the DKG ceremony output");
-                return BuildOutcome::Aborted {
-                    delivery_attempted: true,
-                };
+                return BuildOutcome::Aborted { deliveries };
             },
             output = deferred.resolve(block) => output,
         };
@@ -2554,9 +2643,7 @@ async fn execute_build(
             Ok(output) => output,
             Err(error) => {
                 warn!(%error, "failed to get the DKG ceremony output of the proposal");
-                return BuildOutcome::Aborted {
-                    delivery_attempted: true,
-                };
+                return BuildOutcome::Aborted { deliveries };
             }
         };
         attributes = attributes.with_dkg_ceremony_output(output);

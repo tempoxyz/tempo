@@ -409,9 +409,11 @@ mod tests {
 
         let mut ordered = make_executor();
         let snapshot = ordered.evm().overlay_db().cache.clone();
-        let speculate = |tx: &BestTransaction| {
+        let mut worker = crate::quitter::WorkerState::default();
+        let mut speculate = |tx: &BestTransaction| {
             let mut work = None;
             execute_batch(
+                &mut worker,
                 &provider,
                 &parent,
                 &config,

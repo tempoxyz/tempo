@@ -14,11 +14,15 @@ use parking_lot::Mutex;
 use reth_primitives_traits::SealedBlock;
 use tempo_payload_types::TempoPayloadAttributes;
 use tempo_primitives::TempoConsensusContext;
+use test_case::test_case;
 use tokio::sync::oneshot;
 
-use super::harness::{
-    ElCall, ForkchoiceStateExt as _, GENESIS, Harness, STARTUP_FCU, attributes, built_payload,
-    make_block, round,
+use super::{
+    super::BUILD_CATCHUP_TIMEOUT,
+    harness::{
+        ElCall, ForkchoiceStateExt as _, GENESIS, Harness, STARTUP_FCU, attributes, built_payload,
+        make_block, round,
+    },
 };
 use tempo_dkg_onchain_artifacts::{CeremonyOutput, OnchainDkgOutcome};
 
@@ -319,6 +323,153 @@ fn build_redelivers_its_known_parent_before_selecting_it_as_head() {
         assert_eq!(h.execution.fcus(), vec![STARTUP_FCU, (da1, GENESIS, true)]);
         assert!(h.marshal.subscribe_log().is_empty());
         assert_eq!(h.execution.new_payloads(), vec![da1, da1]);
+    });
+}
+
+/// Both bodies are admitted by marshal, but neither has reached the engine.
+fn missing_predecessor(h: &Harness) -> (Digest, Digest) {
+    let ancestor = with_access_list(make_block(1, 1, GENESIS), bytes!("0xc0"));
+    let parent = with_access_list(make_block(2, 2, ancestor.digest()), bytes!("0xc0"));
+    let digests = (ancestor.digest(), parent.digest());
+    h.marshal.add_block(ancestor);
+    h.marshal.add_block(parent);
+    digests
+}
+
+#[test_case(0)]
+#[test_case(1)]
+#[test_case(2)]
+fn benchmark_build_delivers_the_missing_predecessor_before_the_parent(finalized_height: u64) {
+    crate::consensus::block::tests::run_benchmark(|context| async move {
+        let mut h = Harness::start_at_genesis(&context);
+        let (a, p) = missing_predecessor(&h);
+        if finalized_height > 0 {
+            let tip = if finalized_height == 1 { a } else { p };
+            h.deliver_tip(round(finalized_height), finalized_height, tip);
+        }
+        let proposal = make_block(3, 3, p);
+        h.execution.script_built_payload(built_payload(&proposal));
+
+        let built = h.build(round(3), p).await.unwrap();
+        assert_eq!(built.block.digest(), proposal.digest());
+        assert!(h.execution.new_payloads().starts_with(&[a, p]));
+        assert!(
+            h.execution
+                .fcus()
+                .starts_with(&[STARTUP_FCU, (p, GENESIS, true)])
+        );
+        assert!(h.marshal.subscribe_log().is_empty());
+    });
+}
+
+#[test_traced]
+fn benchmark_build_delivers_a_local_gap_oldest_first_across_finality() {
+    crate::consensus::block::tests::run_benchmark(|context| async move {
+        let mut h = Harness::start_at_genesis(&context);
+        let (a, b) = missing_predecessor(&h);
+        let parent = with_access_list(make_block(3, 3, b), bytes!("0xc0"));
+        let p = parent.digest();
+        h.marshal.add_block(parent);
+        h.deliver_tip(round(2), 2, b);
+        let proposal = make_block(4, 4, p);
+        h.execution.script_built_payload(built_payload(&proposal));
+        assert_eq!(
+            h.build(round(4), p).await.unwrap().block.digest(),
+            proposal.digest()
+        );
+        assert!(h.execution.new_payloads().starts_with(&[a, b, p]));
+        assert!(h.marshal.subscribe_log().is_empty());
+    });
+}
+
+#[test_traced]
+fn benchmark_build_does_not_start_on_a_rejected_predecessor() {
+    crate::consensus::block::tests::run_benchmark(|context| async move {
+        let h = Harness::start_at_genesis(&context);
+        let (a, p) = missing_predecessor(&h);
+        h.execution.script_new_payload(
+            a,
+            Ok(PayloadStatusEnum::Invalid {
+                validation_error: "rejected predecessor".into(),
+            }),
+        );
+        // The independent convergence walk may probe the parent after the build exits.
+        let release = h.execution.script_delayed_new_payload(
+            p,
+            Ok(PayloadStatusEnum::Invalid {
+                validation_error: "rejected descendant".into(),
+            }),
+        );
+
+        let mut build = h.build(round(3), p);
+        h.wait_until(|| h.execution.new_payloads().len() == 2).await;
+        build.try_recv().expect_err("invalid predecessor");
+        assert_eq!(h.execution.new_payloads(), vec![a, p]);
+        assert_eq!(h.execution.fcus(), vec![STARTUP_FCU]);
+        release.send(()).unwrap();
+    });
+}
+
+#[test_traced]
+fn benchmark_build_canceled_during_catchup_never_submits_the_parent() {
+    crate::consensus::block::tests::run_benchmark(|context| async move {
+        let h = Harness::start_at_genesis(&context);
+        let (a, p) = missing_predecessor(&h);
+        let release = h
+            .execution
+            .script_delayed_new_payload(a, Ok(PayloadStatusEnum::Valid));
+        let build = h.build(round(3), p);
+        h.wait_until(|| h.execution.new_payloads() == vec![a]).await;
+        drop(build);
+        // Replace the independent convergence target too.
+        drop(h.build(round(4), GENESIS));
+        h.run_for(Duration::from_millis(10)).await;
+        release.send(()).unwrap();
+        let next = make_block(5, 1, GENESIS);
+        h.verify(round(5), next.clone()).await.unwrap().unwrap();
+        assert_eq!(h.execution.new_payloads(), vec![a, next.digest()]);
+        assert_eq!(h.execution.fcus(), vec![STARTUP_FCU]);
+    });
+}
+
+#[test_traced]
+fn benchmark_expired_build_never_starts_catchup() {
+    crate::consensus::block::tests::run_benchmark(|context| async move {
+        let mut h = Harness::start_at_genesis(&context);
+        let ancestor = with_access_list(make_block(1, 1, GENESIS), bytes!("0xc0"));
+        let parent = with_access_list(make_block(2, 2, ancestor.digest()), bytes!("0xc0"));
+        let p = parent.digest();
+        h.marshal.add_block(ancestor);
+        h.deliver_tip(round(2), 2, p);
+        let build = h.build(round(3), p);
+        h.wait_until(|| h.marshal.waiters(p) == 1).await;
+        h.run_for(BUILD_CATCHUP_TIMEOUT).await;
+        assert!(h.marshal.fulfill_subscription(p, parent));
+        build
+            .await
+            .expect_err("catchup expired during the parent fetch");
+        assert!(h.execution.new_payloads().is_empty());
+        assert_eq!(h.execution.fcus(), vec![STARTUP_FCU]);
+    });
+}
+
+#[test_traced]
+fn benchmark_catchup_deadline_drops_the_build_but_drains_engine_errors() {
+    crate::consensus::block::tests::run_benchmark(|context| async move {
+        let h = Harness::start_at_genesis(&context);
+        let (a, p) = missing_predecessor(&h);
+        let release = h
+            .execution
+            .script_delayed_new_payload(a, Err("engine stopped"));
+        let mut build = h.build(round(3), p);
+        h.wait_until(|| h.execution.new_payloads() == vec![a]).await;
+        assert!(build.try_recv().unwrap().is_none());
+        h.run_for(BUILD_CATCHUP_TIMEOUT).await;
+        build.try_recv().expect_err("build outlived the deadline");
+        release.send(()).unwrap();
+        h.actor.await.expect("engine failure must stop the actor");
+        assert_eq!(h.execution.new_payloads(), vec![a]);
+        assert_eq!(h.execution.fcus(), vec![STARTUP_FCU]);
     });
 }
 

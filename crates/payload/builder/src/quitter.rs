@@ -25,7 +25,7 @@ use alloy_primitives::{
     Address, B256, U256,
     map::{AddressMap, B256Map, B256Set, DefaultHashBuilder, HashMap, U256Map},
 };
-use crossbeam_channel::{RecvTimeoutError, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use evm2::{
     block::StateUpdate,
     bytecode::Bytecode,
@@ -52,7 +52,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tempo_chainspec::{TempoChainSpec, TempoHardforks};
+use tempo_chainspec::{
+    TempoChainSpec, TempoHardforks, constants::gas::tempo_t7_next_block_base_fee,
+};
 use tempo_evm::{
     PreparedExecution, TempoBlockEnv, TempoBlockExecutor, TempoEvmConfig, TempoEvmEnv,
     TempoInvalidTransaction, TempoNextBlockEnvAttributes, TempoStateAccess, TempoTxResult,
@@ -74,6 +76,8 @@ const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const BATCH: usize = 8;
 /// Bound the scan through high-tip contracts when looking for independent payments.
 const LANE_LOOKAHEAD: usize = MAX_CANDIDATES / 4;
+/// Keep the live pool iterator only through this seal, never through a skipped term.
+const HANDOFF_LIMIT: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(1);
 const ROUND_LIMIT: Duration = Duration::from_millis(1_500);
 const COLD: Duration = Duration::from_millis(2);
@@ -99,6 +103,58 @@ struct QueueState {
 struct LocalBlock {
     hash: B256,
     output: Arc<BlockExecutionOutput<TempoReceipt>>,
+    selection: Option<Receiver<Selection>>,
+}
+
+/// Carries unexecuted candidates and the rest of the same live pool iterator.
+/// Only exact parent hashes are skipped before binding. The ordinary selector
+/// still checks replay entries and chooses lanes.
+pub(super) struct Selection {
+    proposer: B256,
+    timestamp: u64,
+    basefee: u64,
+    mined: B256Set,
+    skipped: usize,
+    buffered: Vec<BestTransaction>,
+    best: Box<dyn Iterator<Item = BestTransaction> + Send>,
+    started: Instant,
+    scan: Duration,
+}
+
+impl Selection {
+    fn matches(&self, proposer: B256, timestamp: u64, basefee: u64, count: usize) -> bool {
+        self.proposer == proposer
+            && self.timestamp == timestamp
+            && self.basefee == basefee
+            && self.mined.len() == count
+            && self.started.elapsed() < HANDOFF_LIMIT
+    }
+
+    fn scan(&mut self) {
+        // Most eligible general transactions will be deferred by the normal
+        // selector. Stop after enough payments for the first two batches so
+        // the selector resumes polling live pool notifications promptly.
+        let mut immediate = 0;
+        for tx in self.best.by_ref().take(MAX_CANDIDATES) {
+            if (self.skipped + self.buffered.len()).is_multiple_of(64)
+                && self.started.elapsed() >= HANDOFF_LIMIT
+            {
+                break;
+            }
+            if self.mined.contains(tx.hash()) {
+                self.skipped += 1;
+            } else {
+                if !tx.transaction.is_expiring_nonce() || tx.transaction.is_payment_v3() {
+                    immediate += 1;
+                }
+                self.buffered.push(tx);
+                if immediate == 2 * BATCH || self.buffered.len() >= LANE_LOOKAHEAD {
+                    break;
+                }
+            }
+        }
+        self.scan = self.started.elapsed();
+    }
 }
 
 impl Queue {
@@ -118,19 +174,16 @@ impl Queue {
         let tasks = runtime.clone();
         // The queue is shared across parents. A cold read from a discarded parent
         // can pin one worker but never creates another generation of I/O threads.
-        let concurrency = runtime.prewarming_pool().current_num_threads().clamp(2, 12);
+        let concurrency = runtime.prewarming_pool().current_num_threads().clamp(2, 24);
+        tracing::info!(target: "payload_builder::quitter", workers = concurrency, batch = BATCH, "starting speculative builder");
         // The consumer may still be importing the last wave. Keep at most
         // half a wave queued, without increasing the number of workers.
-        let (jobs, work) = bounded::<Box<dyn FnOnce() + Send>>(concurrency + concurrency / 2);
+        let (jobs, work) = bounded::<BatchJob>(concurrency + concurrency / 2);
         for index in 0..concurrency {
             let work = work.clone();
             if let Err(error) = std::thread::Builder::new()
                 .name(format!("quitter-{index}"))
-                .spawn(move || {
-                    for execute in work {
-                        execute();
-                    }
-                })
+                .spawn(move || run_worker(work))
             {
                 warn!(target: "payload_builder::quitter", %error, "could not start speculation worker");
             }
@@ -138,14 +191,10 @@ impl Queue {
         drop(work);
         // The next dependent window is already warm. Do not queue it behind
         // the independent batches currently issuing cold reads.
-        let (lane, windows) = bounded::<Box<dyn FnOnce() + Send>>(1);
+        let (lane, windows) = bounded::<BatchJob>(1);
         if let Err(error) = std::thread::Builder::new()
             .name("quitter-chain".into())
-            .spawn(move || {
-                for execute in windows {
-                    execute();
-                }
-            })
+            .spawn(move || run_worker(windows))
         {
             warn!(target: "payload_builder::quitter", %error, "using shared workers for ordered windows");
         }
@@ -202,14 +251,19 @@ impl Queue {
     }
 
     /// Shares the post-system-call bundle with the next round. Only a matching
-    /// consensus notification can start that round, never this insertion.
+    /// sealed parent notification can start that round, never this insertion.
     pub(super) fn remember(
         &self,
         hash: B256,
         output: Arc<BlockExecutionOutput<TempoReceipt>>,
+        selection: Option<Receiver<Selection>>,
         runtime: &TaskExecutor,
     ) {
-        let old = self.0.local.lock().replace(LocalBlock { hash, output });
+        let old = self.0.local.lock().replace(LocalBlock {
+            hash,
+            output,
+            selection,
+        });
         if let Some(old) = old {
             runtime.spawn_drop(old);
         }
@@ -222,6 +276,26 @@ impl Queue {
             .as_ref()
             .filter(|block| block.hash == hash)
             .map(|block| block.output.clone())
+    }
+
+    fn take_selection(&self, hash: B256) -> Option<Selection> {
+        let receiver = self
+            .0
+            .local
+            .lock()
+            .as_mut()
+            .filter(|block| block.hash == hash)?
+            .selection
+            .take()?;
+        // Never queue the next round behind a slow snapshot.
+        match receiver.try_recv() {
+            Ok(selection) => Some(selection),
+            Err(error) => {
+                metrics::counter!("tempo_quitter_handoff_miss_total").increment(1);
+                debug!(target: "payload_builder::quitter", head=%hash, %error, "handoff not ready");
+                None
+            }
+        }
     }
 
     pub(super) fn take(
@@ -262,8 +336,9 @@ impl Queue {
         let claimed_at = Instant::now();
         let stream = draft.updates.clone();
         // Spend existing consensus pacing time on streaming committed work,
-        // not waiting for any specific transaction or worker. Stop at the
-        // first quiet interval, even if the proposal still has budget.
+        // not waiting for a specific transaction or worker. A persistence flush
+        // can briefly delay every reader. Give them time to publish again
+        // without extending the proposal or validation budget.
         let mut delivered = 0;
         let mut last_progress = Instant::now();
         loop {
@@ -276,7 +351,10 @@ impl Queue {
             if current.count == delivered {
                 if delivered == 0
                     || current.closed.load(Ordering::Relaxed)
-                    || last_progress.elapsed() >= Duration::from_millis(6)
+                    || quiet(
+                        last_progress.elapsed(),
+                        current.in_flight.load(Ordering::Relaxed),
+                    )
                 {
                     break;
                 }
@@ -310,9 +388,15 @@ impl Queue {
         metrics::histogram!("tempo_quitter_ready").record(draft.count as f64);
         tracing::info!(target: "payload_builder::quitter", head=%draft.parent, ready = draft.count, ready_at_claim, ?startup_wait, claim_us=claimed_at.elapsed().as_micros(),
             reused = draft.reused, retried = draft.retried, misses = draft.misses, delivered,
+            quiet_us = last_progress.elapsed().as_micros(), in_flight = draft.in_flight.load(Ordering::Relaxed),
             "froze pool prefix");
         Some(draft)
     }
+}
+
+/// Treat a pause as an empty pool only if workers have no outstanding batches.
+fn quiet(elapsed: Duration, in_flight: bool) -> bool {
+    elapsed >= Duration::from_millis(if in_flight { 25 } else { 6 })
 }
 
 /// At a second boundary, the last millisecond of the prepared second preserves
@@ -414,6 +498,8 @@ pub(super) struct Draft {
     /// Exact pre-execution reads and writes used to seed the speculative prefix.
     pub(super) pre_execution: Option<Bal>,
     closed: Arc<AtomicBool>,
+    /// A pacing hint only. Readiness is still determined by the published prefix.
+    in_flight: Arc<AtomicBool>,
     /// Movable receipts, block state, overlay, gas counters and in-progress BAL.
     pub(super) execution: PreparedExecution,
     /// State-root stream, in commit order, including pre-execution.
@@ -422,6 +508,8 @@ pub(super) struct Draft {
     pub(super) roots_tx: Sender<(BestTransaction, TempoReceipt)>,
     /// Precomputed transaction and receipt roots for exactly this prefix.
     pub(super) roots_rx: oneshot::Receiver<RootsTaskResult>,
+    /// Exact writer prefix, not the scratch overlay that can run ahead of it.
+    hashes: Option<Vec<B256>>,
     /// Transaction count (not the number of attempts).
     pub(super) count: u64,
     /// Gas charged to block capacity.
@@ -455,6 +543,55 @@ fn compatible(mut expected: TempoBlockEnv, env: &TempoEvmEnv) -> bool {
 impl Draft {
     pub(super) fn matches(&self, env: &TempoEvmEnv, overhead: usize) -> bool {
         compatible(self.environment, env) && overhead + self.tx_bytes <= MAX_RLP_BLOCK_SIZE
+    }
+
+    /// Starts a read-only pool scan. Only the sealed block that consumes this
+    /// draft can receive the result, after its final hash is known.
+    pub(super) fn preselect<P>(
+        &mut self,
+        pool: TempoTransactionPool<P>,
+        runtime: &TaskExecutor,
+        proposer: B256,
+        timestamp: u64,
+    ) -> Option<Receiver<Selection>>
+    where
+        P: StateProviderFactory + ChainSpecProvider<ChainSpec = TempoChainSpec> + Clone + 'static,
+    {
+        let hashes = self.hashes.take()?;
+        let basefee = tempo_t7_next_block_base_fee(self.environment.basefee.to(), self.gas);
+        let started = Instant::now();
+        let (send, receive) = bounded(0);
+        runtime.spawn_blocking_task_fn_detached(move || {
+            if started.elapsed() >= HANDOFF_LIMIT {
+                return;
+            }
+            // Tempo orders by base fee only. The binding round recomputes and
+            // checks it along with the second used for pool validity filtering.
+            let best = pool.best_transactions_for_block(
+                BestTransactionsAttributes::base_fee(basefee),
+                timestamp,
+            );
+            let mut selection = Selection {
+                proposer,
+                timestamp,
+                basefee,
+                mined: hashes.into_iter().collect(),
+                skipped: 0,
+                buffered: Vec::with_capacity(2 * BATCH),
+                best: Box::new(best),
+                started,
+                scan: Duration::ZERO,
+            };
+            selection.scan();
+            metrics::histogram!("tempo_quitter_handoff_scan_seconds").record(selection.scan);
+            // A rendezvous leaves ownership with this task. If consensus
+            // changes parent without consuming the iterator, it expires here.
+            let timeout = HANDOFF_LIMIT.saturating_sub(started.elapsed());
+            if send.send_timeout(selection, timeout).is_err() {
+                metrics::counter!("tempo_quitter_handoff_dropped_total").increment(1);
+            }
+        });
+        Some(receive)
     }
 
     /// Called only on detached results. Never run an EVM transaction or read a provider
@@ -547,6 +684,9 @@ impl Draft {
                 .last()
                 .expect("a successful commit appends one receipt");
             self.reverted += u64::from(!receipt.success);
+            if let Some(hashes) = &mut self.hashes {
+                hashes.push(*tx.hash());
+            }
             self.roots_tx
                 .send((tx, receipt.clone()))
                 .map_err(|_| PayloadBuilderError::MissingPayload)?;
@@ -624,6 +764,8 @@ struct ParentReads {
     hash: DefaultHashBuilder,
     shards: Box<[RwLock<HashMap<(Address, U256), U256>>]>,
     hits: std::sync::atomic::AtomicUsize,
+    opens: std::sync::atomic::AtomicUsize,
+    open_ns: std::sync::atomic::AtomicU64,
 }
 
 impl Default for ParentReads {
@@ -632,6 +774,8 @@ impl Default for ParentReads {
             hash: DefaultHashBuilder::default(),
             shards: (0..PARENT_SHARDS).map(|_| RwLock::default()).collect(),
             hits: Default::default(),
+            opens: Default::default(),
+            open_ns: Default::default(),
         }
     }
 }
@@ -673,9 +817,9 @@ struct History {
 
 struct Round<P> {
     /// Bounded independent reads and redirects for this builder.
-    jobs: Sender<Box<dyn FnOnce() + Send>>,
+    jobs: Sender<BatchJob>,
     /// One warm worker across all parents. A blocked or unavailable lane falls back to jobs.
-    lane: Sender<Box<dyn FnOnce() + Send>>,
+    lane: Sender<BatchJob>,
     /// Maximum submitted batches in one round.
     concurrency: usize,
     target: Queue,
@@ -753,11 +897,31 @@ where
             .map_err(PayloadBuilderError::other)?;
         // Pool snapshotting is independent of BAL decoding and opening the
         // parent state. Both must be ready before dispatch, not one before the other.
-        let (post_state, source, mined, mut best, pool_time, parent_time) = std::thread::scope(
-            |scope| {
+        let (post_state, source, mined, mut best, skipped, pool_time, parent_time) =
+            std::thread::scope(|scope| {
                 let pool_job = scope.spawn(|| {
                     let t = Instant::now();
+                    let basefee = env.block.basefee.to();
                     let transactions = &self.parent.block.body().transactions;
+                    if self.config.quitter_handoff
+                        && let Some(selection) = self.target.take_selection(parent.hash())
+                    {
+                        if selection.matches(
+                            self.parent.proposer, timestamp, basefee, transactions.len(),
+                        ) {
+                            let Selection {
+                                mined, skipped, buffered, best, started, scan, ..
+                            } = selection;
+                            metrics::counter!("tempo_quitter_handoff_hit_total").increment(1);
+                            debug!(target: "payload_builder::quitter", head=%parent.hash(), skipped,
+                                buffered=buffered.len(), ?scan, age=?started.elapsed(), "bound pool handoff");
+                            let best: Box<dyn Iterator<Item = BestTransaction> + Send> =
+                                Box::new(buffered.into_iter().chain(best));
+                            return (mined, best, skipped, t.elapsed());
+                        }
+                        metrics::counter!("tempo_quitter_handoff_stale_total").increment(1);
+                        self.runtime.spawn_drop(selection);
+                    }
                     let mined = if matches!(&self.parent.block, reth_primitives_traits::SealedOrRecoveredBlock::Sealed(_)) {
                         super::encode::mined_hashes(&self.runtime, transactions)
                     } else {
@@ -766,7 +930,7 @@ where
                     let hash_time = t.elapsed();
                     let best = self.pool.best_transactions_for_block(
                         BestTransactionsAttributes::new(
-                            env.block.basefee.to(),
+                            basefee,
                             Some(env.block.blob_basefee.to()),
                         ),
                         timestamp,
@@ -774,7 +938,8 @@ where
 
                     debug!(target:"payload_builder::quitter", head=%parent.hash(), hash_us=hash_time.as_micros(),
                         pool_us=t.elapsed().saturating_sub(hash_time).as_micros(), "prepared parent exclusion set");
-                    (mined, best, t.elapsed())
+                    let best: Box<dyn Iterator<Item = BestTransaction> + Send> = Box::new(best);
+                    (mined, best, 0, t.elapsed())
                 });
                 let t = Instant::now();
                 let mut post_state = Parent::new(
@@ -790,7 +955,7 @@ where
                 let source = post_state.open(&self.provider)?;
 
                 let parent_time = t.elapsed();
-                let (mined, best, pool_time) = pool_job
+                let (mined, best, skipped, pool_time) = pool_job
                     .join()
                     .map_err(|_| PayloadBuilderError::Other("pool snapshot panicked".into()))?;
                 Ok::<_, PayloadBuilderError>((
@@ -798,11 +963,11 @@ where
                     source,
                     mined,
                     best,
+                    skipped,
                     pool_time,
                     parent_time,
                 ))
-            },
-        )?;
+            })?;
         let mut general_left = attrs.general_gas_limit;
         let ctx = self
             .evm_config
@@ -882,7 +1047,7 @@ where
                 let mut spaced = BTreeMap::new();
                 let mut earliest = AddressMap::default();
                 let mut general = VecDeque::<BestTransaction>::new();
-                let mut examined = 0usize;
+                let mut examined = skipped;
                 let mut selected = 0usize;
                 'feed: while selected < MAX_CANDIDATES && !closed.load(Ordering::Relaxed) {
                     let mut batch = Vec::with_capacity(BATCH);
@@ -997,8 +1162,10 @@ where
         let (roots_tx, roots_rx) = super::spawn_roots_task(&self.runtime);
         let pre_execution = ordered.evm().state().bal_builder().cloned();
         let execution = ordered.prepare_execution();
+        let active_batches = Arc::<AtomicBool>::default();
         let old = self.target.0.draft.lock().replace(Draft {
             claimed: false,
+            in_flight: active_batches.clone(),
             parent: head,
             environment: env.block,
             pre_execution,
@@ -1007,6 +1174,7 @@ where
             updates,
             roots_tx,
             roots_rx,
+            hashes: self.config.quitter_handoff.then(Vec::new),
             count: 0,
             payments: 0,
             gas: 0,
@@ -1251,6 +1419,9 @@ where
                     }
                     break;
                 }
+                if inflight == 0 {
+                    active_batches.store(true, Ordering::Relaxed);
+                }
                 inflight += 1;
                 let provider = self.provider.clone();
                 let post_state = post_state.clone();
@@ -1271,9 +1442,10 @@ where
                     }
                 };
                 let span = Span::current();
-                let execute: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let execute: BatchJob = Box::new(move |worker| {
                     let _entered = span.enter();
                     let result = execute_batch(
+                        worker,
                         &provider,
                         &post_state,
                         &evm_config,
@@ -1407,6 +1579,9 @@ where
                         }
                         if last {
                             inflight -= 1;
+                            if inflight == 0 {
+                                active_batches.store(false, Ordering::Relaxed);
+                            }
                         }
                         result?
                     }
@@ -1641,7 +1816,7 @@ where
             chain_build_us=chain_build.as_micros(), saturated_us=saturated.as_micros(), throttled_us=chain_throttled.as_micros(),
             starved_us=pool_starved.as_micros(), longest_wait_us=longest_wait.as_micros(),
             backlog, available, checks, drain_us=retired.elapsed().as_micros(), "speculation service times");
-        debug!(target:"payload_builder::quitter", %head, carried=history.reads.hits.load(Ordering::Relaxed), next=successor, prior_claimed=prior.claimed, prior_count=prior.ready.len(), mined_count, overlap, overlap_pay, submitted, repeat, repeat_pay, "cross parent sample");
+        debug!(target:"payload_builder::quitter", %head, carried=history.reads.hits.load(Ordering::Relaxed), opens=history.reads.opens.load(Ordering::Relaxed), open_us=history.reads.open_ns.load(Ordering::Relaxed)/1000, next=successor, prior_claimed=prior.claimed, prior_count=prior.ready.len(), mined_count, overlap, overlap_pay, submitted, repeat, repeat_pay, "cross parent sample");
         debug!(target: "payload_builder::quitter", %head, ?reasons, ?nanos, ?serial, "conflict matrix");
         debug!(target: "payload_builder::quitter", ?standby, ?writer_time, %head, submitted, bytes, reused, retried, misses, idle_attempts, ?idle_io,
             chain_count, ?chain_time, queued_chain=chain.len(), ?pool_time, ?parent_time, ?setup, ?dispatch, ?busy_wait, ?idle_wait, ?import, ?retry_time, ?publish, ?worker_time,
@@ -1734,7 +1909,7 @@ impl Parent {
     fn open(
         &self,
         provider: &impl StateProviderFactory,
-    ) -> Result<ParentDb<Db<StateProviderDatabase<EvmStateProviderBox>>>, PayloadBuilderError> {
+    ) -> Result<ParentSnapshot, PayloadBuilderError> {
         let state = provider.state_by_block_hash(self.base)?;
         let provider: EvmStateProviderBox = Box::new(state.into_evm_state_provider());
         let mut db = CacheDB::new(Db::new(StateProviderDatabase::new(provider)));
@@ -1942,7 +2117,75 @@ enum Prediction {
     Redirect(Queue),
 }
 
+type ParentSnapshot = ParentDb<Db<StateProviderDatabase<EvmStateProviderBox>>>;
+type BatchJob = Box<dyn FnOnce(&mut WorkerState) + Send>;
+
+/// A snapshot belongs to the worker thread, never to a queued job.
+#[derive(Default)]
+struct WorkerState {
+    /// Immutable parent reads only. Each transaction still uses a fresh read set.
+    source: Option<ParentSnapshot>,
+    /// Trim the cache periodically without reacquiring the provider during a flush.
+    batches: usize,
+}
+
+impl WorkerState {
+    const MAX_BATCHES: usize = 32;
+
+    fn snapshot(
+        &mut self,
+        provider: &impl StateProviderFactory,
+        parent: &Parent,
+    ) -> Result<&mut ParentSnapshot, PayloadBuilderError> {
+        // A view identifies one exact parent and overlay, not just a height. A
+        // re-proposal under a new overlay also starts with a fresh snapshot.
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|db| !Arc::ptr_eq(&db.reads, &parent.reads))
+        {
+            *self = WorkerState::default();
+        }
+        let source = match &mut self.source {
+            Some(source) => source,
+            slot @ None => {
+                let start = Instant::now();
+                let source = slot.insert(parent.open(provider)?);
+                parent.reads.opens.fetch_add(1, Ordering::Relaxed);
+                parent
+                    .reads
+                    .open_ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                source
+            }
+        };
+        // Keep the same consistent read view until this generation retires.
+        // Rotating its raw cache must not detach the incoming BAL or local bundle.
+        if self.batches == Self::MAX_BATCHES {
+            source.db.cache = Cache::default();
+            source
+                .db
+                .insert_block_hash(&U256::from(parent.header.number()), &parent.header.hash());
+            self.batches = 0;
+        }
+        self.batches += 1;
+        Ok(source)
+    }
+}
+
+fn run_worker(jobs: Receiver<BatchJob>) {
+    while let Ok(first) = jobs.recv() {
+        let mut worker = WorkerState::default();
+        first(&mut worker);
+        // Never pin a database reader until the next leader term.
+        while let Ok(job) = jobs.recv_timeout(Duration::from_millis(8)) {
+            job(&mut worker);
+        }
+    }
+}
+
 fn execute_batch(
+    worker: &mut WorkerState,
     provider: &impl StateProviderFactory,
     parent: &Parent,
     config: &TempoEvmConfig,
@@ -1956,7 +2199,7 @@ fn execute_batch(
     if closed.load(Ordering::Relaxed) {
         return Ok(out);
     }
-    let source = parent.open(provider)?;
+    let source = worker.snapshot(provider, parent)?;
     let retry = matches!(
         prediction,
         Prediction::Redirect(_)
@@ -2186,13 +2429,84 @@ impl Database for NoProvider {
 mod tests {
     use super::*;
 
+    use crate::prewarming::tests::test_tx;
     use evm2::block::{
         AccountUpdate,
         bundle_state::{AccountStatus, BundleAccount, StorageSlot},
     };
     use reth_chainspec::ForkCondition;
+    use reth_storage_api::noop::NoopProvider;
     use tempo_chainspec::{TempoHardfork, spec::DEV};
+    use tempo_primitives::TempoPrimitives;
     use test_case::test_case;
+
+    fn selection() -> Selection {
+        Selection {
+            proposer: B256::repeat_byte(1),
+            timestamp: 100,
+            basefee: 12,
+            mined: B256Set::default(),
+            skipped: 0,
+            buffered: Vec::new(),
+            best: Box::new(std::iter::empty()),
+            started: Instant::now(),
+            scan: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn handoff_preserves_order_and_excludes_only_committed_hashes() {
+        let sender = Address::repeat_byte(1);
+        let mut snapshot = selection();
+        let txs = (0..32)
+            .map(|nonce| test_tx(sender, nonce))
+            .collect::<Vec<_>>();
+        snapshot.mined.insert(*txs[0].hash());
+        snapshot.mined.insert(*txs[1].hash());
+        snapshot.best = Box::new(txs.clone().into_iter());
+        snapshot.scan();
+        assert_eq!(snapshot.skipped, 2);
+        assert_eq!(snapshot.buffered.len(), 2 * BATCH);
+        let mut candidates = snapshot.buffered.into_iter().chain(snapshot.best);
+        for expected in &txs[2..] {
+            assert!(Arc::ptr_eq(&candidates.next().unwrap(), expected));
+        }
+        assert!(candidates.next().is_none());
+    }
+
+    #[test]
+    fn handoff_rejects_changes_to_pool_selection_inputs_and_late_delivery() {
+        let mut snapshot = selection();
+        let proposer = snapshot.proposer;
+        assert!(snapshot.matches(proposer, 100, 12, 0));
+        assert!(!snapshot.matches(B256::ZERO, 100, 12, 0));
+        assert!(!snapshot.matches(proposer, 101, 12, 0));
+        assert!(!snapshot.matches(proposer, 100, 13, 0));
+        assert!(!snapshot.matches(proposer, 100, 12, 1));
+        snapshot.started -= HANDOFF_LIMIT;
+        assert!(!snapshot.matches(proposer, 100, 12, 0));
+    }
+
+    #[tokio::test]
+    async fn handoff_is_consumed_once_and_never_waits_for_a_late_scan() {
+        let queue = Queue::default();
+        let runtime = TaskExecutor::test();
+        let hash = B256::repeat_byte(2);
+        let (send, receive) = bounded(1);
+        queue.remember(hash, Arc::default(), Some(receive), &runtime);
+        send.try_send(selection()).unwrap();
+        assert!(queue.take_selection(B256::ZERO).is_none());
+        assert!(queue.take_selection(hash).is_some());
+        assert!(queue.take_selection(hash).is_none());
+
+        let (send, receive) = bounded(0);
+        queue.remember(hash, Arc::default(), Some(receive), &runtime);
+        assert!(queue.take_selection(hash).is_none());
+        assert!(matches!(
+            send.try_send(selection()),
+            Err(crossbeam_channel::TrySendError::Disconnected(_))
+        ));
+    }
 
     #[test_case(false)]
     #[test_case(true)]
@@ -2215,6 +2529,14 @@ mod tests {
         assert!(draft.is_none());
         assert_eq!(attempts, if allow_wait { 2 } else { 1 });
         assert_eq!(pacing.is_zero(), !allow_wait);
+    }
+
+    #[test]
+    fn active_batches_get_a_bounded_grace_period() {
+        assert!(!quiet(Duration::from_millis(5), false));
+        assert!(quiet(Duration::from_millis(6), false));
+        assert!(!quiet(Duration::from_millis(6), true));
+        assert!(quiet(Duration::from_millis(25), true));
     }
 
     #[test]
@@ -2392,6 +2714,62 @@ mod tests {
         assert_eq!(shard.read().len(), READS_PER_SHARD);
     }
 
+    #[test]
+    fn worker_snapshot_is_bounded_and_follows_the_exact_parent() {
+        let provider = NoopProvider::<TempoChainSpec, TempoPrimitives>::new(DEV.clone());
+        let header = SealedHeader::seal_slow(TempoHeader::default());
+        let mut parent = Parent {
+            spending: Default::default(),
+            previous: None,
+            reads: Default::default(),
+            base: header.hash(),
+            header,
+            attrs: TempoNextBlockEnvAttributes {
+                inner: NextBlockEnvAttributes {
+                    timestamp: 1,
+                    suggested_fee_recipient: Address::ZERO,
+                    prev_randao: B256::ZERO,
+                    gas_limit: 30_000_000,
+                    parent_beacon_block_root: Some(B256::ZERO),
+                    withdrawals: Some(Default::default()),
+                    extra_data: Default::default(),
+                    slot_number: None,
+                },
+                general_gas_limit: 10_000_000,
+                shared_gas_limit: 0,
+                timestamp_millis_part: 0,
+                consensus_context: None,
+            },
+            overlay: None,
+        };
+        let mut worker = WorkerState::default();
+        let extra_hash = B256::repeat_byte(11);
+        let db = worker.snapshot(&provider, &parent).unwrap();
+        db.db.insert_block_hash(&U256::ONE, &extra_hash);
+        for _ in 1..WorkerState::MAX_BATCHES {
+            let db = worker.snapshot(&provider, &parent).unwrap();
+            assert_eq!(db.db.cache.block_hashes[&U256::ONE], extra_hash);
+        }
+        let fresh = worker.snapshot(&provider, &parent).unwrap();
+        assert!(fresh.local.is_none());
+        assert!(!fresh.db.cache.block_hashes.contains_key(&U256::ONE));
+        assert_eq!(
+            fresh.db.cache.block_hashes[&U256::ZERO],
+            parent.header.hash()
+        );
+        assert_eq!(parent.reads.opens.load(Ordering::Relaxed), 1);
+
+        // The hash has not changed, but this view now has a local execution result.
+        let output = Arc::new(BlockExecutionOutput::default());
+        parent.overlay = Some(Overlay::Local(output.clone()));
+        let previous = mem::take(&mut parent.reads);
+        let db = worker.snapshot(&provider, &parent).unwrap();
+        assert!(Arc::ptr_eq(db.local.as_ref().unwrap(), &output));
+        assert!(Arc::ptr_eq(&db.reads, &parent.reads));
+        assert_eq!(Arc::strong_count(&previous), 1);
+        assert_eq!(parent.reads.opens.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test]
     async fn local_output_is_shared_only_with_the_matching_child() {
         let runtime = TaskExecutor::test();
@@ -2399,12 +2777,12 @@ mod tests {
         let first = B256::repeat_byte(1);
         let second = B256::repeat_byte(2);
         let output = Arc::new(BlockExecutionOutput::default());
-        queue.remember(first, output.clone(), &runtime);
+        queue.remember(first, output.clone(), None, &runtime);
         assert!(queue.local_output(second).is_none());
         let held = queue.local_output(first).unwrap();
         assert!(Arc::ptr_eq(&held, &output));
 
-        queue.remember(second, Arc::default(), &runtime);
+        queue.remember(second, Arc::default(), None, &runtime);
         assert!(queue.local_output(first).is_none());
         assert!(!Arc::ptr_eq(&held, &queue.local_output(second).unwrap()));
     }

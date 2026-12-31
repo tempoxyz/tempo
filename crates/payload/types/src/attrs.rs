@@ -34,6 +34,10 @@ pub struct TempoPayloadAttributes {
     /// builder should not stop early for block pacing.
     #[serde(skip)]
     payload_build_budget: Option<(Duration, Instant)>,
+    /// Proposal clock origin when this signer also leads the next in-epoch view.
+    /// A local scheduling hint only, never accepted from an engine request.
+    #[serde(skip)]
+    pub local_child_clock: Option<Instant>,
     /// Milliseconds portion of the timestamp.
     timestamp_millis_part: u64,
     /// DKG ceremony data to include in the block's extra_data header field.
@@ -80,6 +84,7 @@ impl TempoPayloadAttributes {
                 target_gas_limit: None,
             },
             payload_build_budget: None,
+            local_child_clock: None,
             timestamp_millis_part,
             extra_data,
             proposer_public_key,
@@ -343,14 +348,17 @@ mod tests {
                 target_gas_limit: None,
             },
             timestamp_millis_part,
+            local_child_clock: Some(Instant::now()),
             ..Default::default()
         };
 
         // Roundtrip
         let json = serde_json::to_string(&attrs).unwrap();
         assert!(json.contains("timestampMillisPart"));
+        assert!(!json.contains("localChildClock"));
 
         let deserialized: TempoPayloadAttributes = serde_json::from_str(&json).unwrap();
+        assert!(deserialized.local_child_clock.is_none());
         assert_eq!(deserialized.inner.timestamp, timestamp);
         assert_eq!(deserialized.timestamp_millis_part, timestamp_millis_part);
 

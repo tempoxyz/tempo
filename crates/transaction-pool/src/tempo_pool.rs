@@ -177,6 +177,22 @@ where
         }
     }
 
+    /// Starts speculation on a locally sealed successor only if the proposal
+    /// it extends is still current. Returns false when another parent or signer
+    /// has taken over. The ordinary consensus notification wins either race.
+    pub fn speculate_on_local_child(&self, child: SpeculationParent) -> bool {
+        self.speculation.send_if_modified(|current| {
+            if !current.as_ref().is_some_and(|parent| {
+                parent.block.hash() == child.block.header().inner.parent_hash
+                    && parent.proposer == child.proposer
+            }) {
+                return false;
+            }
+            *current = Some(child);
+            true
+        })
+    }
+
     /// Subscribes to candidate parents; the builder must check the hash again at proposal time.
     pub fn speculation_parents(&self) -> watch::Receiver<Option<SpeculationParent>> {
         self.speculation.subscribe()
@@ -2500,6 +2516,49 @@ mod tests {
         }]);
         assert_eq!(tx_hashes(&pool.pending_transactions()), [promoted]);
         assert_eq!(events.next().now_or_never(), None);
+    }
+
+    #[test]
+    fn local_child_cannot_displace_a_new_consensus_parent() {
+        let pool = create_test_pool(create_provider_with_tip());
+        let mut parents = pool.speculation_parents();
+        let candidate = |parent_hash, proposer| SpeculationParent {
+            block: SealedBlock::seal_slow(Block {
+                header: TempoHeader {
+                    inner: Header {
+                        parent_hash,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                body: Default::default(),
+            })
+            .into(),
+            access_list: None,
+            proposer,
+            observed_millis: 0,
+        };
+        let key = B256::repeat_byte(1);
+        let parent = candidate(B256::ZERO, key);
+        let child = candidate(parent.block.hash(), key);
+        assert!(!pool.speculate_on_local_child(child.clone()));
+        pool.speculate_on(parent.clone());
+        assert!(!pool.speculate_on_local_child(candidate(parent.block.hash(), B256::ZERO)));
+        assert!(pool.speculate_on_local_child(child.clone()));
+        assert_eq!(
+            parents.borrow_and_update().as_ref().unwrap().block.hash(),
+            child.block.hash()
+        );
+        pool.speculate_on(child.clone());
+        assert!(!parents.has_changed().unwrap());
+
+        let sibling = candidate(B256::repeat_byte(2), key);
+        pool.speculate_on(sibling.clone());
+        assert!(!pool.speculate_on_local_child(child));
+        assert_eq!(
+            parents.borrow().as_ref().unwrap().block.hash(),
+            sibling.block.hash()
+        );
     }
 
     #[test]
