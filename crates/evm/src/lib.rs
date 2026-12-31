@@ -32,7 +32,7 @@ pub use action_replay::{
 };
 pub use assemble::TempoBlockAssembler;
 pub use block::{
-    ExecutorState, TempoBlockExecutor, TempoReceiptBuilder, TempoTxResult,
+    ExecutorState, PreparedExecution, TempoBlockExecutor, TempoReceiptBuilder, TempoTxResult,
     deploy_precompile_at_boundary,
 };
 pub use common::{DkgCeremonyConfig, TempoStateAccess, TempoTx};
@@ -48,6 +48,7 @@ pub use handler::{
     TempoTxResultExt, build_tempo_evm, configurable_account::account_access_gas,
     tempo_execution_config, tempo_opcode_config, tempo_tx_registry,
 };
+pub use instructions::enable_bench_lagged_blockhash;
 pub use transaction::{ExecutionContext, RecoveredTxEnvelope, TempoAaTx, TempoEvmTx, TempoTxEnv};
 pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};
 

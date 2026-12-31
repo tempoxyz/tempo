@@ -46,7 +46,10 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     consensus::{Digest, block::Block},
-    executor::{Config, DeferredCeremonyOutput, ExecutionLayer, Finalized, Mailbox, Marshal, init},
+    executor::{
+        Config, DeferredCeremonyOutput, ExecutionLayer, Finalized, Mailbox, Marshal,
+        ingress::BuiltProposal, init,
+    },
 };
 
 /// The genesis digest all harness chains hang off.
@@ -99,10 +102,15 @@ pub(super) fn make_block_with_proposer(
 pub(super) fn built_payload(block: &Block) -> TempoBuiltPayload {
     let recovered = RecoveredBlock::new_sealed(block.block().clone(), Vec::new());
     TempoBuiltPayload::new(
-        EthBuiltPayload::new(Arc::new(recovered), U256::ZERO, None, None),
+        EthBuiltPayload::new(
+            Arc::new(recovered),
+            U256::ZERO,
+            None,
+            block.execution_data().block_access_list,
+        ),
         None,
-        Duration::ZERO,
-        Duration::ZERO,
+        Duration::from_millis(19),
+        Duration::from_millis(23),
         0,
         EncodedBlock::default(),
     )
@@ -1333,7 +1341,7 @@ where
         &self,
         round: Round,
         parent: Digest,
-    ) -> futures::channel::oneshot::Receiver<TempoBuiltPayload> {
+    ) -> futures::channel::oneshot::Receiver<BuiltProposal> {
         self.build_with_attributes(round, parent, attributes())
     }
 
@@ -1342,7 +1350,7 @@ where
         round: Round,
         parent: Digest,
         attributes: TempoPayloadAttributes,
-    ) -> futures::channel::oneshot::Receiver<TempoBuiltPayload> {
+    ) -> futures::channel::oneshot::Receiver<BuiltProposal> {
         self.request_build(round, parent, attributes, None)
     }
 
@@ -1354,7 +1362,7 @@ where
         parent: Digest,
         attributes: TempoPayloadAttributes,
         deferred_ceremony_output: DeferredCeremonyOutput,
-    ) -> futures::channel::oneshot::Receiver<TempoBuiltPayload> {
+    ) -> futures::channel::oneshot::Receiver<BuiltProposal> {
         self.request_build(round, parent, attributes, Some(deferred_ceremony_output))
     }
 
@@ -1364,7 +1372,7 @@ where
         parent: Digest,
         attributes: TempoPayloadAttributes,
         deferred_ceremony_output: Option<DeferredCeremonyOutput>,
-    ) -> futures::channel::oneshot::Receiver<TempoBuiltPayload> {
+    ) -> futures::channel::oneshot::Receiver<BuiltProposal> {
         let parent_view = if parent == GENESIS {
             0
         } else {
@@ -1388,7 +1396,7 @@ where
         round: Round,
         parent_view: u64,
         parent: Digest,
-    ) -> futures::channel::oneshot::Receiver<TempoBuiltPayload> {
+    ) -> futures::channel::oneshot::Receiver<BuiltProposal> {
         self.mailbox
             .build_proposal(
                 Context {

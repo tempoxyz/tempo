@@ -203,6 +203,9 @@ impl PayloadBench {
                 enable_prewarming: !self.disable_prewarming,
                 skip_state_root: self.skip_state_root,
                 enable_parallel: self.parallel,
+                enable_bal: false,
+                quitter: false,
+                quitter_immediate: false,
             },
             Estimator::new(EstimatorConfig::default()),
         );

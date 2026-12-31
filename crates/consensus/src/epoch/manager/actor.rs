@@ -41,7 +41,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
 use alloy_consensus::BlockHeader as _;
 use commonware_consensus::{
     simplex::{self, config::Floor, elector, scheme::bls12381_threshold::vrf::Scheme},
-    types::{Epoch, EpochDelta, Epocher as _, Height, TermLength, ViewDelta},
+    types::{Epoch, EpochDelta, Epocher as _, Height},
 };
 use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use commonware_macros::select;
@@ -419,18 +419,8 @@ where
 
         info!(boundary_timestamp, "starting simplex engine");
 
-        let engine = if let Some(terms) = self.config.leader_terms {
+        let engine = if let Some(elector) = self.config.round_robin.clone() {
             self.metrics.elector_version.metric().set(2);
-            let elector = elector::RoundRobin::<commonware_cryptography::Sha256>::default();
-            let elector = if terms.length.get() == 1 {
-                elector
-            } else {
-                elector.with_term(
-                    TermLength::new(terms.length),
-                    self.config.time_to_collect_notarizations * 2,
-                    ViewDelta::new(terms.optimistic_views),
-                )
-            };
             self.start_engine(
                 engine_ctx,
                 epoch,

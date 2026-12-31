@@ -9,7 +9,6 @@ use commonware_macros::test_traced;
 use commonware_runtime::{Runner as _, deterministic};
 
 use super::harness::{GENESIS, Harness, built_payload, make_block, round};
-use crate::consensus::Digest;
 
 #[test_traced]
 fn queued_verification_runs_after_a_newer_build() {
@@ -48,8 +47,7 @@ fn queued_verification_runs_after_a_newer_build() {
             .expect("active validation should still be gated");
         assert!(active.await.unwrap().is_some());
         let payload = build.await.expect("the build should complete");
-        let block = payload.into_execution_payload();
-        assert_eq!(Digest(block.hash()), proposal_digest);
+        assert_eq!(payload.block.digest(), proposal_digest);
         assert!(queued.await.unwrap().is_some());
         assert_eq!(
             h.execution.new_payloads(),
@@ -96,8 +94,7 @@ fn a_newer_verification_leaves_a_queued_build_alone() {
             .await
             .expect("the finalized parent should be acknowledged");
         let payload = build.await.expect("the queued build should complete");
-        let block = payload.into_execution_payload();
-        assert_eq!(Digest(block.hash()), proposal.digest());
+        assert_eq!(payload.block.digest(), proposal.digest());
         assert!(verify.await.unwrap().is_some());
         assert_eq!(
             h.execution.new_payloads(),
@@ -191,8 +188,7 @@ fn same_round_verification_waits_for_an_active_build() {
         h.deliver_finalized(b1)
             .await
             .expect("the deferred parent should be acknowledged");
-        let block = payload.into_execution_payload();
-        assert_eq!(Digest(block.hash()), proposal.digest());
+        assert_eq!(payload.block.digest(), proposal.digest());
         assert!(
             h.execution
                 .fcus()

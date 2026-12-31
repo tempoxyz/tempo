@@ -20,6 +20,7 @@ use reth_primitives_traits::{AlloyBlockHeader as _, SealedBlock, SealedHeader};
 use reth_storage_api::HeaderProvider;
 use reth_storage_overlay::OverlayManager;
 use std::sync::Arc;
+use tempo_evm::consensus::validate_sidecar;
 use tempo_payload_types::TempoPayloadAttributes;
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives};
 
@@ -42,7 +43,7 @@ impl PayloadValidator<TempoPayloadTypes> for TempoEngineValidator {
         &self,
         payload: TempoExecutionData,
     ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
-        let TempoExecutionData { block } = payload;
+        let TempoExecutionData { block, .. } = payload;
         Ok(Arc::new(block.into_sealed_block()))
     }
 
@@ -128,6 +129,12 @@ where
         &self,
         payload: TempoExecutionData,
     ) -> Result<SealedBlock<Block>, NewPayloadError> {
+        // Known and buffered payloads skip validate_payload.
+        validate_sidecar(
+            payload.block.header(),
+            payload.block_access_list.as_ref().map(AsRef::as_ref),
+        )
+        .map_err(NewPayloadError::other)?;
         self.inner.convert_payload_to_block(payload)
     }
 
@@ -141,6 +148,19 @@ where
             let block = self.inner.convert_payload_to_block(payload)?;
             return Err(InsertBlockError::new(block, kind).into());
         }
+        // Bad supplemental bytes invalidate this request, not the sealed hash. Reth caches
+        // InsertBlockError against the header and would reject a corrected submission.
+        validate_sidecar(
+            header,
+            payload.block_access_list.as_ref().map(AsRef::as_ref),
+        )
+        .map_err(NewPayloadError::other)?;
+        if header.block_access_list_hash().is_some() && payload.block_access_list.is_none() {
+            // The EL block path rebuilds a committed list even without a sidecar; the
+            // payload path only builds one if the payload supplies the bytes.
+            let block = self.inner.convert_payload_to_block(payload)?;
+            return self.inner.validate_block(block.into(), ctx);
+        }
         self.inner.validate_payload(payload, ctx)
     }
 
@@ -152,6 +172,18 @@ where
         if let Err(kind) = self.validate_header(block.block().sealed_header(), ctx.state()) {
             return Err(InsertBlockError::new(block.split().0, kind).into());
         }
+        // Downloaded sidecars are optional. Rebuild a committed list by execution if
+        // the attachment is unusable; post-execution validation still checks its hash.
+        let block = if validate_sidecar(
+            block.header(),
+            block.data().as_ref().map(|bal| bal.as_raw().as_ref()),
+        )
+        .is_err()
+        {
+            SealedBlockWithAccessList::from_block(block.split().0)
+        } else {
+            block
+        };
         // Reth's downloaded-block path uses its default recovery iterator. A sealed Tempo block
         // without an access-list sidecar can use the same recovery and validation as a payload.
         if block.header().expiring_nonce_root.is_some()
@@ -161,6 +193,7 @@ where
             let (block, _) = block.split();
             let payload = TempoExecutionData {
                 block: Arc::new(block).into(),
+                block_access_list: None,
             };
             return self.inner.validate_payload(payload, ctx);
         }

@@ -73,7 +73,7 @@ struct StubExecutionProviderInner {
     forkchoice_gate: Mutex<Option<oneshot::Receiver<()>>>,
     forkchoice_response: Mutex<Option<Result<ForkchoiceUpdated, BeaconForkChoiceUpdateError>>>,
     // Blocks delivered through new-payload, by height.
-    delivered: Mutex<HashMap<u64, B256>>,
+    delivered: Mutex<HashMap<u64, TempoExecutionData>>,
     // While set, only [`StubExecutionProvider::persist`] moves the durable frontier.
     // Otherwise every delivered block is durable at once.
     manual_frontier: Mutex<Option<u64>>,
@@ -142,6 +142,11 @@ impl StubExecutionProvider {
         release
     }
 
+    /// The payload passed to the engine for this height.
+    pub(super) fn delivered(&self, height: u64) -> TempoExecutionData {
+        self.inner.delivered.lock()[&height].clone()
+    }
+
     pub(super) fn payload_count(&self) -> usize {
         self.inner.payloads.load(Ordering::SeqCst)
     }
@@ -198,7 +203,7 @@ impl FinalizedBlockProvider for StubExecutionProvider {
             .delivered
             .lock()
             .get(&height)
-            .copied()
+            .map(|payload| payload.block.hash())
             .unwrap_or_default();
         Ok(BlockNumHash::new(height, hash))
     }
@@ -217,7 +222,7 @@ impl ExecutionEngine for StubExecutionProvider {
         self.inner
             .delivered
             .lock()
-            .insert(payload.block.number(), payload.block.hash());
+            .insert(payload.block.number(), payload);
         let rejected = self.inner.reject_payloads.load(Ordering::SeqCst);
         async move {
             let status = if rejected {

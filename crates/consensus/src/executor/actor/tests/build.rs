@@ -4,13 +4,14 @@
 use commonware_cryptography::Digestible as _;
 use std::{sync::Arc, time::Duration};
 
-use alloy_primitives::{B256, Bytes};
+use alloy_primitives::{B256, Bytes, bytes};
 use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatusEnum};
 use commonware_macros::test_traced;
 use commonware_runtime::{Runner as _, deterministic};
 use eyre::eyre;
 use futures::FutureExt as _;
 use parking_lot::Mutex;
+use reth_primitives_traits::SealedBlock;
 use tempo_payload_types::TempoPayloadAttributes;
 use tempo_primitives::TempoConsensusContext;
 use tokio::sync::oneshot;
@@ -21,7 +22,11 @@ use super::harness::{
 };
 use tempo_dkg_onchain_artifacts::{CeremonyOutput, OnchainDkgOutcome};
 
-use crate::{consensus::Digest, executor::DeferredCeremonyOutput};
+use crate::{
+    consensus::{Block, Digest},
+    executor::DeferredCeremonyOutput,
+    test_utils::with_access_list,
+};
 
 #[test_traced]
 fn building_on_an_unfinalized_head_leaves_forkchoice_unchanged() {
@@ -61,10 +66,11 @@ fn building_on_an_unfinalized_head_leaves_forkchoice_unchanged() {
 
 #[test_traced]
 fn pending_payload_job_is_delivered() {
-    deterministic::Runner::default().start(|context| async move {
+    crate::consensus::block::tests::run_benchmark(|context| async move {
         let h = Harness::start_at_genesis(&context);
 
-        let proposal = make_block(1, 1, GENESIS);
+        let sidecar = bytes!("0xc0");
+        let proposal = with_access_list(make_block(1, 1, GENESIS), sidecar.clone());
         let digest = proposal.digest();
         let build = h.build(round(1), GENESIS);
         h.wait_until(|| {
@@ -79,8 +85,16 @@ fn pending_payload_job_is_delivered() {
         h.execution
             .deliver_payload(payload_id, built_payload(&proposal));
         let payload = build.await.expect("payload should be delivered");
-        let block = payload.into_execution_payload();
-        assert_eq!(Digest(block.hash()), digest);
+        assert_eq!(payload.block.digest(), digest);
+        assert_eq!(
+            payload.block.execution_data().block_access_list,
+            Some(sidecar)
+        );
+        assert_eq!(payload.validation_work_duration, Duration::from_millis(19));
+        assert_eq!(
+            payload.validation_latency_duration,
+            Duration::from_millis(23)
+        );
         assert!(h.execution.pending_payload_jobs().is_empty());
         assert!(h.execution.canceled_payload_jobs().is_empty());
 
@@ -95,6 +109,22 @@ fn pending_payload_job_is_delivered() {
             .expect("next build should complete on the retained or fetched parent");
         assert_eq!(h.execution.head(), digest);
         assert!(h.marshal.subscribe_log().is_empty());
+    });
+}
+
+#[test_traced]
+fn invalid_local_commitment_never_reaches_the_proposer() {
+    deterministic::Runner::default().start(|context| async move {
+        let h = Harness::start_at_genesis(&context);
+        let mut proposal = make_block(1, 1, GENESIS).block().clone().unseal();
+        proposal.header.inner.transactions_root = B256::repeat_byte(42);
+        let invalid = Block::from_execution_block_unchecked(SealedBlock::seal_slow(proposal));
+        h.execution.script_built_payload(built_payload(&invalid));
+        assert_eq!(
+            h.build(round(1), GENESIS).await.unwrap_err(),
+            futures::channel::oneshot::Canceled
+        );
+        assert!(h.execution.pending_payload_jobs().is_empty());
     });
 }
 
@@ -173,8 +203,7 @@ fn build_delivers_its_parent_before_queued_finalization() {
             .await
             .expect("finalized block should be acknowledged");
 
-        let block = payload.into_execution_payload();
-        assert_eq!(Digest(block.hash()), proposal.digest());
+        assert_eq!(payload.block.digest(), proposal.digest());
         assert!(
             h.execution.fcus().contains(&(d1, GENESIS, true)),
             "the build FCU uses delivered finality, not the network tip",
@@ -419,13 +448,11 @@ fn latest_queued_build_survives_while_the_active_build_finishes() {
             .send(())
             .expect("new requests must not cancel active delivery");
         let payload = first.await.expect("the active build should complete");
-        let block = payload.into_execution_payload();
-        assert_eq!(Digest(block.hash()), first_proposal.digest());
+        assert_eq!(payload.block.digest(), first_proposal.digest());
         let payload = latest
             .await
             .expect("the latest queued build should complete next");
-        let block = payload.into_execution_payload();
-        assert_eq!(Digest(block.hash()), proposal.digest());
+        assert_eq!(payload.block.digest(), proposal.digest());
         assert_eq!(
             h.execution.fcus(),
             vec![

@@ -17,6 +17,8 @@ use tracing::debug_span;
 #[derive(Metrics, Clone)]
 #[metrics(scope = "tempo_payload_builder")]
 pub(crate) struct TempoPayloadBuilderMetrics {
+    /// Size of the canonical EIP-7928 sidecar in bytes.
+    pub(crate) bal_bytes: Histogram,
     /// Block time in milliseconds.
     pub(crate) block_time_millis: Histogram,
     /// Block time in milliseconds.
@@ -123,6 +125,12 @@ impl BlockBuildStopReason {
 }
 
 impl TempoPayloadBuilderMetrics {
+    /// Counts built lists left off the wire because they would exceed a block limit.
+    pub(crate) fn inc_bal_omitted(&self, reason: &'static str) {
+        metrics::counter!("tempo_payload_builder_bal_omitted_total", "reason" => reason)
+            .increment(1);
+    }
+
     /// Increments the unified pool transaction skip counter with the given reason label.
     ///
     /// Note: `mark_invalid` may also prune descendant transactions from the iterator,

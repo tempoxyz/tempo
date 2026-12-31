@@ -123,11 +123,24 @@ pub(crate) async fn instantiate(
 #[cfg(test)]
 mod tests {
     use super::max_message_size;
+    use crate::consensus::block::{configure_admission, tests::TEST_ADMISSION};
+    use tempo_chainspec::spec::{DEV, MODERATO};
 
     /// Pins the derived limit so any change to it, from Tempo or a commonware upgrade, is
     /// reviewed: all peers must agree on it.
     #[test]
     fn max_message_size_for_20_validators_is_pinned() {
-        assert_eq!(max_message_size(commonware_utils::NZU32!(20)), 8_388_780);
+        let peers = commonware_utils::NZU32!(20);
+        TEST_ADMISSION.sync_scope(Default::default(), || {
+            assert_eq!(max_message_size(peers), 8_388_780);
+            configure_admission(&DEV).unwrap();
+            assert_eq!(max_message_size(peers), 16_777_392);
+            let err = configure_admission(&MODERATO).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "cannot change consensus block admission while the process is running"
+            );
+        });
+        assert_eq!(max_message_size(peers), 8_388_780);
     }
 }

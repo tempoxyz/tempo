@@ -1511,13 +1511,20 @@ pub struct BlockExpiringNonces {
     timestamp: u64,
     spec: TempoHardfork,
     authoritative: bool,
+    /// Replay state that moves with the committed prefix during payload construction.
+    pub(crate) committed: CommittedNonces,
+    speculative: Option<Arc<SpeculativeReplay>>,
+}
+
+/// The ordered entries, their staging key inputs and the set used to check the next transaction.
+#[derive(Debug, Default)]
+pub(crate) struct CommittedNonces {
     entries: smallvec::SmallVec<[ExpiringNonce; 4]>,
     tx_hashes: Vec<B256>,
     /// T16+: the parent's set with this block's expired buckets dropped, loaded on first use.
     base: Option<ExpiringNonceSet>,
     /// T16+: entries committed earlier in this block.
     pending: HashSet<ExpiringNonce>,
-    speculative: Option<Arc<SpeculativeReplay>>,
 }
 
 impl Default for BlockExpiringNonces {
@@ -1533,10 +1540,7 @@ impl Default for BlockExpiringNonces {
             timestamp: 0,
             spec: TempoHardfork::default(),
             authoritative: false,
-            entries: smallvec::SmallVec::new(),
-            tx_hashes: Vec::new(),
-            base: None,
-            pending: HashSet::new(),
+            committed: CommittedNonces::default(),
             speculative: None,
         }
     }
@@ -1556,12 +1560,6 @@ impl BlockExpiringNonces {
         frozen_window: bool,
     ) -> Self {
         let authoritative = spec.is_t16();
-        let speculative = if authoritative {
-            ctx.block_hash
-                .and_then(|h| sets.as_ref()?.take_speculative(h))
-        } else {
-            None
-        };
         Self {
             sets,
             frozen_window: authoritative && frozen_window,
@@ -1572,11 +1570,8 @@ impl BlockExpiringNonces {
             timestamp,
             spec,
             authoritative,
-            entries: smallvec::SmallVec::new(),
-            tx_hashes: Vec::new(),
-            base: None,
-            pending: HashSet::new(),
-            speculative,
+            committed: CommittedNonces::default(),
+            speculative: None,
         }
     }
 
@@ -1590,7 +1585,7 @@ impl BlockExpiringNonces {
     /// A parent set derived before T16 is replaced by an empty set: the first T16 block starts
     /// from empty. An unknown parent set fails the block.
     fn base(&mut self) -> Result<&mut ExpiringNonceSet, BlockExecutionError> {
-        if self.base.is_none() {
+        if self.committed.base.is_none() {
             let sets = self
                 .sets
                 .as_ref()
@@ -1603,9 +1598,9 @@ impl BlockExpiringNonces {
             })?;
             // The replay check only queries membership; finish computes the new commitment.
             set.drop_expired(self.timestamp);
-            self.base = Some(set);
+            self.committed.base = Some(set);
         }
-        Ok(self.base.as_mut().expect("loaded above"))
+        Ok(self.committed.base.as_mut().expect("loaded above"))
     }
 
     /// T16+: rejects `entry` of transaction `tx_hash` if the set already holds it, or, in the
@@ -1626,10 +1621,18 @@ impl BlockExpiringNonces {
             trace!(target: "evm::expiring_nonces", ?tx_hash, hash = %entry.hash, "Rejecting: replay of a pre-T16 expiring nonce");
             return Err(ExpiringNonceReplayError::block_error(tx_hash));
         }
-        if self.sets.is_none() {
+        let Some(sets) = &self.sets else {
             return Ok(());
+        };
+        let i = self.committed.entries.len();
+        // BAL workers share the sealed block context but never commit. Only the ordered
+        // executor should claim the trie work started during sender recovery.
+        if i == 0
+            && self.speculative.is_none()
+            && let Some(hash) = self.block_hash
+        {
+            self.speculative = sets.take_speculative(hash);
         }
-        let i = self.entries.len();
         let known_absent = self.speculative.as_ref().is_some_and(|job| {
             if let Some(checked) = &job.checked_absence
                 && checked
@@ -1645,10 +1648,10 @@ impl BlockExpiringNonces {
             }
             job.result.get().and_then(|(entries, _)| entries.get(i)) == Some(entry)
         });
-        let already_committed = if self.entries.len() <= 4 {
-            self.entries.contains(entry)
+        let already_committed = if i <= 4 {
+            self.committed.entries.contains(entry)
         } else {
-            self.pending.contains(entry)
+            self.committed.pending.contains(entry)
         };
         let replay = already_committed || (!known_absent && self.base()?.contains(entry));
         if replay {
@@ -1660,21 +1663,22 @@ impl BlockExpiringNonces {
 
     /// Records the entry of committed transaction `tx_hash`.
     pub fn record(&mut self, tx_hash: B256, entry: ExpiringNonce) {
-        if self.authoritative && self.entries.len() >= 4 {
-            if self.entries.len() == 4 {
-                self.pending.extend(self.entries.iter().copied());
+        let committed = &mut self.committed;
+        if self.authoritative && committed.entries.len() >= 4 {
+            if committed.entries.len() == 4 {
+                committed.pending.extend(committed.entries.iter().copied());
             }
-            self.pending.insert(entry);
+            committed.pending.insert(entry);
         }
-        self.entries.push(entry);
+        committed.entries.push(entry);
         if self.block_hash.is_none() {
-            self.tx_hashes.push(tx_hash);
+            committed.tx_hashes.push(tx_hash);
         }
     }
 
     /// Returns the entries recorded so far, in commit order.
     pub fn entries(&self) -> &[ExpiringNonce] {
-        &self.entries
+        &self.committed.entries
     }
 
     /// Derives and stores the block's set. From T16 returns its root, after checking it against a
@@ -1684,7 +1688,12 @@ impl BlockExpiringNonces {
             return Ok(None);
         };
         if !self.authoritative {
-            if let Some(set) = sets.derive(self.parent_hash, self.timestamp, &self.entries, false) {
+            if let Some(set) = sets.derive(
+                self.parent_hash,
+                self.timestamp,
+                &self.committed.entries,
+                false,
+            ) {
                 self.store(set);
             }
             return Ok(None);
@@ -1694,16 +1703,16 @@ impl BlockExpiringNonces {
             .speculative
             .as_ref()
             .and_then(|job| job.result.get())
-            .filter(|(entries, _)| entries.as_slice() == self.entries.as_slice());
+            .filter(|(entries, _)| entries.as_slice() == self.committed.entries.as_slice());
         let set = if let Some((_, set)) = ready {
             set.clone()
         } else if let Some((set, _)) = self.speculative.as_ref().and_then(|job| {
             let short = job.short.as_ref()?;
-            if job.entries.len() != self.entries.len()
+            if job.entries.len() != self.committed.entries.len()
                 || job
                     .entries
                     .iter()
-                    .zip(&self.entries)
+                    .zip(&self.committed.entries)
                     .any(|(expected, confirmed)| expected.get() != Some(confirmed))
             {
                 return None;
@@ -1713,7 +1722,7 @@ impl BlockExpiringNonces {
             set
         } else {
             let mut set = std::mem::take(self.base()?);
-            set.apply_checked(self.timestamp, &self.entries)
+            set.apply_checked(self.timestamp, &self.committed.entries)
                 .map_err(BlockExecutionError::other)?;
             set
         };
@@ -1738,7 +1747,7 @@ impl BlockExpiringNonces {
         match self.block_hash {
             Some(block_hash) => sets.insert(block_hash, self.number, set),
             None => sets.stage(
-                staged_key(self.parent_hash, self.timestamp, &self.tx_hashes),
+                staged_key(self.parent_hash, self.timestamp, &self.committed.tx_hashes),
                 self.number,
                 set,
             ),
@@ -1920,6 +1929,51 @@ mod tests {
             hash: keccak256(seed.to_be_bytes()),
             valid_before,
         }
+    }
+
+    #[test_case::test_case(1)]
+    #[test_case::test_case(2)]
+    fn ready_replay_verifies_header_against_committed_entries(committed_seed: u64) {
+        let sets = ExpiringNonceSets::default();
+        let block_hash = B256::repeat_byte(1);
+        let spec = TempoHardfork::T16;
+        let parent = sets.empty().for_block(true);
+        sets.insert(B256::ZERO, 0, parent.clone());
+        let job = sets
+            .prepare_speculative(block_hash, B256::ZERO, 100, spec, 1, &[Some(110)])
+            .unwrap();
+        let prepared = entry(1, 110);
+        let mut ready = parent;
+        assert!(ready.apply_one(100, prepared, true));
+        job.result
+            .set((smallvec::smallvec![prepared], ready))
+            .unwrap();
+
+        let mut block = BlockExpiringNonces {
+            sets: Some(sets.clone()),
+            block_hash: Some(block_hash),
+            header_root: Some(B256::ZERO),
+            number: 1,
+            timestamp: 100,
+            spec,
+            authoritative: true,
+            ..Default::default()
+        };
+        let committed = entry(committed_seed, 110);
+        block
+            .check(B256::ZERO, &committed, |_| unreachable!())
+            .unwrap();
+        block.record(B256::ZERO, committed);
+        let computed = reference_root(&[committed]);
+        let error = block.finish().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "expiring nonce root mismatch: header {:?}, computed {computed}",
+                Some(B256::ZERO)
+            )
+        );
+        assert!(!sets.contains(block_hash));
     }
 
     /// Root computed from scratch with `HashBuilder` for every level.

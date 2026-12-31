@@ -6,6 +6,7 @@
 mod encode;
 mod metrics;
 mod prewarming;
+mod quitter;
 
 use crossbeam_channel::Sender;
 use reth_trie_common::ordered_root::OrderedTrieRootEncodedBuilder;
@@ -19,6 +20,7 @@ use crate::{
     prewarming::{BestTransactionsPrewarming, PrewarmedTransaction, PrewarmingExecutionContext},
 };
 use alloy_consensus::{BlockHeader as _, TxReceipt};
+use alloy_eip7928::bal::Bal;
 use alloy_eips::{eip1559::calculate_block_gas_limit, eip2718::Encodable2718};
 use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
 use alloy_rlp::Encodable;
@@ -47,7 +49,7 @@ use reth_storage_api::{
 };
 use reth_tasks::TaskExecutor;
 use reth_transaction_pool::{
-    BestTransactions, BestTransactionsAttributes, PoolTransaction,
+    BestTransactions, BestTransactionsAttributes, PoolTransaction, TransactionPool,
     error::InvalidPoolTransactionError,
 };
 use std::{
@@ -58,7 +60,8 @@ use std::{
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardforks, spec::SYSTEM_TX_COUNT};
 use tempo_evm::{
     StorageActionReplayError, TempoEvmConfig, TempoInvalidTransaction, TempoNextBlockEnvAttributes,
-    TempoStateAccess, TempoTxResult, consensus::MAX_BLOCK_TRANSACTIONS,
+    TempoStateAccess, TempoTxResult,
+    consensus::{MAX_BAL_BYTES, MAX_BLOCK_TRANSACTIONS},
 };
 use tempo_payload_types::{
     Estimator, TempoBuiltPayload, TempoPayloadAttributes, ValidationLatencyWorkload,
@@ -89,6 +92,8 @@ enum PayloadTransactions {
     Sequential(StateAwareBestTransactions<Box<dyn BestTransactions<Item = BestTransaction>>>),
     Prewarming(StateAwareBestTransactions<BestTransactionsPrewarming>),
     Parallel(BestTransactionsPrewarming),
+    /// A pool-built prefix has already been installed. Never fetch or execute more work.
+    Frozen,
 }
 
 impl PayloadTransactions {
@@ -98,6 +103,7 @@ impl PayloadTransactions {
             Self::Sequential(txs) => txs.next().map(PrewarmedTransaction::without_replay),
             Self::Prewarming(txs) => txs.next(),
             Self::Parallel(planner) => planner.next(),
+            Self::Frozen => None,
         }
     }
 
@@ -107,6 +113,7 @@ impl PayloadTransactions {
             Self::Sequential(txs) => txs.mark_invalid(&tx.tx, kind),
             Self::Prewarming(txs) => txs.mark_invalid(tx, kind),
             Self::Parallel(prewarming) => prewarming.mark_invalid(tx, kind),
+            Self::Frozen => {}
         }
     }
 
@@ -117,7 +124,7 @@ impl PayloadTransactions {
         match self {
             Self::Sequential(txs) => txs.on_new_result(result),
             Self::Prewarming(txs) => txs.on_new_result(result),
-            Self::Parallel(_) => {
+            Self::Parallel(_) | Self::Frozen => {
                 // Parallel does not use state-aware best transactions iterator.
             }
         }
@@ -138,6 +145,8 @@ pub struct TempoPayloadBuilder<Provider> {
     /// One [`tempo_payload_types::BuildPlan`] is taken from it per paced build,
     /// and the finished build's replayable work is reported back to it.
     estimator: Estimator,
+    /// The local speculative builder, shared across all payload jobs.
+    quitter: Option<quitter::Queue>,
 }
 
 /// Runtime settings for the Tempo payload builder.
@@ -157,6 +166,12 @@ pub struct TempoPayloadBuilderConfig {
     pub skip_state_root: bool,
     /// Whether to enable speculative parallel payload-builder planning.
     pub enable_parallel: bool,
+    /// Generate EIP-7928 commitments and send the corresponding access lists at T16.
+    pub enable_bal: bool,
+    /// Use a matching prepared prefix for T16 proposals, or build normally on a miss.
+    pub quitter: bool,
+    /// Detach the prepared prefix at claim instead of streaming during consensus pacing.
+    pub quitter_immediate: bool,
 }
 
 impl TempoPayloadBuilderConfig {
@@ -178,7 +193,11 @@ impl TempoPayloadBuilderConfig {
     }
 }
 
-impl<Provider> TempoPayloadBuilder<Provider> {
+impl<Provider> TempoPayloadBuilder<Provider>
+where
+    Provider:
+        StateProviderFactory + ChainSpecProvider<ChainSpec = TempoChainSpec> + Clone + 'static,
+{
     /// Creates a builder that paces builds with a `payload_build_budget` using
     /// `estimator`.
     ///
@@ -192,7 +211,17 @@ impl<Provider> TempoPayloadBuilder<Provider> {
         config: TempoPayloadBuilderConfig,
         estimator: Estimator,
     ) -> Self {
+        let quitter = config.quitter.then(|| {
+            quitter::Queue::start(
+                pool.clone(),
+                provider.clone(),
+                executor.clone(),
+                evm_config.clone(),
+                config,
+            )
+        });
         Self {
+            quitter,
             pool,
             provider,
             executor,
@@ -282,7 +311,7 @@ where
         } = args;
         let PayloadConfig {
             parent_header,
-            attributes,
+            mut attributes,
             payload_id,
             ..
         } = config;
@@ -300,7 +329,75 @@ where
         let start = Instant::now();
         // Snapshot before setup: the stop decision already charges start.elapsed().
         let payload_build_budget = attributes.payload_build_budget();
+        let queue = self.quitter.as_ref().filter(|_| {
+            payload_build_budget.is_some()
+                && self
+                    .provider
+                    .chain_spec()
+                    .is_t16_active_at_timestamp(attributes.timestamp)
+        });
+        // A rootless build has no stream of trie updates. Always hash the finished
+        // bundle for persistence, even if the engine supplied a root handle.
+        if self.config.skip_state_root {
+            state_root_handle = None;
+        }
+        let mut hook = state_root_handle
+            .as_mut()
+            .map(|handle| handle.take_state_hook());
+        // Consensus builds carry a remaining proposal budget. When present, the
+        // builder stops pool tx execution before projected proposer and validator
+        // work would consume that window.
+        // Snapshot the shared estimator once so every stop decision in this
+        // build uses the same multiplier, dry build finish and validation feedback.
+        let build_plan =
+            payload_build_budget.map(|build_budget| self.estimator.build_plan(start, build_budget));
+        let validation_latency = build_plan.and_then(|plan| plan.validation_latency());
+        let mut streamed = false;
+        let mut pacing = Duration::ZERO;
+        let prepared = queue.and_then(|queue| {
+            // Debug rootless builds have no trie receiver, but retain the
+            // same proposal budget and stop-on-quiet rule as rooted builds.
+            let available =
+                !self.config.quitter_immediate && (hook.is_some() || self.config.skip_state_root);
+            let plan = build_plan?;
+            let budget = plan.build_budget;
+            let wait_for_prefix = available && self.pool.pool_size().pending != 0;
+            queue.take(
+                &parent_header,
+                &mut attributes,
+                self.evm_config.chain_spec(),
+                |draft, idle| {
+                    let elapsed = start.elapsed();
+                    if !available || cancel.is_cancelled() || elapsed >= budget / 2 {
+                        return false;
+                    }
+                    let Some(draft) = draft else {
+                        return wait_for_prefix
+                            && elapsed < (budget / 4).min(Duration::from_millis(90));
+                    };
+                    let workload = ValidationLatencyWorkload::new(draft.gas, draft.count as usize);
+                    let replay = validation_latency
+                        .and_then(|v| v.estimate(workload))
+                        .unwrap_or(budget / 2);
+                    // Validation of a prepared prefix can cost much more than
+                    // detaching it. Reserve the uncapped estimate as well.
+                    let decision = plan.decision(elapsed, idle, workload);
+                    !plan.exhausted(&decision)
+                        && elapsed.saturating_add(plan.dry_finish()) < budget.saturating_sub(replay)
+                },
+                &mut pacing,
+                |updates| {
+                    if let Some(hook) = hook.as_mut() {
+                        streamed = true;
+                        for update in updates {
+                            hook.on_state(update);
+                        }
+                    }
+                },
+            )
+        });
 
+        let freeze_elapsed = start.elapsed();
         let block_time_millis =
             (attributes.timestamp_millis() - parent_header.timestamp_millis()) as f64;
         self.metrics.block_time_millis.record(block_time_millis);
@@ -439,20 +536,84 @@ where
 
         check_cancel!();
 
-        if let Some(handle) = state_root_handle.as_mut() {
-            let mut hook = handle.take_state_hook();
+        let mut prepared = match prepared {
+            Some(draft)
+                if draft.count != 0
+                    && draft.matches(&prewarm_evm_env, estimated_rlp_block_size) =>
+            {
+                Some(draft)
+            }
+            Some(stale) => {
+                // Fall back to the current pool, not the stale transaction list.
+                ::metrics::counter!("tempo_quitter_stale_total").increment(1);
+                self.executor.spawn_drop(stale);
+                None
+            }
+            None => None,
+        };
+        // Stream exactly one pre-execution update: either the matching one from the
+        // draft or the one produced by normal execution, never both.
+        if streamed && prepared.is_none() {
+            // A competing parent or a different final environment invalidates
+            // the tentative root, not just the detached execution result.
+            drop(hook.take());
+            state_root_handle = None;
+        }
+        if prepared.is_none()
+            && let Some(mut hook) = hook.take()
+        {
             executor.set_state_hook(move |state| hook.on_state(state));
         }
 
+        if hardfork.is_t16() && (self.config.enable_bal || self.config.quitter) {
+            executor.enable_block_access_list_builder();
+        }
         executor.apply_pre_execution_changes().map_err(|err| {
             warn!(%err, "failed to apply pre-execution changes");
             PayloadBuilderError::Internal(err.into())
         })?;
         check_cancel!();
 
+        // The pre-execution seed (including the validator lookup and the history
+        // write) must agree with the real proposer even if the predicted header matched.
+        if prepared.as_ref().is_some_and(|draft| {
+            draft.pre_execution.as_ref() != executor.evm().state().bal_builder()
+        }) {
+            ::metrics::counter!("tempo_quitter_pre_execution_mismatch_total").increment(1);
+            self.executor.spawn_drop(prepared.take());
+            // The regular builder must hash the entire bundle, including pre-execution.
+            drop(hook.take());
+            state_root_handle = None;
+        }
         debug!("building new payload");
 
-        let (roots_tx, roots_rx) = self.spawn_roots_task();
+        let is_quitter = prepared.is_some();
+        if queue.is_some() && !is_quitter {
+            ::metrics::counter!("tempo_quitter_fallback_total").increment(1);
+        }
+        let (roots_tx, roots_rx) = if let Some(mut draft) = prepared.take() {
+            if let Some(mut hook) = hook {
+                for update in draft.updates.lock().drain() {
+                    hook.on_state(update);
+                }
+                executor.set_state_hook(move |state| hook.on_state(state));
+            }
+            executor.swap_execution(&mut draft.execution);
+            cumulative_gas_used = draft.gas;
+            cumulative_state_gas_used = draft.state_gas;
+            non_payment_gas_used = draft.general_gas;
+            total_fees = draft.fees;
+            estimated_rlp_block_size += draft.tx_bytes;
+            pool_transactions_included = draft.count;
+            pool_transactions_yielded = draft.count;
+            parallel_transactions_executed = draft.count;
+            payment_transactions = draft.payments;
+            reverted_transactions = draft.reverted;
+            self.executor.spawn_drop(draft.updates);
+            (draft.roots_tx, draft.roots_rx)
+        } else {
+            spawn_roots_task(&self.executor)
+        };
 
         if is_osaka && estimated_rlp_block_size > MAX_RLP_BLOCK_SIZE {
             return Err(PayloadBuilderError::other(ConsensusError::BlockTooLarge {
@@ -462,39 +623,43 @@ where
         }
 
         let pool_fetch_start = Instant::now();
-        let raw_best_txs = best_txs(
-            BestTransactionsAttributes::new(
-                executor.evm().block().basefee.to(),
-                Some(executor.evm().block().blob_basefee.to()),
-            ),
-            executor.evm().block().timestamp.to(),
-        );
-        let prewarm_ctx = PrewarmingExecutionContext::new(
-            self.provider.clone(),
-            self.executor.clone(),
-            execution_cache,
-            parent_header.hash(),
-            prewarm_evm_env,
-            self.evm_config.clone(),
-            self.config.enable_parallel,
-        );
-        let mut best_txs = if self.config.enable_prewarming {
-            if self.config.enable_parallel {
-                PayloadTransactions::Parallel(BestTransactionsPrewarming::new(
-                    prewarm_ctx,
-                    raw_best_txs,
-                ))
+        let mut best_txs = if is_quitter {
+            PayloadTransactions::Frozen
+        } else {
+            let raw_best_txs = best_txs(
+                BestTransactionsAttributes::new(
+                    executor.evm().block().basefee.to(),
+                    Some(executor.evm().block().blob_basefee.to()),
+                ),
+                executor.evm().block().timestamp.to(),
+            );
+            let prewarm_ctx = PrewarmingExecutionContext::new(
+                self.provider.clone(),
+                self.executor.clone(),
+                execution_cache,
+                parent_header.hash(),
+                prewarm_evm_env,
+                self.evm_config.clone(),
+                self.config.enable_parallel,
+            );
+            if self.config.enable_prewarming {
+                if self.config.enable_parallel {
+                    PayloadTransactions::Parallel(BestTransactionsPrewarming::new(
+                        prewarm_ctx,
+                        raw_best_txs,
+                    ))
+                } else {
+                    PayloadTransactions::Prewarming(StateAwareBestTransactions::new(
+                        BestTransactionsPrewarming::new(prewarm_ctx, raw_best_txs),
+                        hardfork.fallback_fee_tokens(),
+                    ))
+                }
             } else {
-                PayloadTransactions::Prewarming(StateAwareBestTransactions::new(
-                    BestTransactionsPrewarming::new(prewarm_ctx, raw_best_txs),
+                PayloadTransactions::Sequential(StateAwareBestTransactions::new(
+                    Box::new(raw_best_txs),
                     hardfork.fallback_fee_tokens(),
                 ))
             }
-        } else {
-            PayloadTransactions::Sequential(StateAwareBestTransactions::new(
-                Box::new(raw_best_txs),
-                hardfork.fallback_fee_tokens(),
-            ))
         };
         self.metrics
             .pool_fetch_duration_seconds
@@ -505,20 +670,11 @@ where
         let mut skipped_oversized_block = false;
         let mut invalid_pool_transaction_execution_attempts = 0u64;
         let mut normal_transaction_fill_idle_elapsed = Duration::ZERO;
-        // Consensus builds carry a remaining proposal budget. When present, the
-        // builder stops pool tx execution before projected proposer and validator
-        // work would consume that window.
-        // Snapshot the shared estimator once so every stop decision in this
-        // build uses the same multiplier, dry build finish and validation feedback.
-        let build_plan = payload_build_budget
-            .map(|build_budget| self.estimator.build_plan(Instant::now(), build_budget));
-        let validation_latency = build_plan.and_then(|plan| plan.validation_latency());
         // T16+ (TIP-1173): the parent's expiring nonce set. Pool maintenance can lag the next
         // build by a block, so the pool still offers transactions the parent included; skip them
         // with a set lookup instead of an executor round-trip each.
         let spec = evm_env_spec;
-        let parent_expiring_nonces = spec
-            .is_t16()
+        let parent_expiring_nonces = (!is_quitter && spec.is_t16())
             .then(|| {
                 self.evm_config
                     .expiring_nonce_sets()
@@ -536,7 +692,7 @@ where
                 );
                 let budget_decision = plan.decision(
                     elapsed,
-                    normal_transaction_fill_idle_elapsed,
+                    normal_transaction_fill_idle_elapsed + pacing,
                     current_workload,
                 );
                 if plan.exhausted(&budget_decision) {
@@ -566,7 +722,10 @@ where
             }
 
             let Some(mut pool_tx) = best_txs.next() else {
-                if payload_build_budget.is_some() && cumulative_gas_used < block_gas_limit {
+                if !is_quitter
+                    && payload_build_budget.is_some()
+                    && cumulative_gas_used < block_gas_limit
+                {
                     std::thread::sleep(Duration::from_millis(1));
                     normal_transaction_fill_idle_elapsed += Duration::from_millis(1);
                     continue;
@@ -594,7 +753,10 @@ where
                 core::cmp::min(tx.gas_limit(), executor.evm().version().tx_gas_limit_cap);
 
             // Ensure we still have capacity for this transaction within the block gas limit.
-            if cumulative_gas_used + max_regular_gas_used > block_gas_limit {
+            if executor
+                .validate_transaction_gas_limit(tx.gas_limit())
+                .is_err()
+            {
                 // Mark this transaction as invalid since it doesn't fit
                 // The iterator will handle lane switching internally when appropriate
                 best_txs.mark_invalid(
@@ -647,9 +809,6 @@ where
             }
 
             check_cancel!();
-            if is_payment {
-                payment_transactions += 1;
-            }
 
             let tx_rlp_length =
                 block_transaction_length(&tx.transaction, tx.transaction.encoded_length());
@@ -672,18 +831,15 @@ where
                 .then(|| format!("{:?}", tx.transaction))
                 .unwrap_or_default();
 
+            // TIP-1173 can reject a detached result at commit. Neither its
+            // fees nor its gas count toward the payload in that case.
+            let mut charges = None;
             let mut result_closure = |result: &TempoTxResult| {
-                cumulative_gas_used += result.block_gas_used();
-                cumulative_state_gas_used += result.state_gas_used();
-                if !is_payment {
-                    non_payment_gas_used += result.block_gas_used();
-                }
-
-                // Score payload value by the validator-credited fee amount that the
-                // FeeManager precompile actually wrote during this transaction.
-                total_fees += result.validator_fee();
-
-                // Notify transactions iterator about the new state.
+                charges = Some((
+                    result.block_gas_used(),
+                    result.state_gas_used(),
+                    result.validator_fee(),
+                ));
                 best_txs.on_new_result(result);
             };
 
@@ -695,10 +851,17 @@ where
                     result_closure,
                 )
             } else {
-                executor.invalidate_expiring_nonce_cache();
+                if !spec.is_t16() {
+                    executor.invalidate_expiring_nonce_cache();
+                }
                 executor
                     .execute_transaction_without_commit(tx.transaction.executable())
                     .and_then(|result| {
+                        if executor.evm().state().bal_builder().is_some()
+                            && result.changes_account_extension()
+                        {
+                            executor.take_block_access_list();
+                        }
                         result_closure(&result);
                         executor.commit_transaction(result).map(|_| ())
                     })
@@ -767,6 +930,15 @@ where
             }
 
             trace!("Transaction executed");
+            let (gas, state_gas, fee) = charges.expect("a successful commit observed one result");
+            cumulative_gas_used += gas;
+            cumulative_state_gas_used += state_gas;
+            total_fees += fee;
+            if is_payment {
+                payment_transactions += 1;
+            } else {
+                non_payment_gas_used += gas;
+            }
             pool_transactions_included += 1;
             slh_dsa_verifications += tx_slh_dsa_verifications;
             estimated_rlp_block_size += tx_rlp_length;
@@ -774,7 +946,9 @@ where
             if !receipt.success {
                 reverted_transactions += 1;
             }
-            let _ = roots_tx.send((tx, receipt));
+            roots_tx
+                .send((tx, receipt))
+                .map_err(|_| PayloadBuilderError::MissingPayload)?;
         };
 
         // cancel pre-warming, if any, by dropping the iter
@@ -782,7 +956,7 @@ where
 
         let elapsed_at_tx_cutoff = start.elapsed();
         let validation_work_at_tx_cutoff =
-            elapsed_at_tx_cutoff.saturating_sub(normal_transaction_fill_idle_elapsed);
+            elapsed_at_tx_cutoff.saturating_sub(normal_transaction_fill_idle_elapsed + pacing);
         drop(_block_fill_span);
         self.metrics
             .inc_block_build_stop_reason(block_build_stop_reason);
@@ -831,20 +1005,66 @@ where
         // Drop the roots task handle to trigger finalization
         drop(roots_tx);
 
-        let execution_output = executor.finish()?;
+        let (execution_output, access_list) = executor.finish_with_block_access_list()?;
+        let finish_evm_elapsed = builder_finish_start.elapsed();
         let execution_result = &execution_output.result;
         let execution_state = &execution_output.state;
-
-        let hashed_state = if let Some(Ok(hashed_state)) = state_root_handle
-            .as_mut()
-            .and_then(|handle| handle.try_take_hashed_state_rx())
-            .map(|rx| rx.recv())
-        {
-            hashed_state
-        } else {
-            Arc::new(finish_provider.hashed_post_state(execution_state)?)
+        // Without the trie task there is no streamed hashed state. Hash the
+        // bundle on this thread while the CPU pool encodes the independent BAL.
+        let overlap = self.config.skip_state_root
+            && access_list.is_some()
+            && execution_result.receipts.len() >= 1024;
+        let encode_bal = || {
+            let bal_start = Instant::now();
+            let (bal_hash, bal_bytes) = access_list
+                .and_then(|list| {
+                    let list = Bal::from(list);
+                    if list.validate_gas_limit(block_gas_limit).is_err() {
+                        self.metrics.inc_bal_omitted("gas");
+                        return None;
+                    }
+                    let raw = encode::encode_access_list(&self.executor, list.as_slice());
+                    if raw.len() > MAX_BAL_BYTES {
+                        self.metrics.inc_bal_omitted("size");
+                        return None;
+                    }
+                    let hash = tempo_evm::consensus::sidecar_hash(&raw);
+                    self.metrics.bal_bytes.record(raw.len() as f64);
+                    Some((hash, Bytes::from(raw)))
+                })
+                .unzip();
+            (bal_hash, bal_bytes, bal_start.elapsed())
         };
+        let mut hash_state = || {
+            let hash_start = Instant::now();
+            let hashed_state = if let Some(Ok(hashed_state)) = state_root_handle
+                .as_mut()
+                .and_then(|handle| handle.try_take_hashed_state_rx())
+                .map(|rx| rx.recv())
+            {
+                hashed_state
+            } else {
+                Arc::new(finish_provider.hashed_post_state(execution_state)?)
+            };
 
+            Ok::<_, PayloadBuilderError>((hashed_state, hash_start.elapsed()))
+        };
+        let ((bal_hash, bal_bytes, bal_encode_elapsed), (hashed_state, hashed_state_elapsed)) =
+            if overlap {
+                std::thread::scope(|scope| {
+                    let worker = std::thread::Builder::new()
+                        .name("quitter-bal".into())
+                        .spawn_scoped(scope, encode_bal)
+                        .map_err(PayloadBuilderError::other)?;
+                    let state = hash_state();
+                    let bal = worker
+                        .join()
+                        .map_err(|_| PayloadBuilderError::Other("BAL encoding panicked".into()))?;
+                    Ok::<_, PayloadBuilderError>((bal, state?))
+                })?
+            } else {
+                (encode_bal(), hash_state()?)
+            };
         let (state_root_outcome, sparse_trie_state_root_wait_elapsed) =
             if self.config.skip_state_root {
                 debug!(
@@ -899,6 +1119,7 @@ where
             (state_root, Arc::new(trie_updates))
         };
 
+        let ordered_start = Instant::now();
         let RootsTaskResult {
             transactions_root,
             receipts_root,
@@ -910,6 +1131,7 @@ where
             .blocking_recv()
             .map_err(PayloadBuilderError::other)?;
 
+        let ordered_roots_wait = ordered_start.elapsed();
         let block = self.evm_config.block_assembler.assemble_block(
             BlockAssemblerInput::new(
                 assembly_evm_env,
@@ -920,7 +1142,7 @@ where
                 execution_state,
                 &finish_provider,
                 state_root,
-                None,
+                bal_hash,
             ),
             Some(transactions_root),
             Some(receipts_root),
@@ -1012,7 +1234,8 @@ where
             .set(pool_transactions_inclusion_ratio);
 
         let elapsed = start.elapsed();
-        let validation_work_duration = elapsed.saturating_sub(normal_transaction_fill_idle_elapsed);
+        let validation_work_duration =
+            elapsed.saturating_sub(normal_transaction_fill_idle_elapsed + pacing);
         if payload_build_budget.is_some() {
             let finished_at = Instant::now();
             self.estimator.on_build_finished(
@@ -1020,7 +1243,7 @@ where
                 FinishedBuild::new(
                     validation_work_at_tx_cutoff,
                     validation_work_duration,
-                    normal_transaction_fill_idle_elapsed,
+                    normal_transaction_fill_idle_elapsed + pacing,
                 ),
             );
             self.metrics
@@ -1062,6 +1285,8 @@ where
             pool_transactions_yielded,
             pool_transactions_included,
             parallel_transactions_executed,
+            is_quitter,
+            bal_bytes = bal_bytes.as_ref().map_or(0, |bytes| bytes.len()),
             invalid_pool_transaction_execution_attempts,
             pool_transactions_inclusion_ratio,
             total_transactions,
@@ -1071,6 +1296,12 @@ where
             ?normal_transaction_fill_elapsed,
             ?normal_transaction_fill_idle_elapsed,
             ?total_transaction_execution_elapsed,
+            ?freeze_elapsed,
+            ?pacing,
+            ?finish_evm_elapsed,
+            ?bal_encode_elapsed,
+            ?hashed_state_elapsed,
+            ?ordered_roots_wait,
             ?sparse_trie_state_root_wait_elapsed,
             ?builder_finish_elapsed,
             "Built payload"
@@ -1089,11 +1320,15 @@ where
         // TIP-1173: the engine inserts this payload without executing it again, so keep its
         // expiring nonce set until finality: the next block may build on it.
         self.evm_config.expiring_nonce_sets().pin(block.hash());
-        let eth_payload = EthBuiltPayload::new(block.clone(), total_fees, requests, None);
+        let eth_payload = EthBuiltPayload::new(block.clone(), total_fees, requests, bal_bytes);
 
+        let execution_output = Arc::new(execution_output);
+        if let Some(queue) = queue {
+            queue.remember(block.hash(), execution_output.clone(), &self.executor);
+        }
         let executed_block = BuiltPayloadExecutedBlock {
             recovered_block: block,
-            execution_output: Arc::new(execution_output),
+            execution_output,
             hashed_state,
             trie_updates,
         };
@@ -1112,63 +1347,63 @@ where
         self.executor.spawn_drop(state_provider);
         Ok(BuildOutcome::Freeze(payload))
     }
+}
 
-    fn spawn_roots_task(
-        &self,
-    ) -> (
-        Sender<(BestTransaction, TempoReceipt)>,
-        oneshot::Receiver<RootsTaskResult>,
-    ) {
-        let (transactions_tx, transactions_rx) =
-            crossbeam_channel::unbounded::<(BestTransaction, TempoReceipt)>();
-        let (result_tx, result_rx) = oneshot::channel();
-        let parent = Span::current();
+/// A speculative parent can retain its sender even when consensus asks for a
+/// sibling. Never queue that sibling behind the open stream on the named worker.
+fn spawn_roots_task(
+    runtime: &TaskExecutor,
+) -> (
+    Sender<(BestTransaction, TempoReceipt)>,
+    oneshot::Receiver<RootsTaskResult>,
+) {
+    let (transactions_tx, transactions_rx) =
+        crossbeam_channel::unbounded::<(BestTransaction, TempoReceipt)>();
+    let (result_tx, result_rx) = oneshot::channel();
+    let parent = Span::current();
 
-        self.executor
-            .spawn_blocking_named("builder-roots-task", move || {
-                let _span =
-                    debug_span!(target: "payload_builder", parent: &parent, "builder_roots")
-                        .entered();
-                let mut transactions = Vec::new();
-                let mut senders = Vec::new();
+    runtime.spawn_blocking_named_or_tokio("builder-roots-task", move || {
+        let _span =
+            debug_span!(target: "payload_builder", parent: &parent, "builder_roots").entered();
+        let mut transactions = Vec::new();
+        let mut senders = Vec::new();
 
-                let mut transactions_root = OrderedTrieRootEncodedBuilder::new();
-                let mut receipts_root = OrderedTrieRootEncodedBuilder::new();
-                let mut receipts_bloom = Bloom::ZERO;
-                let mut encoded_block_transactions = EncodedBlockTransactionsBuilder::default();
+        let mut transactions_root = OrderedTrieRootEncodedBuilder::new();
+        let mut receipts_root = OrderedTrieRootEncodedBuilder::new();
+        let mut receipts_bloom = Bloom::ZERO;
+        let mut encoded_block_transactions = EncodedBlockTransactionsBuilder::default();
 
-                let mut buf = Vec::new();
+        let mut buf = Vec::new();
 
-                for (tx, receipt) in transactions_rx.into_iter() {
-                    let (tx, sender) = tx.transaction.inner().clone().into_parts();
-                    buf.clear();
-                    tx.encode_2718(&mut buf);
-                    transactions_root.push_next(&buf);
-                    encoded_block_transactions.push(&tx, &buf);
-                    transactions.push(tx);
-                    senders.push(sender);
+        for (tx, receipt) in transactions_rx.into_iter() {
+            let (tx, sender) = tx.transaction.inner().clone().into_parts();
+            buf.clear();
+            tx.encode_2718(&mut buf);
+            transactions_root.push_next(&buf);
+            encoded_block_transactions.push(&tx, &buf);
+            transactions.push(tx);
+            senders.push(sender);
 
-                    let receipt = receipt.with_bloom_ref();
+            let receipt = receipt.with_bloom_ref();
 
-                    buf.clear();
-                    receipt.encode_2718(&mut buf);
-                    receipts_root.push_next(&buf);
-                    receipts_bloom |= receipt.bloom();
-                }
-                let transactions_root = transactions_root.finalize();
-                let receipts_root = receipts_root.finalize();
-                let _ = result_tx.send(RootsTaskResult {
-                    transactions_root,
-                    receipts_root,
-                    receipts_bloom,
-                    transactions,
-                    senders,
-                    encoded_block_transactions: encoded_block_transactions.finish(),
-                });
-            });
+            buf.clear();
+            receipt.encode_2718(&mut buf);
+            receipts_root.push_next(&buf);
+            receipts_bloom |= receipt.bloom();
+        }
+        let transactions_root = transactions_root.finalize();
+        let receipts_root = receipts_root.finalize();
+        let _ = result_tx.send(RootsTaskResult {
+            transactions_root,
+            receipts_root,
+            receipts_bloom,
+            transactions,
+            senders,
+            encoded_block_transactions: encoded_block_transactions.finish(),
+        });
+    });
 
-        (transactions_tx, result_rx)
-    }
+    (transactions_tx, result_rx)
 }
 
 /// Overrides the block's fee recipient (beneficiary) with the value from the
@@ -1218,6 +1453,30 @@ pub(crate) struct RootsTaskResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sibling_roots_finish_while_speculative_stream_is_open() {
+        let runtime = TaskExecutor::test();
+        let (speculative, mut pending) = spawn_roots_task(&runtime);
+        let (sibling, result) = spawn_roots_task(&runtime);
+        drop(sibling);
+        let roots = tokio::time::timeout(Duration::from_secs(5), result)
+            .await
+            .expect("sibling blocked by a speculative parent")
+            .unwrap();
+        assert_eq!(roots.transactions_root, alloy_consensus::EMPTY_ROOT_HASH);
+        assert_eq!(roots.receipts_root, alloy_consensus::EMPTY_ROOT_HASH);
+        assert!(matches!(
+            pending.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(speculative);
+        let first = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.transactions_root, roots.transactions_root);
+    }
 
     #[test]
     fn test_extra_data_flow_in_attributes() {

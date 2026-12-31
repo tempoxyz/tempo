@@ -88,10 +88,12 @@ impl TempoBuiltPayload {
     }
 
     /// Converts the built payload into consensus block parts without cloning the execution block.
-    pub fn into_consensus_execution_payload(self) -> (SealedOrRecoveredBlock<Block>, EncodedBlock) {
-        let execution_block = SealedOrRecoveredBlock::recovered_arc(self.inner.block_arc().clone());
-
-        (execution_block, self.execution_block_encoded)
+    pub fn into_consensus_execution_payload(self) -> (TempoExecutionData, EncodedBlock) {
+        let payload = TempoExecutionData {
+            block: SealedOrRecoveredBlock::recovered_arc(self.inner.block_arc().clone()),
+            block_access_list: self.inner.block_access_list().cloned(),
+        };
+        (payload, self.execution_block_encoded)
     }
 
     /// Returns the approximate execution block RLP size estimate.
@@ -111,8 +113,7 @@ impl TempoBuiltPayload {
 
     /// Converts the built payload into [`TempoExecutionData`].
     pub fn into_execution_data(self) -> TempoExecutionData {
-        let (block, _) = self.into_consensus_execution_payload();
-        TempoExecutionData { block }
+        self.into_consensus_execution_payload().0
     }
 }
 
@@ -134,14 +135,21 @@ impl BuiltPayload for TempoBuiltPayload {
     fn requests(&self) -> Option<Requests> {
         self.inner.requests()
     }
+
+    fn block_access_list(&self) -> Option<&Bytes> {
+        self.inner.block_access_list()
+    }
 }
 
-/// Execution data for Tempo node. Simply wraps a sealed block.
+/// A sealed or locally recovered block and its optional EIP-7928 sidecar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TempoExecutionData {
     /// The built block.
     #[serde(with = "serde_sealed_or_recovered_block")]
     pub block: SealedOrRecoveredBlock<Block>,
+    /// Canonical RLP access list. Absent on legacy blocks and when recovering from EL history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_access_list: Option<Bytes>,
 }
 
 /// Serde helper for preserving the legacy plain block JSON shape.
@@ -236,7 +244,7 @@ impl ExecutionPayload for TempoExecutionData {
     }
 
     fn block_access_list(&self) -> Option<&Bytes> {
-        None
+        self.block_access_list.as_ref()
     }
 }
 
@@ -251,9 +259,13 @@ impl PayloadTypes for TempoPayloadTypes {
     type BuiltPayload = TempoBuiltPayload;
     type PayloadAttributes = TempoPayloadAttributes;
 
-    fn block_to_payload(block: SealedBlock<Block>, _bal: Option<Bytes>) -> Self::ExecutionData {
+    fn block_to_payload(
+        block: SealedBlock<Block>,
+        block_access_list: Option<Bytes>,
+    ) -> Self::ExecutionData {
         TempoExecutionData {
             block: block.into(),
+            block_access_list,
         }
     }
 }
@@ -337,12 +349,13 @@ mod tests {
     }
 
     #[test]
-    fn execution_data_does_not_carry_block_access_lists() {
+    fn execution_data_preserves_block_access_list() {
         let block = SealedBlock::seal_slow(Block::default());
         let payload = TempoPayloadTypes::block_to_payload(block, Some(Bytes::from_static(&[0xc0])));
 
-        assert!(payload.block_access_list().is_none());
-        let json = serde_json::to_value(payload).unwrap();
-        assert!(json.get("block_access_list").is_none());
+        assert_eq!(payload.block_access_list().unwrap().as_ref(), &[0xc0]);
+        let json = serde_json::to_value(&payload).unwrap();
+        let decoded: TempoExecutionData = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.block_access_list(), payload.block_access_list());
     }
 }

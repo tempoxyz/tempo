@@ -138,6 +138,7 @@ impl PayloadTypes for ZonePayloadTypes {
         _bal: Option<alloy_primitives::Bytes>,
     ) -> Self::ExecutionData {
         TempoExecutionData {
+            block_access_list: None,
             block: block.into(),
         }
     }

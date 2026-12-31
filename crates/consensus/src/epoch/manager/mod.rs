@@ -11,7 +11,10 @@ pub(crate) use actor::Actor;
 use commonware_cryptography::ed25519::PublicKey;
 pub(crate) use ingress::Mailbox;
 
-use commonware_consensus::types::{FixedEpocher, ViewDelta};
+use commonware_consensus::{
+    simplex::elector::RoundRobin,
+    types::{FixedEpocher, TermLength, ViewDelta},
+};
 use commonware_p2p::Blocker;
 use commonware_runtime::{Clock, Metrics, Network, Spawner, Storage, buffer::paged::CacheRef};
 use rand_core::{CryptoRng, Rng};
@@ -26,6 +29,22 @@ pub struct LeaderTerms {
     pub length: NonZeroU32,
     /// Views a validator may vote ahead of certified ancestry within a term.
     pub optimistic_views: u64,
+}
+
+impl LeaderTerms {
+    /// The same schedule drives simplex and local payload preparation.
+    pub(crate) fn elector(self, time_to_collect_notarizations: Duration) -> RoundRobin {
+        let elector = RoundRobin::default();
+        if self.length.get() == 1 {
+            elector
+        } else {
+            elector.with_term(
+                TermLength::new(self.length),
+                time_to_collect_notarizations * 2,
+                ViewDelta::new(self.optimistic_views),
+            )
+        }
+    }
 }
 
 pub(crate) struct Config<TContext, TBlocker>
@@ -46,7 +65,8 @@ where
     pub(crate) time_to_retry_nullify_broadcast: Duration,
     pub(crate) partition_prefix: String,
     pub(crate) views_to_track: ViewDelta,
-    pub(crate) leader_terms: Option<LeaderTerms>,
+    /// Benchmark leader schedule. Other chains use the epoch's random elector.
+    pub(crate) round_robin: Option<RoundRobin>,
     pub(crate) inactive_time_before_leader_skip: Duration,
 }
 

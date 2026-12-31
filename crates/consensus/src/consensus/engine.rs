@@ -292,7 +292,12 @@ where
             epoch_strategy.clone(),
             estimator_metrics.clone(),
         );
+        let round_robin = self
+            .leader_terms
+            .map(|terms| terms.elector(self.time_to_collect_notarizations));
         let inner = application::Inner::new(application::Config {
+            round_robin: round_robin.clone(),
+            scheme_provider: scheme_provider.clone(),
             context: context.child("application"),
             public_key: self.signer.public_key(),
             executor: executor_mailbox.clone(),
@@ -327,7 +332,7 @@ where
             time_to_retry_nullify_broadcast: self.time_to_retry_nullify_broadcast,
             partition_prefix: format!("{}_epoch_manager", self.partition_prefix),
             views_to_track: ViewDelta::new(self.views_to_track),
-            leader_terms: self.leader_terms,
+            round_robin,
             inactive_time_before_leader_skip: self.inactive_time_before_leader_skip,
         };
 

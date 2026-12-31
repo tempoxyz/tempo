@@ -5,7 +5,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use commonware_consensus::{simplex::scheme::bls12381_threshold::vrf::Scheme, types::Epoch};
+use commonware_consensus::{
+    simplex::{
+        elector::{Config as _, Elector as _, RoundRobin, RoundRobinElector},
+        scheme::bls12381_threshold::vrf::Scheme,
+    },
+    types::{Epoch, Round, View},
+};
 use commonware_cryptography::{
     bls12381::primitives::variant::MinSig,
     certificate::{Provider, Scoped},
@@ -22,6 +28,33 @@ impl SchemeProvider {
         Self {
             inner: Default::default(),
         }
+    }
+
+    /// Whether our local share leads the view immediately following this proposal.
+    /// A boundary block becomes genesis for the next committee. If that committee
+    /// isn't installed yet, wait for an actual proposal request instead.
+    pub(crate) fn leads_child(&self, elector: &RoundRobin, parent: Round, boundary: bool) -> bool {
+        let child = if boundary {
+            let Some(epoch) = parent.epoch().get().checked_add(1) else {
+                return false;
+            };
+            Round::new(Epoch::new(epoch), View::new(1))
+        } else {
+            let Some(view) = parent.view().get().checked_add(1) else {
+                return false;
+            };
+            Round::new(parent.epoch(), View::new(view))
+        };
+        let Some(scheme) = self.scheme(child.epoch()) else {
+            return false;
+        };
+        // Certificate-only schemes have neither a share nor a participant list.
+        let Some(share) = scheme.share() else {
+            return false;
+        };
+        let election: RoundRobinElector<Scheme<PublicKey, MinSig>> =
+            elector.clone().build(scheme.participants());
+        election.elect(child, ()) == share.index
     }
 
     /// Replace an epoch's scheme only if its network identity is unchanged.
@@ -64,8 +97,79 @@ impl Provider for SchemeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::NAMESPACE, test_utils::dkg_fixture};
+    use crate::{LeaderTerms, config::NAMESPACE, test_utils::dkg_fixture};
     use commonware_runtime::{Runner as _, deterministic};
+    use commonware_utils::NZU32;
+    use std::time::Duration;
+    use test_case::test_case;
+
+    #[test_case(20, 0, 1 => vec![1])]
+    #[test_case(20, 0, 19 => vec![1])]
+    #[test_case(20, 0, 20 => vec![2])]
+    #[test_case(20, 0, 21 => vec![2])]
+    #[test_case(20, 0, 60 => vec![0])]
+    #[test_case(20, 2, 20 => vec![0])]
+    #[test_case(1, 0, 1 => vec![2])]
+    #[test_case(50, 1, 49 => vec![2])]
+    #[test_case(50, 1, 50 => vec![3])]
+    #[test_case(20, 0, u64::MAX => Vec::<u32>::new())]
+    fn only_the_child_leader_prepares_a_draft(length: u32, epoch: u64, view: u64) -> Vec<u32> {
+        deterministic::Runner::default().start(|mut context| async move {
+            let parent = Round::new(Epoch::new(epoch), View::new(view));
+            let fixture = dkg_fixture(&mut context, parent.epoch());
+            let elector = LeaderTerms {
+                length: NZU32!(length),
+                optimistic_views: 4,
+            }
+            .elector(Duration::from_secs(2));
+
+            fixture
+                .schemes
+                .into_iter()
+                .filter_map(|scheme| {
+                    let index = scheme.share().unwrap().index.get();
+                    let provider = SchemeProvider::new();
+                    assert!(provider.register(parent.epoch(), scheme));
+                    provider
+                        .leads_child(&elector, parent, false)
+                        .then_some(index)
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn boundary_requires_a_signing_share_for_view_one_of_the_new_epoch() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let parent = Round::new(Epoch::zero(), View::new(45));
+            let epoch = parent.epoch().next();
+            let fixture = dkg_fixture(&mut context, epoch);
+            let elector = LeaderTerms {
+                length: NZU32!(20),
+                optimistic_views: 4,
+            }
+            .elector(Duration::from_secs(2));
+            let provider = SchemeProvider::new();
+            assert!(!provider.leads_child(&elector, parent, true));
+            assert!(provider.register(
+                epoch,
+                Scheme::certificate_verifier(NAMESPACE, *fixture.outcome.network_identity()),
+            ));
+            assert!(!provider.leads_child(&elector, parent, true));
+            let leader = fixture
+                .schemes
+                .into_iter()
+                .find(|scheme| scheme.share().unwrap().index.get() == 2)
+                .unwrap();
+            assert!(!provider.register(epoch, leader));
+            assert!(provider.leads_child(&elector, parent, true));
+            assert!(!provider.leads_child(
+                &elector,
+                Round::new(Epoch::new(u64::MAX), View::new(45)),
+                true
+            ));
+        });
+    }
 
     #[test]
     fn registered_identity_allows_scheme_upgrades() {

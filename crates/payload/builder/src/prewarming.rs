@@ -100,13 +100,14 @@ impl BestTransactionsPrewarming {
                     let _ = ctx.transactions_tx.send(None);
                     return;
                 };
-                let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
-                    let offset = ctx.next_expiring_nonce_offset;
-                    ctx.next_expiring_nonce_offset += 1;
-                    Some(offset)
-                } else {
-                    None
-                };
+                let expiring_nonce_offset =
+                    if !ctx.prewarm.evm_env.spec.is_t16() && tx.transaction.is_expiring_nonce() {
+                        let offset = ctx.next_expiring_nonce_offset;
+                        ctx.next_expiring_nonce_offset += 1;
+                        Some(offset)
+                    } else {
+                        None
+                    };
 
                 let parallel = ctx.prewarm.parallel;
                 let prewarm = ctx.prewarm.clone();

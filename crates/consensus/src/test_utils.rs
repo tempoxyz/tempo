@@ -6,6 +6,8 @@
 
 use std::iter::repeat_with;
 
+use alloy_consensus::EMPTY_ROOT_HASH;
+use alloy_primitives::{B256, Bytes, keccak256};
 use commonware_consensus::{
     simplex::{
         scheme::bls12381_threshold::vrf::Scheme,
@@ -25,9 +27,34 @@ use commonware_math::algebra::Random as _;
 use commonware_parallel::Sequential;
 use commonware_utils::{N3f1, TryFromIterator as _, ordered};
 use rand_core::CryptoRng;
+use reth_primitives_traits::SealedBlock;
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
+use tempo_payload_types::{EncodedBlock, TempoExecutionData};
 
-use crate::consensus::Digest;
+use crate::consensus::{Block, Digest};
+
+/// Adds an access list and its header commitment to an executor test block.
+pub(crate) fn with_access_list(block: Block, access_list: Bytes) -> Block {
+    let mut block = block.block().clone().unseal();
+    // The BAL hash follows all earlier optional fields in the RLP header.
+    let header = &mut block.header.inner;
+    header.base_fee_per_gas = Some(0);
+    header.withdrawals_root = Some(EMPTY_ROOT_HASH);
+    header.blob_gas_used = Some(0);
+    header.excess_blob_gas = Some(0);
+    header.parent_beacon_block_root = Some(B256::ZERO);
+    header.requests_hash = Some(B256::ZERO);
+    header.block_access_list_hash = Some(keccak256(&access_list));
+    block.body.withdrawals = Some(Default::default());
+    Block::try_from_execution_block_with_encoded_cache(
+        TempoExecutionData {
+            block: SealedBlock::seal_slow(block).into(),
+            block_access_list: Some(access_list),
+        },
+        EncodedBlock::default(),
+    )
+    .unwrap()
+}
 
 /// A dealt DKG output together with signers able to form a quorum over it.
 pub(crate) struct DkgFixture {

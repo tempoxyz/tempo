@@ -8,8 +8,8 @@ use commonware_codec::{DecodeExt as _, Encode as _, ReadExt as _};
 use commonware_consensus::{
     Heightable as _,
     marshal::ancestry::Ancestry,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Context},
-    types::{Epocher as _, FixedEpocher, Height},
+    simplex::{elector::RoundRobin, scheme::bls12381_threshold::vrf::Scheme, types::Context},
+    types::{Epocher as _, FixedEpocher, Height, Round},
 };
 use commonware_cryptography::{
     Digested, Digestible as _,
@@ -34,11 +34,13 @@ use tempo_payload_types::{
 };
 use tempo_primitives::{TempoConsensusContext, TempoHeader};
 use tempo_telemetry_util::display_duration;
+use tempo_transaction_pool::SpeculationParent;
 use tracing::{Level, debug, info, instrument, warn};
 
 use super::parent_state::TempoParentState;
 use crate::{
     consensus::{Digest, block::Block},
+    epoch::SchemeProvider,
     executor::DeferredCeremonyOutput,
 };
 
@@ -49,6 +51,12 @@ pub(in crate::consensus) struct Config<TContext> {
     /// This node's ed25519 public key, used to look up the fee recipient from
     /// the validator config v2 contract.
     pub(in crate::consensus) public_key: PublicKey,
+
+    /// The benchmark schedule, if the next leader is known before notarization.
+    pub(in crate::consensus) round_robin: Option<RoundRobin>,
+
+    /// Local signing shares and committee order for each active epoch.
+    pub(in crate::consensus) scheme_provider: SchemeProvider,
 
     pub(in crate::consensus) executor: crate::executor::Mailbox,
 
@@ -72,6 +80,8 @@ pub(in crate::consensus) struct Config<TContext> {
 #[derive(Clone)]
 pub(crate) struct Inner {
     public_key: PublicKey,
+    round_robin: Option<RoundRobin>,
+    scheme_provider: SchemeProvider,
     epoch_strategy: FixedEpocher,
     /// Shared proposal pacing and execution feedback.
     estimator: Estimator,
@@ -90,6 +100,8 @@ impl Inner {
     ) -> Self {
         Self {
             public_key: config.public_key,
+            round_robin: config.round_robin,
+            scheme_provider: config.scheme_provider,
             epoch_strategy: config.epoch_strategy,
             estimator: config.estimator,
             estimator_metrics: config.estimator_metrics,
@@ -121,6 +133,10 @@ impl Inner {
     ) -> eyre::Result<Block> {
         self.executor
             .report_pending_head(context.round, context.parent)?;
+
+        // After a skipped term, epoch change or restart we may not have predicted
+        // this parent. The pool ignores repeats of the same sealed block.
+        self.speculate_on(parent.inner(), runtime.current().epoch_millis());
 
         let Context {
             round,
@@ -228,12 +244,12 @@ impl Inner {
             )?;
 
         let payload_build_elapsed = payload_build_start.elapsed();
-        let payload_validation_work_elapsed = payload.validation_work_duration();
-        let validation_latency_elapsed = payload.validation_latency_duration();
-        let (block, execution_block_encoded) = payload.into_consensus_execution_payload();
-        let proposal =
-            Block::try_from_execution_block_with_encoded_cache(block, execution_block_encoded)
-                .wrap_err("built an invalid proposal")?;
+        let payload_validation_work_elapsed = payload.validation_work_duration;
+        let validation_latency_elapsed = payload.validation_latency_duration;
+        let proposal = payload.block;
+        if self.leads_child(round, &proposal) {
+            self.speculate_on(&proposal, runtime.current().epoch_millis());
+        }
         let proposal_elapsed = window_opened.elapsed();
         // Reserve the full validation estimate when pacing an early-finished proposal.
         let return_after = return_budget.saturating_sub(validation_latency_elapsed);
@@ -285,6 +301,26 @@ impl Inner {
             .observe(&self.estimator.snapshot(Instant::now()));
 
         Ok(proposal)
+    }
+
+    /// Warm only the next view. The incoming leader starts on the outgoing
+    /// leader's last proposal, not at the start of the outgoing term.
+    fn leads_child(&self, round: Round, block: &Block) -> bool {
+        self.round_robin.as_ref().is_some_and(|elector| {
+            self.scheme_provider
+                .leads_child(elector, round, self.is_boundary(block.height()))
+        })
+    }
+
+    /// Start preparing a child while this proposal is being broadcast or verified.
+    fn speculate_on(&self, block: &Block, observed_millis: u64) {
+        let data = block.execution_data();
+        self.parent_state.node.pool.speculate_on(SpeculationParent {
+            block: data.block,
+            access_list: data.block_access_list,
+            proposer: crate::utils::public_key_to_b256(&self.public_key),
+            observed_millis,
+        });
     }
 
     /// Returns whether T15 is active at `timestamp`, in seconds. From T15,
@@ -539,8 +575,18 @@ where
             }
         };
 
+        // Without the sidecar the proposed post-state only exists once execution
+        // completes. Announcing it before then loses a round on StateForHashNotFound.
+        let leads_child = self.leads_child(context.round, block.inner());
+        let early = block.inner().has_access_list();
+        if leads_child && early {
+            self.speculate_on(block.inner(), runtime.current().epoch_millis());
+        }
         match self.executor.verify_block(context, block.clone()).await {
             Ok(Some(duration)) => {
+                if leads_child && !early {
+                    self.speculate_on(block.inner(), runtime.current().epoch_millis());
+                }
                 self.estimator.on_block_verified(
                     block.height().get(),
                     ValidationLatencyWorkload::new(

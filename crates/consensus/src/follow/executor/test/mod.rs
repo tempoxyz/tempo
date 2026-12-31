@@ -4,7 +4,7 @@ mod utils;
 
 use std::{num::NonZeroU64, pin::pin, time::Duration};
 
-use alloy_primitives::B256;
+use alloy_primitives::{B256, bytes};
 use alloy_rpc_types_engine::{ForkchoiceUpdateError, PayloadStatusEnum};
 use commonware_consensus::{
     Reporter as _,
@@ -20,7 +20,10 @@ use commonware_utils::{
 use futures::poll;
 
 use super::*;
-use crate::consensus::{Digest, block::Block};
+use crate::{
+    consensus::{Digest, block::Block},
+    test_utils::with_access_list,
+};
 use utils::{StubExecutionProvider, StubMarshal, make_block, make_block_at_round};
 
 const EPOCH_LENGTH: NonZeroU64 = NonZeroU64::new(10).expect("epoch length is nonzero");
@@ -93,7 +96,7 @@ fn digest(byte: u8) -> Digest {
 
 #[test_traced]
 fn block_is_executed_canonicalized_acknowledged_and_advances_floor_to_deep_candidate() {
-    deterministic::Runner::default().start(|context| async move {
+    crate::consensus::block::tests::run_benchmark(|context| async move {
         let finalized_height = EPOCH_LENGTH.get() * 2;
         let expected_floor = finalized_height - EPOCH_LENGTH.get() - 1;
         let block_height = finalized_height + 1;
@@ -128,7 +131,11 @@ fn block_is_executed_canonicalized_acknowledged_and_advances_floor_to_deep_candi
             );
         }
 
-        let block = make_block_at_round(block_height, B256::with_last_byte(20), round(1));
+        let sidecar = bytes!("0xc0");
+        let block = with_access_list(
+            make_block_at_round(block_height, B256::with_last_byte(20), round(1)),
+            sidecar.clone(),
+        );
         let block_hash = block.digest().0;
         let (ack, waiter) = Exact::handle();
         assert!(mailbox.report(Update::Block(block.into(), ack)).accepted());
@@ -138,6 +145,10 @@ fn block_is_executed_canonicalized_acknowledged_and_advances_floor_to_deep_candi
 
         assert_eq!(marshal.floor(), Height::new(expected_floor));
         assert_eq!(provider.payload_count(), 1);
+        assert_eq!(
+            provider.delivered(block_height).block_access_list,
+            Some(sidecar)
+        );
         assert_eq!(
             provider.forkchoices(),
             vec![alloy_rpc_types_engine::ForkchoiceState {

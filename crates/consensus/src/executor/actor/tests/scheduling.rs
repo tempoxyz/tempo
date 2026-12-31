@@ -96,8 +96,7 @@ fn payload_resolution_does_not_occupy_the_execution_task_slot() {
             .expect("verification should complete");
         assert!(verdict.is_some());
         let payload = build.await.expect("build should complete");
-        let block = payload.into_execution_payload();
-        assert_eq!(block.hash(), proposal_digest.0);
+        assert_eq!(payload.block.digest(), proposal_digest);
     });
 }
 
@@ -157,8 +156,7 @@ fn multiple_payload_jobs_can_complete_out_of_order() {
             panic!("second payload was not delivered ahead of the first");
         };
         let second = second.expect("second build should complete");
-        let block = second.into_execution_payload();
-        assert_eq!(block.hash(), second_digest.0);
+        assert_eq!(second.block.digest(), second_digest);
         assert!(
             first
                 .try_recv()
@@ -177,8 +175,7 @@ fn multiple_payload_jobs_can_complete_out_of_order() {
             panic!("first payload was not delivered after it resolved");
         };
         let first = first.expect("first build should complete");
-        let block = first.into_execution_payload();
-        assert_eq!(block.hash(), first_digest.0);
+        assert_eq!(first.block.digest(), first_digest);
         assert!(h.execution.canceled_payload_jobs().is_empty());
     });
 }

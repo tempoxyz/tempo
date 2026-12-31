@@ -36,7 +36,6 @@ use eyre::{Report, WrapErr as _, ensure, eyre};
 use futures::{FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture};
 use reth_engine_primitives::BeaconForkChoiceUpdateError;
 use reth_ethereum::rpc::eth::primitives::BlockNumHash;
-use tempo_node::TempoExecutionData;
 use tokio::sync::watch;
 use tracing::{Level, debug, error, instrument};
 
@@ -409,9 +408,8 @@ async fn submit_new_payload<TContext: Pacer, E: ExecutionEngine + ?Sized>(
     execution_engine: &E,
     block: Digested<Block>,
 ) -> eyre::Result<()> {
-    let block = block.inner().execution_block();
     let payload_status = execution_engine
-        .new_payload(TempoExecutionData { block })
+        .new_payload(block.inner().execution_data())
         .pace(context, Duration::from_millis(20))
         .await
         .wrap_err("failed sending finalized payload")?;

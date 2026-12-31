@@ -51,9 +51,6 @@ pub use args::{Args, PositiveDuration};
 // snapshots for overlapping archives can be reused.
 pub const PARTITION_PREFIX: &str = "engine";
 
-/// Disposable chains that may override leader election.
-const BENCHMARK_CHAIN_IDS: [u64; 2] = [1337, 42429];
-
 const MAINNET_TESTNET_EPOCH_LENGTH_BLOCKS: u64 = 21_600;
 
 /// Tempo's peer sync window: nodes up to three mainnet/testnet epochs behind
@@ -77,7 +74,8 @@ pub async fn run_consensus_stack(
     config.validate_simplex_timing()?;
     ensure!(
         config.bench_leader_term.is_none()
-            || BENCHMARK_CHAIN_IDS.contains(&execution_node.chain_spec().chain_id()),
+            || tempo_chainspec::BENCHMARK_CHAIN_IDS
+                .contains(&execution_node.chain_spec().chain_id()),
         "`--consensus.bench-leader-term` requires a benchmark chain",
     );
 
@@ -113,6 +111,7 @@ pub async fn run_consensus_stack(
         );
     }
 
+    consensus::block::configure_admission(&execution_node.chain_spec())?;
     let backfill_quota = commonware_runtime::Quota::per_second(config.backfill_frequency);
     let max_message_size = network::max_message_size(config.max_peers_per_set);
 
@@ -209,6 +208,7 @@ pub async fn run_follow_stack(
     gossip_transport: Option<tempo_node::gossip::TransportHandle>,
 ) -> eyre::Result<()> {
     let chain_spec = execution_node.chain_spec();
+    consensus::block::configure_admission(&chain_spec)?;
 
     let epoch_length = chain_spec
         .info

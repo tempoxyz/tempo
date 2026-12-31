@@ -13,7 +13,7 @@ use futures::{
 };
 use std::time::Duration;
 use tempo_dkg_onchain_artifacts::CeremonyOutput;
-use tempo_payload_types::{TempoBuiltPayload, TempoPayloadAttributes};
+use tempo_payload_types::TempoPayloadAttributes;
 use tracing::Span;
 
 use crate::consensus::{Digest, block::Block};
@@ -68,8 +68,8 @@ impl Mailbox {
     /// The parent in the newest request context selects the pending head,
     /// independently of whether the request completes or is canceled.
     ///
-    /// The built payload is delivered on the returned channel once the
-    /// execution layer finishes constructing it. The receiver may be dropped
+    /// The executor checks the built block's commitments and size before
+    /// delivering it on the returned channel. The receiver may be dropped
     /// to signal that the payload is no longer wanted, whereupon the executor
     /// will drop the payload job.
     ///
@@ -86,7 +86,7 @@ impl Mailbox {
         context: Context<Digest, PublicKey>,
         attributes: TempoPayloadAttributes,
         deferred_ceremony_output: Option<DeferredCeremonyOutput>,
-    ) -> eyre::Result<oneshot::Receiver<TempoBuiltPayload>> {
+    ) -> eyre::Result<oneshot::Receiver<BuiltProposal>> {
         let (response, rx) = oneshot::channel();
         self.inner
             .unbounded_send(Message::in_current_span(Build {
@@ -100,6 +100,17 @@ impl Mailbox {
             )?;
         Ok(rx)
     }
+}
+
+/// A proposal admitted by consensus, with the builder's pacing estimates.
+#[derive(Debug)]
+pub(crate) struct BuiltProposal {
+    /// The same checked block the executor retains for the next build.
+    pub(crate) block: Block,
+    /// Replayable work, excluding time spent waiting for transactions.
+    pub(crate) validation_work_duration: Duration,
+    /// Time validators are expected to spend verifying this block.
+    pub(crate) validation_latency_duration: Duration,
 }
 
 #[derive(Debug)]
@@ -138,7 +149,7 @@ pub(super) struct Build {
     pub(super) attributes: Box<TempoPayloadAttributes>,
     /// Set for a boundary proposal, which carries the DKG ceremony output.
     pub(super) deferred_ceremony_output: Option<DeferredCeremonyOutput>,
-    pub(super) response: oneshot::Sender<TempoBuiltPayload>,
+    pub(super) response: oneshot::Sender<BuiltProposal>,
 }
 
 /// The DKG ceremony output of a boundary proposal, which consensus produces

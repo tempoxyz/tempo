@@ -67,6 +67,10 @@ impl<const BASE_SPEC_ID: u32> EvmConfig<TempoEvmTypes> for TempoConfig<BASE_SPEC
 /// Returns Tempo's opcode configuration over an inherited Ethereum specification.
 pub const fn tempo_opcode_config<const BASE_SPEC_ID: u32>() -> OpcodeConfig<TempoEvmTypes> {
     let mut config = OpcodeConfig::base::<TempoConfig<BASE_SPEC_ID>>();
+    config.set_instruction::<crate::instructions::blockhash>(
+        evm2::interpreter::op::BLOCKHASH,
+        config.static_gas(evm2::interpreter::op::BLOCKHASH),
+    );
     config.set_instruction::<crate::instructions::millis_timestamp>(0x4f, 0);
     config.set_instruction::<crate::instructions::sstore>(evm2::interpreter::op::SSTORE, 0);
     config.set_instruction::<crate::instructions::configurable_account>(0xef, 0);

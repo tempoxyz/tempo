@@ -114,8 +114,7 @@ use futures::{
 };
 use prometheus_client::metrics::{counter::Counter, gauge::Gauge};
 use reth_ethereum::rpc::eth::primitives::BlockNumHash;
-use tempo_node::TempoExecutionData;
-use tempo_payload_types::{TempoBuiltPayload, TempoPayloadAttributes};
+use tempo_payload_types::TempoPayloadAttributes;
 use tokio::{select, sync::watch};
 use tracing::{
     Instrument as _, Level, Span, debug, error, error_span, info, info_span, instrument, warn,
@@ -123,7 +122,7 @@ use tracing::{
 
 use super::{
     Config, ExecutionLayer, Finalized, Marshal,
-    ingress::{Build, Command, Message, VerifyBlock},
+    ingress::{Build, BuiltProposal, Command, Message, VerifyBlock},
 };
 use crate::{
     consensus::{Digest, block::Block},
@@ -931,7 +930,7 @@ where
     fn handle_forkchoice_response(
         &mut self,
         target: LocalState,
-        build: Option<(Span, oneshot::Sender<TempoBuiltPayload>)>,
+        build: Option<(Span, oneshot::Sender<BuiltProposal>)>,
         response: Option<eyre::Result<ForkchoiceUpdated>>,
     ) -> eyre::Result<()> {
         let diverged = || {
@@ -2393,7 +2392,7 @@ enum BuildOutcome {
 /// An FCU response and its build subscriber, if any. A stale update is not submitted.
 struct ForkchoiceOutcome {
     target: LocalState,
-    build: Option<(Span, oneshot::Sender<TempoBuiltPayload>)>,
+    build: Option<(Span, oneshot::Sender<BuiltProposal>)>,
     response: Option<eyre::Result<ForkchoiceUpdated>>,
 }
 
@@ -2413,7 +2412,7 @@ impl ExecutionTaskOutcome {
 struct StartPayloadJob {
     cause: Span,
     payload_id: PayloadId,
-    response: oneshot::Sender<TempoBuiltPayload>,
+    response: oneshot::Sender<BuiltProposal>,
 }
 
 /// Submits a forkchoice update targeting `target`, with the build's payload
@@ -2434,11 +2433,7 @@ async fn execute_forkchoice(
     execution_node: impl ExecutionLayer,
     cause: Span,
     target: LocalState,
-    build: Option<(
-        Span,
-        oneshot::Sender<TempoBuiltPayload>,
-        TempoPayloadAttributes,
-    )>,
+    build: Option<(Span, oneshot::Sender<BuiltProposal>, TempoPayloadAttributes)>,
 ) -> ForkchoiceOutcome {
     let (build, attributes) = match build {
         Some((cause, response, attributes)) if !response.is_canceled() => {
@@ -2633,9 +2628,8 @@ async fn deliver_block(
     execution_node: &impl ExecutionLayer,
     block: Digested<Block>,
 ) -> eyre::Result<PayloadStatusEnum> {
-    let block = block.inner().execution_block();
     let payload_status = execution_node
-        .new_payload(TempoExecutionData { block })
+        .new_payload(block.inner().execution_data())
         .await
         .wrap_err("failed sending new-payload request to execution layer")?;
     if payload_status.is_valid() {
@@ -2735,24 +2729,30 @@ async fn run_payload_job(
     // failure to the subscriber; the cause is only logged here.
     match payload {
         Some(Ok(payload)) => {
-            let retained = payload.clone();
-            if response.send(payload).is_err() {
+            // Check the commitments once. The proposer and the executor must
+            // both use the checked block, including its recovered senders and BAL.
+            let validation_work_duration = payload.validation_work_duration();
+            let validation_latency_duration = payload.validation_latency_duration();
+            let (data, encoded) = payload.into_consensus_execution_payload();
+            let block = match Block::try_from_execution_block_with_encoded_cache(data, encoded) {
+                Ok(block) => block,
+                Err(error) => {
+                    warn!(%error, "built payload failed validation; discarding it");
+                    return None;
+                }
+            };
+            let proposal = BuiltProposal {
+                block: block.clone(),
+                validation_work_duration,
+                validation_latency_duration,
+            };
+            if response.send(proposal).is_err() {
                 info!(
                     "payload subscriber went away before the payload could be delivered; discarding it"
                 );
                 return None;
             }
-            // The application received the block and may propose it; hand
-            // the body to the actor loop for a later build on this proposal.
-            let (execution_block, execution_block_encoded) =
-                retained.into_consensus_execution_payload();
-            Block::try_from_execution_block_with_encoded_cache(
-                execution_block,
-                execution_block_encoded,
-            )
-            .inspect_err(|error| warn!(%error, "built payload failed validation; not retaining it"))
-            .ok()
-            .map(Digested::from)
+            Some(block.into())
         }
         Some(Err(error)) => {
             warn!(

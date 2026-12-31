@@ -35,6 +35,9 @@ pub mod zone_verifier;
 
 pub use tempo_hardfork::{TempoHardfork, constants};
 
+/// Chains that allow opt-in benchmark rules. The default dev chain also uses 1337.
+pub const BENCHMARK_CHAIN_IDS: [u64; 2] = [1337, 42429];
+
 /// Backwards-compatible hardfork import path.
 pub mod hardfork {
     pub use tempo_hardfork::TempoHardfork;

@@ -615,6 +615,14 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             None
         };
         let chain_id = builder.config().chain.chain_id();
+        if args.node_args.bench_lagged_blockhash {
+            eyre::ensure!(
+                tempo_chainspec::BENCHMARK_CHAIN_IDS.contains(&chain_id),
+                "lagged BLOCKHASH requires a benchmark chain",
+            );
+            tempo_evm::enable_bench_lagged_blockhash();
+            info!(chain_id, "Enabled lagged BLOCKHASH on benchmark network");
+        }
 
         // Resolve the bootnodes endpoint:
         // --tempo.bootnodes-endpoint=none -> disabled

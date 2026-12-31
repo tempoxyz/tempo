@@ -3,12 +3,15 @@
 use alloy_primitives::{Address, U256};
 use evm2::{
     AnyError, EvmFeatures, ExecutionError, HostError,
+    constants::BLOCK_HASH_HISTORY,
     evm::SLoad,
     interpreter::{Gas, GasTracker, Host, InstrStop, InterpreterState, Result},
     precompiles::{PrecompileError, PrecompileHalt},
     version::{GasId, GasParams},
 };
 use evm2_macros::instruction;
+use std::sync::OnceLock;
+use tempo_chainspec::BENCHMARK_CHAIN_IDS;
 use tempo_precompiles::{
     configurable_account::{CONFIGURABLE_ACCOUNT_CODE, shim},
     has_input_gas,
@@ -18,8 +21,42 @@ use tempo_precompiles::{
     },
     storage_credits::{StorageCreditsBackend, sstore_storage_credits},
 };
+use tempo_primitives::TempoEvmKind;
 
 use crate::TempoEvmTypes;
+
+// TODO: remove after the pipelined builder benchmark.
+static BENCH_LAGGED_BLOCKHASH: OnceLock<()> = OnceLock::new();
+
+/// Enables lagged BLOCKHASH for this process on T16 and later benchmark L1 chains.
+///
+/// Call this at startup, before any block can execute. Every node on the benchmark
+/// network must opt in, including nodes that only validate or replay blocks.
+/// Repeated calls have no effect. Restart the process to restore standard behavior.
+pub fn enable_bench_lagged_blockhash() {
+    BENCH_LAGGED_BLOCKHASH.get_or_init(|| ());
+}
+
+/// Hides the immediate parent while benchmark workers execute ahead of its header.
+/// The oldest visible block is still 256 blocks back.
+#[instruction(EvmTypes = TempoEvmTypes)]
+pub fn blockhash(cx: _, [number]: [Word]) -> Result<out> {
+    let host = cx.state.host();
+    let depth = host.block_env().number.checked_sub(*number);
+    let hide_parent = depth == Some(U256::ONE)
+        && host.config_spec_id().is_t16()
+        && BENCHMARK_CHAIN_IDS.contains(&host.version().chain_id)
+        && host.ext().kind == TempoEvmKind::L1
+        && BENCH_LAGGED_BLOCKHASH.get().is_some();
+
+    *out = if !hide_parent && depth.is_some_and(|d| !d.is_zero() && d <= BLOCK_HASH_HISTORY) {
+        host.block_hash(number)
+            .map_err(|error| cx.state.fail(error))?
+            .into()
+    } else {
+        U256::ZERO
+    };
+}
 
 /// Opcode returning the block timestamp in milliseconds before T1C.
 #[instruction(EvmTypes = TempoEvmTypes, dynamic_gas)]
@@ -188,19 +225,160 @@ pub fn configurable_account(cx: _) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TempoBlockEnv, TempoEvmExt, TempoTxEnv, build_tempo_evm};
+    use crate::{
+        TempoBlockEnv, TempoEvm, TempoEvmConfig, TempoEvmExt, TempoTxEnv, build_tempo_evm,
+    };
     use alloy_consensus::{SignableTransaction, TxLegacy, transaction::Recovered};
-    use alloy_primitives::{Bytes, Signature, TxKind};
+    use alloy_primitives::{B256, Bytes, Signature, TxKind};
     use evm2::{
         ExecutionError,
         bytecode::Bytecode,
-        evm::{AccountInfo, InMemoryDB, StateChangeSource, precompile::NoPrecompiles},
-        interpreter::MessageExt,
+        evm::{AccountInfo, DbStats, InMemoryDB, StateChangeSource, precompile::NoPrecompiles},
+        interpreter::{MessageExt, op},
     };
+    use reth_evm::{BlockExecutorFactory, ConfigureEvm, precompile_cache::PrecompileCacheMap};
     use reth_execution_types::{BlockState, TransactionChanges};
-    use tempo_chainspec::hardfork::TempoHardfork;
+    use tempo_chainspec::{
+        constants::{mainnet::MAINNET_CHAIN_ID, moderato::MODERATO_CHAIN_ID},
+        hardfork::TempoHardfork::{self, T15, T16},
+        spec::DEV,
+    };
     use tempo_precompiles::{STORAGE_CREDITS_ADDRESS, storage_credits::StorageCredits};
-    use tempo_primitives::TempoTxEnvelope;
+    use tempo_primitives::{
+        TempoEvmKind::{L1, Zone},
+        TempoHeader, TempoTxEnvelope,
+    };
+    use test_case::test_case;
+
+    const HASH: B256 = B256::repeat_byte(0xab);
+
+    fn read_blockhash(evm: &mut TempoEvm<'_>, number: U256) -> B256 {
+        let mut code = vec![op::PUSH32];
+        code.extend_from_slice(&number.to_be_bytes::<32>());
+        code.extend([
+            op::BLOCKHASH,
+            op::PUSH0,
+            op::MSTORE,
+            op::PUSH1,
+            32,
+            op::PUSH0,
+            op::RETURN,
+        ]);
+        let contract = Address::repeat_byte(0x22);
+        let mut message = MessageExt {
+            destination: contract,
+            call_target: contract,
+            code_address: contract,
+            gas_limit: 1_000,
+            code: Bytecode::new_raw(code.into()),
+            ..Default::default()
+        };
+        let result = evm.execute_message(&mut message).unwrap();
+        assert_eq!(result.stop, InstrStop::Return);
+        // BLOCKHASH costs 20 gas whether or not it reads the database. The remaining
+        // instructions and one word of memory expansion cost 16.
+        assert_eq!(message.gas_limit - result.gas.remaining(), 36);
+        B256::from_slice(&result.output)
+    }
+
+    #[test_case(0, U256::ZERO => B256::ZERO)]
+    #[test_case(2, U256::ZERO => HASH)]
+    #[test_case(257, U256::ZERO => B256::ZERO)]
+    #[test_case(257, U256::ONE => HASH)]
+    #[test_case(257, U256::from(255) => HASH)]
+    #[test_case(257, U256::from(257) => B256::ZERO)]
+    #[test_case(257, U256::from(258) => B256::ZERO)]
+    #[test_case(257, U256::MAX => B256::ZERO)]
+    fn blockhash_window(height: u64, number: U256) -> B256 {
+        blockhash_at(T16, 1337, L1, height, number)
+    }
+
+    fn blockhash_at(
+        spec: TempoHardfork,
+        chain_id: u64,
+        kind: TempoEvmKind,
+        height: u64,
+        number: U256,
+    ) -> B256 {
+        let mut db = DbStats::new(InMemoryDB::default());
+        db.inner_mut().insert_block_hash(&number, &HASH);
+        let mut evm = build_tempo_evm(
+            spec,
+            chain_id,
+            TempoBlockEnv {
+                number: U256::from(height),
+                ..Default::default()
+            },
+            &mut db,
+            NoPrecompiles::default(),
+            TempoEvmExt {
+                kind,
+                ..Default::default()
+            },
+        );
+        let hash = read_blockhash(&mut evm, number);
+        drop(evm);
+        assert_eq!(db.counts().get_block_hash, u64::from(hash != B256::ZERO));
+        hash
+    }
+
+    #[test]
+    fn blockhash_matches_across_worker_builder_and_validator() {
+        // Only this test changes the process-wide setting or depends on the parent
+        // hash of a benchmark chain. Check dev defaults before opting in.
+        let parent = |spec, id, kind| blockhash_at(spec, id, kind, 1, U256::ZERO);
+        assert_eq!(parent(T16, 1337, L1), HASH);
+        enable_bench_lagged_blockhash();
+        assert_eq!(parent(T16, 1337, L1), B256::ZERO);
+        assert_eq!(parent(T16, 42429, L1), B256::ZERO);
+        assert_eq!(parent(T15, 1337, L1), HASH);
+        assert_eq!(parent(T16, 1337, Zone), HASH);
+        assert_eq!(parent(T16, MAINNET_CHAIN_ID, L1), HASH);
+        assert_eq!(parent(T16, MODERATO_CHAIN_ID, L1), HASH);
+        assert_eq!(blockhash_at(T16, 1337, L1, 257, U256::ONE), HASH);
+        assert_eq!(blockhash_at(T16, 1337, L1, 257, U256::ZERO), B256::ZERO);
+
+        let config = TempoEvmConfig::new(DEV.clone());
+        let mut header = TempoHeader::default();
+        header.inner.number = 2;
+        let env = config.evm_env(&header).unwrap();
+        let mut db = InMemoryDB::default();
+        db.insert_block_hash(&U256::ONE, &HASH);
+        let grandparent = B256::repeat_byte(0xcd);
+        db.insert_block_hash(&U256::ZERO, &grandparent);
+
+        let mut worker = BlockExecutorFactory::evm_with_env(&config, db.clone(), env.clone());
+        config.record_storage_actions(&mut worker);
+        let mut builder = ConfigureEvm::evm_with_env(&config, db.clone(), env.clone());
+
+        // Compare interpreted payload execution against a compiled import when JIT is enabled.
+        #[cfg(feature = "jit")]
+        let (config, backend) = {
+            let backend = crate::jit::JitBackend::new(crate::jit::RuntimeConfig {
+                blocking: true,
+                ..crate::jit::runtime_config(env.spec)
+            })
+            .unwrap();
+            let factory = crate::TempoEvmFactory::default()
+                .with_jit(backend.clone(), crate::jit::JitMetrics::default());
+            (config.with_evm_factory(factory).with_jit_support(), backend)
+        };
+        let mut validator =
+            config.evm_with_precompile_cache(db, env, PrecompileCacheMap::default(), false);
+        for evm in [&mut worker, &mut builder, &mut validator] {
+            assert_eq!(read_blockhash(evm, U256::ONE), B256::ZERO);
+            assert_eq!(read_blockhash(evm, U256::ZERO), grandparent);
+        }
+        #[cfg(feature = "jit")]
+        {
+            let stats = backend.stats();
+            assert!(
+                stats.lookup_hits >= 2,
+                "both calls must run compiled: {stats:?}"
+            );
+            assert_eq!(stats.compilations_failed, 0);
+        }
+    }
 
     #[test]
     fn sstore_consumes_tip1060_storage_credit() {
