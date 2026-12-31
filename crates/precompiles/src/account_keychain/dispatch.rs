@@ -175,6 +175,7 @@ mod tests {
     use tempo_contracts::precompiles::{
         IAccountKeychain::IAccountKeychainCalls, UnknownFunctionSelector, legacyAuthorizeKeyCall,
     };
+    use test_case::test_matrix;
 
     #[test]
     fn test_account_keychain_selector_coverage() -> eyre::Result<()> {
@@ -263,8 +264,11 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_set_allowed_calls_limits_aliased_calldata_memory() -> eyre::Result<()> {
+    #[test_matrix([TempoHardfork::T3, TempoHardfork::T10, TempoHardfork::T11], [80, 500])]
+    fn test_set_allowed_calls_limits_aliased_calldata_memory(
+        spec: TempoHardfork,
+        width: usize,
+    ) -> eyre::Result<()> {
         fn word(value: usize) -> [u8; 32] {
             let mut out = [0_u8; 32];
             out[24..].copy_from_slice(&(value as u64).to_be_bytes());
@@ -312,10 +316,9 @@ mod tests {
             data
         }
 
-        let calldata = aliased_set_allowed_calls_calldata(500);
-        assert_eq!(calldata.len(), 48_292);
+        let calldata = aliased_set_allowed_calls_calldata(width);
 
-        with_storage(TempoHardfork::T3, || {
+        with_storage(spec, || {
             let mut keychain = AccountKeychain::new();
             let output = keychain.call(&calldata, Address::ZERO);
             assert!(crate::test_util::revert_bytes(&output).is_empty());

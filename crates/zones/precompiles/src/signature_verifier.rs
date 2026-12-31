@@ -9,7 +9,7 @@
 use alloy_primitives::Address;
 use alloy_sol_types::SolInterface;
 use tempo_contracts::precompiles::ISignatureVerifier::ISignatureVerifierCalls;
-use tempo_precompiles::dispatch::abi_decoder_config_for_spec;
+use tempo_precompiles::dispatch::abi_decoder_config;
 
 use crate::{
     execution::{CallCheck, CallRules},
@@ -28,10 +28,9 @@ impl CallRules for SignatureVerifierRules {
         if !spec.is_t15() {
             return CallCheck::Continue;
         }
-        let Ok(call) = ISignatureVerifierCalls::abi_decode_with_config(
-            data,
-            abi_decoder_config_for_spec(spec),
-        ) else {
+        let Ok(call) =
+            ISignatureVerifierCalls::abi_decode_with_config(data, abi_decoder_config(spec, data))
+        else {
             // Preserve the upstream error and gas behavior for malformed or unknown calldata.
             return CallCheck::Continue;
         };

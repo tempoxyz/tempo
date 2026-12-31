@@ -266,6 +266,28 @@ mod tests {
         })
     }
 
+    /// Mainnet transaction 0x74db3488afa907b8a7fb88cd407f253d8d0e374584ca98f71449bc2319413f6b
+    /// succeeded with this calldata before T11.
+    #[test]
+    fn test_pre_t11_approve_accepts_noncanonical_calldata() -> eyre::Result<()> {
+        let owner = Address::random();
+        let mut calldata = ITIP20::approveCall::SELECTOR.to_vec();
+        calldata.resize(13_504, 0xaa);
+
+        with_storage(TempoHardfork::T10, || {
+            let mut token = TIP20Setup::create("Test", "TST", owner).apply()?;
+            token.call(&calldata, owner)?;
+            assert_eq!(
+                token.allowance(ITIP20::allowanceCall {
+                    owner,
+                    spender: Address::repeat_byte(0xaa),
+                })?,
+                U256::from_be_bytes([0xaa; 32])
+            );
+            Ok(())
+        })
+    }
+
     #[test]
     fn test_approve_and_transfer_from() -> eyre::Result<()> {
         let (mut storage, admin) = setup_storage();

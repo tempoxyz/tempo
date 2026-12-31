@@ -3,7 +3,7 @@
 use alloy_primitives::Address;
 use alloy_sol_types::{SolError, SolInterface};
 use tempo_contracts::precompiles::IConfigurableAccount::{self, IConfigurableAccountCalls};
-use tempo_precompiles::dispatch::abi_decoder_config_for_spec;
+use tempo_precompiles::dispatch::abi_decoder_config;
 
 use crate::{
     execution::{CallCheck, CallRules},
@@ -18,7 +18,7 @@ impl CallRules for ConfigurableAccountRules {
     fn admit(&self, data: &[u8], _caller: Address) -> CallCheck {
         let Ok(call) = IConfigurableAccountCalls::abi_decode_with_config(
             data,
-            abi_decoder_config_for_spec(StorageCtx::default().spec()),
+            abi_decoder_config(StorageCtx::default().spec(), data),
         ) else {
             // Preserve the upstream error and gas behavior for malformed or unknown calldata.
             return CallCheck::Continue;

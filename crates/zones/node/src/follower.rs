@@ -17,7 +17,7 @@ use std::{
 };
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_evm::consensus::validate_body_against_header;
-use tempo_precompiles::dispatch::abi_decoder_config_for_spec;
+use tempo_precompiles::dispatch::abi_decoder_config;
 use tempo_primitives::{Block, TempoHeader, TempoTxEnvelope};
 use tokio::sync::mpsc;
 use tokio_util::sync;
@@ -1067,7 +1067,7 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
         );
         let call = IZoneInbox::advanceTempoHeadersCall::abi_decode_with_config(
             signed.tx().input.as_ref(),
-            abi_decoder_config_for_spec(TempoHardfork::latest()),
+            abi_decoder_config(TempoHardfork::latest(), signed.tx().input.as_ref()),
         )?;
         eyre::ensure!(
             call.headers.len() <= MAX_TEMPO_HEADERS_PER_ZONE_BLOCK,
@@ -1085,7 +1085,7 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
         return Ok(DecodedTempoImport::CheckpointOnly { headers });
     }
     let input = signed.tx().input.as_ref();
-    let config = abi_decoder_config_for_spec(TempoHardfork::latest());
+    let config = abi_decoder_config(TempoHardfork::latest(), input);
     // TIP-1196: from T15 the builder sends the overload carrying symmetric openings.
     let (header_bytes, deposits, enabled_tokens) = if input
         .starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR)

@@ -15,7 +15,7 @@ use alloy_sol_types::SolCall;
 use tempo_contracts::precompiles::IReceivePolicyGuard;
 use tempo_precompiles::{
     address_registry::AddressRegistry,
-    dispatch::{abi_decoder_config_for_spec, selector_from_calldata},
+    dispatch::{abi_decoder_config, selector_from_calldata},
 };
 
 /// Admission for receipt balance lookups: stakeholders and, from T15, readers of their orgs.
@@ -37,7 +37,7 @@ impl CallRules for ReceivePolicyGuardRules {
 
         let Ok(call) = IReceivePolicyGuard::balanceOfCall::abi_decode_raw_with_config(
             &data[4..],
-            abi_decoder_config_for_spec(StorageCtx::default().spec()),
+            abi_decoder_config(StorageCtx::default().spec(), data),
         ) else {
             // Preserve the upstream ABI error for malformed calldata.
             return CallCheck::Continue;

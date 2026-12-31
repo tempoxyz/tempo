@@ -19,14 +19,28 @@ sol! {
 /// Maximum memory the ABI decoder may allocate for a precompile call.
 pub const ABI_DECODER_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 
+/// Memory the ABI decoder may allocate per calldata byte before T11, whose decoder accepts
+/// overlapping dynamic data. Canonical calldata decodes into less memory than its own length.
+const PRE_T11_DECODER_MEMORY_PER_BYTE: usize = 8;
+
 /// Returns the hardfork-aware ABI decoder configuration used to dispatch precompile calls.
+/// `calldata` is the full input, selector included. Only its length is used.
 /// Strict decoding starts at T11; T12 additionally permits trailing bytes.
 #[inline]
-pub const fn abi_decoder_config_for_spec(
+pub const fn abi_decoder_config(
     spec: TempoHardfork,
+    calldata: &[u8],
 ) -> alloy::sol_types::abi::AbiDecoderConfig {
+    let scaled_limit = calldata
+        .len()
+        .saturating_mul(PRE_T11_DECODER_MEMORY_PER_BYTE);
+    let memory_limit = if spec.is_t11() || scaled_limit > ABI_DECODER_MEMORY_LIMIT {
+        ABI_DECODER_MEMORY_LIMIT
+    } else {
+        scaled_limit
+    };
     alloy::sol_types::abi::AbiDecoderConfig::new()
-        .memory_limit(ABI_DECODER_MEMORY_LIMIT)
+        .memory_limit(memory_limit)
         .strict(spec.is_t11())
         .validate_allow_trailing_bytes(spec.is_t12())
 }
@@ -190,8 +204,9 @@ macro_rules! dispatch {
                             |data| {
                                 <Calls as alloy::sol_types::SolInterface>::abi_decode_with_config(
                                     data,
-                                    $crate::dispatch::abi_decoder_config_for_spec(
+                                    $crate::dispatch::abi_decoder_config(
                                         $crate::storage::StorageCtx.spec(),
+                                        data,
                                     ),
                                 )
                             },
@@ -298,11 +313,16 @@ mod tests {
             TempoHardfork::T12,
             TempoHardfork::T13,
         ] {
-            let config = abi_decoder_config_for_spec(spec);
+            let config = abi_decoder_config(spec, &canonical);
             assert_eq!(config.get_strict(), spec.is_t11());
             assert_eq!(config.get_validate(), spec.is_t11());
             assert_eq!(config.get_validate_allow_trailing_bytes(), spec.is_t12());
-            assert_eq!(config.get_memory_limit(), ABI_DECODER_MEMORY_LIMIT);
+            let memory_limit = if spec.is_t11() {
+                ABI_DECODER_MEMORY_LIMIT
+            } else {
+                canonical.len() * PRE_T11_DECODER_MEMORY_PER_BYTE
+            };
+            assert_eq!(config.get_memory_limit(), memory_limit);
 
             let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
             for suffix_len in [0, 1, 32, 33] {
