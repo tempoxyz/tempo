@@ -228,6 +228,11 @@ impl Metrics {
         self.parent_present.set(i64::from(present));
     }
 
+    pub(super) fn set_latest_verified(&self, round: Round) {
+        self.latest_verified_epoch.set(round.epoch().get() as i64);
+        self.latest_verified_view.set(round.view().get() as i64);
+    }
+
     pub(super) fn announced(&mut self, round: Round, peer: B512, now: SystemTime) {
         if self.announcements.iter().any(|first| first.round == round) {
             return;
