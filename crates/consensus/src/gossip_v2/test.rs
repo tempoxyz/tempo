@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::{
     CertificateError, CertificateMailbox, Marshal,
-    actor::{ANNOUNCE, CERTIFICATE},
+    server::{ANNOUNCE, CERTIFICATE},
 };
 use crate::{
     consensus::Digest,
