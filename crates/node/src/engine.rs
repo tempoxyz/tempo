@@ -152,6 +152,18 @@ where
         if let Err(kind) = self.validate_header(block.block().sealed_header(), ctx.state()) {
             return Err(InsertBlockError::new(block.split().0, kind).into());
         }
+        // Reth's downloaded-block path uses its default recovery iterator. A sealed Tempo block
+        // without an access-list sidecar can use the same recovery and validation as a payload.
+        if block.header().expiring_nonce_root.is_some()
+            && block.header().block_access_list_hash().is_none()
+            && block.data().is_none()
+        {
+            let (block, _) = block.split();
+            let payload = TempoExecutionData {
+                block: Arc::new(block).into(),
+            };
+            return self.inner.validate_payload(payload, ctx);
+        }
         self.inner.validate_block(block, ctx)
     }
 

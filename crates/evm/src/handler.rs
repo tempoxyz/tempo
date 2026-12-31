@@ -11,7 +11,7 @@ pub use self::config::{
 use self::config::{TempoFeeContext, TempoHandlerHooks};
 use crate::{
     ExecutionContext, FeePaymentError, TempoAaTx, TempoInvalidTransaction, TempoTxEnv,
-    transaction_error::ConfigurableAccountError,
+    expiring_nonces::in_activation_window, transaction_error::ConfigurableAccountError,
 };
 use alloy_eips::eip7623::tokens_in_calldata;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, TxKind, U256, map::AddressSet};
@@ -26,7 +26,7 @@ use evm2::{
         validate_priority_fee, validate_tx_gas_limit_cap, warm_access_list,
     },
     evm::handler::{GasSettlement, TxHandlerHooks},
-    interpreter::{GasTracker, InstrStop, MessageResult},
+    interpreter::{GasTracker, InstrStop, MessageResult, gas::COLD_SLOAD_COST},
     precompiles::PrecompileError,
     registry::{HandlerError, HandlerResult, TxRequest},
     version::{GasId, GasParams},
@@ -392,7 +392,28 @@ fn nonce_intrinsic_gas(host: &Evm<'_, TempoEvmTypes>, aa: &TempoAaTx) -> (u64, u
     let spec = host.config_spec_id();
     let params = &host.version().gas_params;
 
-    if tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t1() {
+    if tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t16() {
+        // Retain the legacy cold-read component only while the frozen slot is consulted.
+        let block = host.block();
+        let reads_frozen_slot = block
+            .ext
+            .t16_activation_timestamp
+            .is_some_and(|activation| {
+                in_activation_window(
+                    activation,
+                    block.timestamp.saturating_to::<u64>(),
+                    spec.expiring_nonce_max_expiry_secs(),
+                )
+            });
+        (
+            if reads_frozen_slot {
+                u64::from(COLD_SLOAD_COST)
+            } else {
+                0
+            },
+            0,
+        )
+    } else if tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t1() {
         (EXPIRING_NONCE_GAS, 0)
     } else if spec.is_t1() && tx.nonce == 0 {
         // TIP-1000: Storage pricing updates for launch
@@ -428,6 +449,7 @@ fn validate_time_window(
     valid_after: Option<u64>,
     valid_before: Option<u64>,
     timestamp: u64,
+    max_expiring_nonce_expiry: Option<u64>,
 ) -> Result<(), TempoInvalidTransaction> {
     // Validate validAfter constraint
     if let Some(valid_after) = valid_after
@@ -440,13 +462,21 @@ fn validate_time_window(
     }
     // Validate validBefore constraint
     // Keep this aligned with transaction-pool expiry checks.
-    if let Some(valid_before) = valid_before
-        && timestamp >= valid_before
-    {
-        return Err(TempoInvalidTransaction::ValidBefore {
-            current: timestamp,
-            valid_before,
-        });
+    if let Some(valid_before) = valid_before {
+        if let Some(max_allowed) = max_expiring_nonce_expiry {
+            if valid_before <= timestamp || valid_before > max_allowed {
+                return Err(TempoInvalidTransaction::InvalidExpiringNonceExpiry {
+                    timestamp,
+                    valid_before,
+                    max_allowed,
+                });
+            }
+        } else if timestamp >= valid_before {
+            return Err(TempoInvalidTransaction::ValidBefore {
+                current: timestamp,
+                valid_before,
+            });
+        }
     }
     Ok(())
 }
@@ -1158,13 +1188,29 @@ fn apply_nonce(
             .valid_before
             .map(|value| value.get())
             .ok_or(TempoInvalidTransaction::ExpiringNonceMissingValidBefore)?;
+        if spec.is_t16() {
+            // TIP-1173: the time window was checked above and the block executor handles replays.
+            return Ok(protocol_nonce);
+        }
+        let timestamp = host.block().timestamp.saturating_to::<u64>();
+        let max_expiry_secs = spec.expiring_nonce_max_expiry_secs();
+        let max_allowed = timestamp.saturating_add(max_expiry_secs);
+        let expiry_error = || {
+            TempoInvalidTransaction::NonceManagerError(if valid_before <= timestamp {
+                format!(
+                    "expiring nonce transaction expired: valid_before ({valid_before}) <= block timestamp ({timestamp})"
+                )
+            } else {
+                format!(
+                    "expiring nonce valid_before ({valid_before}) too far in the future: must be within {max_expiry_secs}s of block timestamp ({timestamp}), max allowed is {max_allowed}"
+                )
+            })
+        };
         let replay_hash = if spec.is_t1b() {
             envelope.unique_tx_identifier()
         } else {
             envelope.tx_hash()
         };
-        let timestamp = host.block().timestamp.saturating_to::<u64>();
-        let max_expiry_secs = spec.expiring_nonce_max_expiry_secs();
         let capacity = spec.expiring_nonce_set_capacity();
         return StorageCtx::enter_evm_without_tip1060_accounting(host, || {
             let mut nonces = NonceManager::new();
@@ -1181,18 +1227,11 @@ fn apply_nonce(
             nonces
                 .check_and_mark_expiring_nonce(replay_hash, valid_before)
                 .map_err(|error| match error {
-                    TempoPrecompileError::Database(_) | TempoPrecompileError::Fatal(_) => error.into(),
+                    TempoPrecompileError::Database(_) | TempoPrecompileError::Fatal(_) => {
+                        error.into()
+                    }
                     TempoPrecompileError::NonceError(NonceError::InvalidExpiringNonceExpiry(_)) => {
-                        let max_allowed = timestamp.saturating_add(max_expiry_secs);
-                        if valid_before <= timestamp {
-                            TempoInvalidTransaction::NonceManagerError(format!(
-                                "expiring nonce transaction expired: valid_before ({valid_before}) <= block timestamp ({timestamp})"
-                            )).into()
-                        } else {
-                            TempoInvalidTransaction::NonceManagerError(format!(
-                                "expiring nonce valid_before ({valid_before}) too far in the future: must be within {max_expiry_secs}s of block timestamp ({timestamp}), max allowed is {max_allowed}"
-                            )).into()
-                        }
+                        expiry_error().into()
                     }
                     TempoPrecompileError::NonceError(NonceError::ExpiringNonceReplay(_)) => {
                         TempoInvalidTransaction::ExpiringNonceReplay.into()
@@ -1475,6 +1514,8 @@ fn prepare_aa(
             .filter(|_| !request.host.ext().skip_valid_after_check),
         tx.valid_before.map(|value| value.get()),
         timestamp,
+        (spec.is_t16() && tx.is_expiring_nonce_tx())
+            .then(|| timestamp.saturating_add(spec.expiring_nonce_max_expiry_secs())),
     )?;
 
     // From T14, configurable-account state checks load more accounts, so transaction warmth

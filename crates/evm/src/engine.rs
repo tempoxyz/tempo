@@ -1,5 +1,6 @@
 use crate::{TempoEvmConfig, TempoTxEnv};
 use alloy_consensus::{
+    BlockHeader as _,
     crypto::RecoveryError,
     transaction::{Recovered, TxHashRef},
 };
@@ -9,6 +10,8 @@ use reth_evm::{
     ExecutionCtxFor, RecoveredTx, SenderRecoveryCache, WithConversionCost,
 };
 use reth_primitives_traits::{SealedOrRecoveredBlock, SignedTransaction};
+use std::num::NonZeroUsize;
+use tempo_chainspec::TempoHardforks as _;
 use tempo_payload_types::TempoExecutionData;
 use tempo_primitives::{Block, TempoTxEnvelope, gas::SECP256K1_VERIFY_GAS};
 
@@ -34,11 +37,16 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
     ) -> Result<impl ExecutableTxIterator<Self>, Self::Error> {
         let block = payload.block.clone();
         let sender_recovery_cache = self.sender_recovery_cache.clone();
-        let mut transactions = Vec::with_capacity(block.body().transactions.len());
-        let mut expiring_nonce_idx = 0;
+        let header = block.header();
+        let timestamp = header.timestamp();
+        let spec = self.chain_spec().tempo_hardfork_at(timestamp);
+        let count = block.body().transactions.len();
+        let mut nonce_indices =
+            smallvec::SmallVec::<[Option<NonZeroUsize>; 16]>::with_capacity(count);
+        let mut expiries = smallvec::SmallVec::<[Option<u64>; 16]>::new();
         let mut conversion_cost = 0;
 
-        for (idx, tx) in block.body().transactions.iter().enumerate() {
+        for tx in &block.body().transactions {
             // Sender recovery also verifies the owner approvals of the inline key authorization.
             conversion_cost +=
                 tx.as_aa().map_or(1, |aa| {
@@ -53,22 +61,38 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
                         })
                         .sum()
                 });
-            if tx.is_expiring_nonce() {
-                transactions.push((idx, Some(expiring_nonce_idx)));
-                expiring_nonce_idx += 1;
+            if let Some(aa) = tx.as_aa().filter(|aa| aa.tx().is_expiring_nonce_tx()) {
+                expiries.push(aa.tx().valid_before.map(std::num::NonZeroU64::get));
+                nonce_indices.push(NonZeroUsize::new(expiries.len()));
             } else {
-                transactions.push((idx, None));
+                nonce_indices.push(None);
             }
         }
 
+        let speculative = self.expiring_nonce_sets().prepare_speculative(
+            block.hash(),
+            header.parent_hash(),
+            timestamp,
+            spec,
+            count,
+            &expiries,
+        );
+
         Ok(WithConversionCost::new(
-            (transactions, move |(index, expiring_nonce_idx)| {
-                RecoveredInBlock::new(
+            (0..count, move |index: usize| {
+                let expiring_nonce_idx = nonce_indices[index].map(|i| i.get() - 1);
+                let recovered = RecoveredInBlock::new(
                     block.clone(),
                     index,
                     expiring_nonce_idx,
                     sender_recovery_cache.as_ref(),
-                )
+                )?;
+                if let Some(i) = expiring_nonce_idx
+                    && let Some(job) = &speculative
+                {
+                    job.recovered(i, recovered.tx(), *recovered.signer());
+                }
+                Ok::<_, RecoveryError>(recovered)
             }),
             conversion_cost,
         ))
@@ -110,6 +134,10 @@ impl RecoveredInBlock {
             })
         {
             cache.recover(tx)?
+        } else if expiring_nonce_idx.is_some()
+            && let Some(aa) = tx.as_aa()
+        {
+            aa.recover_signer_with_expiring_nonce_hash()?.0
         } else {
             tx.try_recover()?
         };
@@ -140,6 +168,10 @@ impl ExecutableTxParts<Recovered<TempoTxEnv>, TempoTxEnvelope> for RecoveredInBl
         // Populate the original envelope's lazy hash before cloning it into the EVM transaction
         // environment so both copies carry the cached value.
         let _ = self.tx().tx_hash();
+        if self.expiring_nonce_idx.is_some() {
+            // Both the environment and the ordered check reuse the recovered replay hash.
+            let _ = self.tx().unique_tx_identifier(signer);
+        }
         let recovered = Recovered::new_unchecked(self.tx().clone(), signer);
         let mut tx_env = TempoTxEnv::from(recovered);
         tx_env.set_expiring_nonce_idx(self.expiring_nonce_idx);
