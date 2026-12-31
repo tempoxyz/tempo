@@ -5045,20 +5045,20 @@ fn erc1271_signature(f: &Fixture, hash: B256) -> Bytes {
     TempoSignature::ConfigurableAccount(approval).to_bytes()
 }
 
+fn legacy_erc1271_input(data: Bytes, signature: Bytes) -> Vec<u8> {
+    ILegacyERC1271::isValidSignatureCall { data, signature }.abi_encode()
+}
+
+/// Safe 1.3.0 and 1.4.1 pass the 66-byte EIP-712 preimage to the contract owner.
 #[test_case(TempoHardfork::T15)]
 #[test_case(TempoHardfork::T16)]
 fn legacy_erc1271_accepts_safe_preimage_from_t16(spec: TempoHardfork) {
     let mut f = registered_account_fixture(spec);
     seed_relayer(&mut f);
     let account = f.account;
-    // Safe 1.3.0 and 1.4.1 pass the EIP-712 prefix, domain separator and transaction struct hash.
     let data = [b"\x19\x01".as_slice(), &[1; 32], &[2; 32]].concat();
     let signature = erc1271_signature(&f, keccak256(&data));
-    let input = ILegacyERC1271::isValidSignatureCall {
-        data: data.into(),
-        signature,
-    }
-    .abi_encode();
+    let input = legacy_erc1271_input(data.into(), signature);
     let result = relayed(&mut f, Call::new(account, input), AA_GAS_LIMIT, None);
     if spec == TempoHardfork::T15 {
         assert!(result.stop.is_revert(), "{result:?}");
@@ -5086,13 +5086,12 @@ fn legacy_erc1271_hashes_data_and_charges_by_word(len: usize) {
         signature: signature.clone(),
     }
     .abi_encode();
-    let legacy_input = ILegacyERC1271::isValidSignatureCall { data, signature }.abi_encode();
+    let legacy_input = legacy_erc1271_input(data, signature);
+    // TIP-1100 charges each form for its own calldata before the shim decodes it.
     let mut gas_without_input_cost = |input: &[u8], magic: [u8; 4]| {
         in_storage_ctx(&mut f.evm, || {
-            assert_eq!(
-                shim::call(account, input).unwrap().bytes(),
-                Selector::from(magic).abi_encode()
-            );
+            let output = shim::call(account, input).unwrap();
+            assert_eq!(output.bytes(), Selector::from(magic).abi_encode());
             StorageCtx.gas_used() - input_cost(spec, input.len()).unwrap()
         })
     };
@@ -5119,32 +5118,23 @@ fn legacy_erc1271_rejects_malformed_input_and_propagates_verifier_errors() {
     let mut f = registered_account_fixture(TempoHardfork::T16);
     seed_relayer(&mut f);
     let account = f.account;
-    let encode_call = |signature: Bytes| {
-        ILegacyERC1271::isValidSignatureCall {
-            data: bytes!("abcd"),
-            signature,
-        }
-        .abi_encode()
-    };
-    let mut truncated = encode_call(Bytes::new());
+    let signature = erc1271_signature(&f, B256::ZERO);
+    let encode = |signature| legacy_erc1271_input(bytes!("abcd"), signature);
+    let mut verify = |input| relayed(&mut f, Call::new(account, input), AA_GAS_LIMIT, None);
+
+    let mut truncated = encode(Bytes::new());
     truncated.pop();
-    let result = relayed(&mut f, Call::new(account, truncated), AA_GAS_LIMIT, None);
+    let result = verify(truncated);
     assert!(result.stop.is_revert(), "{result:?}");
     assert!(result.output.is_empty());
 
-    let malformed = Call::new(account, encode_call(Bytes::new()));
-    let result = relayed(&mut f, malformed, AA_GAS_LIMIT, None);
     assert_reverts_with(
-        &result,
+        &verify(encode(Bytes::new())),
         ISignatureVerifier::InvalidFormat {},
         "malformed witness",
     );
-
-    let signature = erc1271_signature(&f, B256::ZERO);
-    let invalid = Call::new(account, encode_call(signature));
-    let result = relayed(&mut f, invalid, AA_GAS_LIMIT, None);
     assert_reverts_with(
-        &result,
+        &verify(encode(signature)),
         ISignatureVerifier::InvalidSignature {},
         "wrong digest",
     );
@@ -5172,6 +5162,7 @@ fn configurable_marker_is_gated_by_fork_and_commitment(
     assert!(result.output.is_empty());
 }
 
+/// Calls through the marker use the storage context of the EVM call kind.
 #[test_case(TempoHardfork::T14, None)]
 #[test_case(TempoHardfork::T16, Some(bytes!("abcd")))]
 fn configurable_marker_static_and_delegate_calls(spec: TempoHardfork, preimage: Option<Bytes>) {
@@ -5184,7 +5175,7 @@ fn configurable_marker_static_and_delegate_calls(spec: TempoHardfork, preimage: 
     let signature = erc1271_signature(&f, hash);
     let (input, magic) = match preimage {
         Some(data) => (
-            ILegacyERC1271::isValidSignatureCall { data, signature }.abi_encode(),
+            legacy_erc1271_input(data, signature),
             ILegacyERC1271::isValidSignatureCall::SELECTOR,
         ),
         None => (

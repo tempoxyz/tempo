@@ -1,4 +1,4 @@
-//! Read-only hooks for registered configurable accounts.
+//! Stateless dispatcher executed by the protocol-installed account marker.
 
 use crate::{
     charge_input_cost, dispatch::ABI_DECODER_MEMORY_LIMIT, input_cost,
@@ -16,8 +16,12 @@ use tempo_contracts::precompiles::configurable_account::{
     IConfigurableAccountShim, ILegacyERC1271,
 };
 
-// ERC-1271 and ERC-721 callers may append data or omit padding on the final `bytes`.
-// Match Solidity by accepting both while rejecting truncated values.
+const ERC1271_MAGIC: [u8; 4] = IConfigurableAccountShim::isValidSignatureCall::SELECTOR;
+const LEGACY_ERC1271_MAGIC: [u8; 4] = ILegacyERC1271::isValidSignatureCall::SELECTOR;
+
+/// Hook decoder configuration, matching Solidity callees: values are validated, but unlike
+/// precompile dispatch, trailing data and a final `bytes` without its padding are accepted, since
+/// ERC-1271 and ERC-721 caller libraries send them. Truncated input still fails.
 const DECODER_CONFIG: AbiDecoderConfig = AbiDecoderConfig::new()
     .memory_limit(ABI_DECODER_MEMORY_LIMIT)
     .validate(true);
@@ -30,28 +34,17 @@ pub fn call(account: Address, input: &[u8]) -> PrecompileResult {
     if input.is_empty() {
         return Ok(PrecompileOutput::new(Bytes::new()));
     }
-    if input.starts_with(&IConfigurableAccountShim::isValidSignatureCall::SELECTOR) {
+    if input.starts_with(&ERC1271_MAGIC) {
         let call = decode_hook::<IConfigurableAccountShim::isValidSignatureCall>(input)?;
         return view(call, |call| {
-            verify_signature(
-                account,
-                call.hash,
-                &call.signature,
-                IConfigurableAccountShim::isValidSignatureCall::SELECTOR,
-            )
+            verify_signature(account, call.hash, &call.signature, ERC1271_MAGIC)
         });
     }
-    if input.starts_with(&ILegacyERC1271::isValidSignatureCall::SELECTOR)
-        && StorageCtx.spec().is_t16()
-    {
+    if input.starts_with(&LEGACY_ERC1271_MAGIC) && StorageCtx.spec().is_t16() {
         let call = decode_hook::<ILegacyERC1271::isValidSignatureCall>(input)?;
         return view(call, |call| {
-            verify_signature(
-                account,
-                StorageCtx.keccak256(&call.data)?,
-                &call.signature,
-                ILegacyERC1271::isValidSignatureCall::SELECTOR,
-            )
+            let hash = StorageCtx.keccak256(&call.data)?;
+            verify_signature(account, hash, &call.signature, LEGACY_ERC1271_MAGIC)
         });
     }
     if input.starts_with(&IConfigurableAccountShim::onERC721ReceivedCall::SELECTOR) {
