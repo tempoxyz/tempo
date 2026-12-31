@@ -70,7 +70,7 @@ About the rules themselves:
 ## Checks
 
     ./verify.sh              # needs cargo-verus on PATH; expects "0 errors"
-    python3 check_contracts.py  # every contract has the form above
+    python3 check_contracts.py  # every contract has the form above, and the pool has no other functions
     python3 mutants.py       # injects bugs one at a time; Verus must reject each
 
 CI runs all three when this crate changes. A normal build erases the contracts and proofs.

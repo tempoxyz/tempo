@@ -1,5 +1,6 @@
 """Checks that every operation in interface.rs has the same contract: wf() is kept, and the result is
-what the rule of the same name gives for the same arguments. Also that src/spec/ has no code to run.
+what the rule of the same name gives for the same arguments. Also that src/spec/ has no code to run,
+and that PoolCore and Best have no function that isn't in the interface.
 
 Usage: python3 check_contracts.py
 """
@@ -16,6 +17,12 @@ REQUIRES = {
 }
 # A field of the pool instead of a rule.
 FIELDS = {"PoolOperations::base_fee"}
+# All that PoolCore and Best implement. An impl of their own could hide a function of the interface.
+IMPLS = {
+    "pool_core.rs": ["View for PoolCore<T>", "PoolOperations<T> for PoolCore<T>", "View for Best<T>",
+                     "BestOperations<T> for Best<T>"],
+    "lib.rs": ["std::fmt::Debug for PoolCore<T>", "std::fmt::Debug for Best<T>"],
+}
 
 def code_of(path):
     return re.sub(r"//.*", "", path.read_text())
@@ -98,8 +105,16 @@ def main():
             if not {"spec", "proof"} & set(kind.split()) and (path != INTERFACE or end == "{"):
                 problems.append(f"{path.name}: {name} is implementation")
     # Nothing else may be public that isn't in the interface.
-    if re.search(r"\bpub(\(crate\))? (const )?fn\b", code_of(SRC / "pool_core.rs")):
-        problems.append("pool_core.rs: it has a function that isn't in the interface")
+    if re.findall(r"\bpub\b.*", code_of(SRC / "pool_core.rs")) != ["pub struct PoolCore<T> {", "pub struct Best<T> {"]:
+        problems.append("pool_core.rs: it makes more than PoolCore and Best public")
+    for path in SRC.rglob("*.rs"):
+        code = code_of(path)
+        if path.parent == SRC and path.name in IMPLS:
+            impls = [" ".join(impl.split()) for impl in re.findall(r"\bimpl\b([^{]*)\{", code)]
+            if impls != [f"<T> {impl}" for impl in IMPLS[path.name]]:
+                problems.append(f"{path.name}: PoolCore and Best implement something else than expected")
+        elif re.search(r"\bPoolCore\b|(?<!type )(?<!Self::)\bBest\b", code):
+            problems.append(f"{path.name}: only pool_core.rs and lib.rs may use PoolCore and Best")
     lib = code_of(SRC / "lib.rs")
     if re.findall(r"\bpub (?:mod|use) (\w+)", lib) != ["spec", "pool_core", "spec"] or re.search(r"\bpub fn\b", lib):
         problems.append("lib.rs: it makes more than spec, PoolCore and Best public")
