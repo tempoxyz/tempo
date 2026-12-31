@@ -761,6 +761,41 @@ impl<'a> TempoBlockExecutor<'a> {
         Ok(())
     }
 
+    fn apply_post_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
+        self.drain_recorder()?;
+        self.set_post_execution_block_access_index();
+        self.apply_current_committee_system_call()
+    }
+
+    /// Starts processing the complete T13+ access list before finishing the replay set and bundle.
+    ///
+    /// The callback runs only when recording is enabled. Its result must not be published until
+    /// this method succeeds: the expiring nonce commitment can still fail validation.
+    pub fn finish_with_bal_task<T>(
+        mut self,
+        start_task: impl FnOnce(Bal) -> T,
+    ) -> Result<(BlockExecutionOutput<TempoReceipt>, Option<T>), BlockExecutionError> {
+        if !self.evm().config_spec_id().is_t13() {
+            return Err(BlockExecutionError::msg(
+                "native BAL finalization requires T13",
+            ));
+        }
+        self.apply_post_execution_changes()?;
+        let expiring_nonces = mem::take(&mut self.expiring_nonces);
+        let elapsed = self.opened.elapsed();
+        let commit = self.commit_time;
+        let start = std::time::Instant::now();
+        let sealed = SealedBlock::seal(self, start_task);
+        expiring_nonces.finish()?;
+        let seal = start.elapsed();
+        let start = std::time::Instant::now();
+        let out = sealed.into_output();
+        if out.1.is_some() && out.0.result.receipts.len() >= 100 {
+            tracing::debug!(target:"engine::tree::bal_execution_path", count=out.0.result.receipts.len(), wall_us=elapsed.as_micros() as u64,commit_us=commit.as_micros() as u64,seal_us=seal.as_micros() as u64,bundle_us=start.elapsed().as_micros() as u64, "BAL phase sample");
+        }
+        Ok(out)
+    }
+
     /// Selects the EIP-7928 index reserved for post-execution system calls.
     fn set_post_execution_block_access_index(&mut self) {
         if self.evm().state().bal_builder().is_some() {
@@ -1339,27 +1374,11 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         mut self,
     ) -> Result<(BlockExecutionOutput<TempoReceipt>, Option<BlockAccessList>), BlockExecutionError>
     {
-        self.drain_recorder()?;
-        self.set_post_execution_block_access_index();
-        self.apply_current_committee_system_call()?;
-
-        let expiring_nonces = std::mem::take(&mut self.expiring_nonces);
-
         if self.evm().config_spec_id().is_t13() {
-            let elapsed = self.opened.elapsed();
-            let commit = self.commit_time;
-            let start = std::time::Instant::now();
-            let sealed = SealedBlock::seal(self);
-            expiring_nonces.finish()?;
-            let seal = start.elapsed();
-            let start = std::time::Instant::now();
-            let out = sealed.into_output();
-            if out.1.is_some() && out.0.result.receipts.len() >= 100 {
-                tracing::debug!(target:"engine::tree::bal_execution_path", count=out.0.result.receipts.len(), wall_us=elapsed.as_micros() as u64,commit_us=commit.as_micros() as u64,seal_us=seal.as_micros() as u64,bundle_us=start.elapsed().as_micros() as u64, "BAL phase sample");
-            }
-            return Ok(out);
+            return self.finish_with_bal_task(BlockAccessList::from);
         }
-
+        self.apply_post_execution_changes()?;
+        let expiring_nonces = mem::take(&mut self.expiring_nonces);
         let block_gas_used = self.block_gas_used;
         let use_regular_gas = self.evm().version().feature(evm2::EvmFeatures::EIP8037);
         let (mut output, block_access_list) = self.inner.finish_with_block_access_list()?;
@@ -1474,20 +1493,20 @@ fn zone_runtime_fork(spec: TempoHardfork) -> Option<TempoHardfork> {
 ///
 /// Keeps `block_state` private with no mutation methods so post-state cannot be modified once
 /// the parallel state-root hook is released.
-struct SealedBlock {
+struct SealedBlock<T> {
     block_state: reth_execution_types::BlockState,
     result: reth_execution_types::BlockExecutionResult<TempoReceipt>,
-    block_access_list: Option<BlockAccessList>,
+    block_access_list: Option<T>,
 }
 
-impl SealedBlock {
+impl<T> SealedBlock<T> {
     /// Consumes `executor`, dropping its EVM and state-update hook before returning a frozen
     /// handle that can only materialize `BundleState`.
-    fn seal(executor: TempoBlockExecutor<'_>) -> Self {
+    fn seal(executor: TempoBlockExecutor<'_>, start_task: impl FnOnce(Bal) -> T) -> Self {
         let block_gas_used = executor.block_gas_used;
         let use_regular_gas = executor.evm().version().feature(evm2::EvmFeatures::EIP8037);
         let mut inner = executor.inner.inner;
-        let block_access_list = inner.evm.state_mut().take_bal_builder().map(Into::into);
+        let block_access_list = inner.evm.state_mut().take_bal_builder().map(start_task);
         let gas_used = if use_regular_gas {
             block_gas_used
         } else {
@@ -1508,7 +1527,7 @@ impl SealedBlock {
         }
     }
 
-    fn into_output(self) -> (BlockExecutionOutput<TempoReceipt>, Option<BlockAccessList>) {
+    fn into_output(self) -> (BlockExecutionOutput<TempoReceipt>, Option<T>) {
         (
             BlockExecutionOutput::new(self.result, self.block_state.into_bundle()),
             self.block_access_list,
@@ -2743,7 +2762,12 @@ mod tests {
         assert_eq!(proposer.receipts().len(), 5);
         proposer.execute_transaction(txs[5].clone())?;
         assert_eq!(proposer.expiring_nonces.entries(), entries);
-        assert_eq!(proposer.finish_with_block_access_list()?, expected);
+        let actual = std::thread::scope(|scope| {
+            let (output, worker) = proposer
+                .finish_with_bal_task(|list| scope.spawn(move || BlockAccessList::from(list)))?;
+            Ok::<_, BlockExecutionError>((output, worker.map(|task| task.join().unwrap())))
+        })?;
+        assert_eq!(actual, expected);
         assert_eq!(sets.staged_root(key), Some(root));
 
         // The engine can construct a worker before the canonical executor. Only the latter
@@ -3221,15 +3245,49 @@ mod tests {
     }
 
     #[test]
-    fn test_current_committee_bal_writes_use_post_execution_index() {
+    fn bal_task_requires_native_finalization() {
+        let chainspec = test_chainspec();
+        let mut executor = TestExecutorBuilder::default()
+            .with_spec(TempoHardfork::T12)
+            .with_epoch_length(100)
+            .build(InMemoryDB::default(), &chainspec);
+        executor.enable_block_access_list_builder();
+        let err = executor
+            .finish_with_bal_task(|_| panic!("unexpected BAL"))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            BlockExecutionError::msg("native BAL finalization requires T13").to_string()
+        );
+    }
+
+    #[test]
+    fn disabled_bal_skips_the_task() {
+        let chainspec = test_chainspec();
+        let executor = TestExecutorBuilder::default()
+            .with_spec(TempoHardfork::T15)
+            .with_epoch_length(100)
+            .build(InMemoryDB::default(), &chainspec);
+        let (_, task) = executor
+            .finish_with_bal_task(|_| panic!("unexpected BAL"))
+            .unwrap();
+        assert!(task.is_none());
+    }
+
+    #[test_case(TempoHardfork::T8)]
+    #[test_case(TempoHardfork::T16)]
+    fn test_current_committee_bal_writes_use_post_execution_index(fork: TempoHardfork) {
         let chainspec = test_chainspec();
         let mut db = InMemoryDB::default();
         let outcome = OnchainDkgOutcome::dealt(42, 3);
+        let sets = ExpiringNonceSets::default();
+        sets.insert(B256::ZERO, 3, sets.empty().for_block(fork.is_t16()));
         let mut executor = TestExecutorBuilder::default()
             .with_block_number(4)
             .with_epoch_length(5)
             .with_extra_data(outcome.encode().into())
-            .with_spec(TempoHardfork::T8)
+            .with_spec(fork)
+            .with_expiring_nonce_sets(sets)
             .build(&mut db, &chainspec);
         executor
             .deploy_precompile_at_boundary(CURRENT_COMMITTEE_ADDRESS, &[])
@@ -4285,7 +4343,7 @@ mod tests {
         executor.deploy_precompile_at_boundary(addr, &[]).unwrap();
         assert!(!hook_dropped.load(Ordering::SeqCst));
 
-        let sealed = SealedBlock::seal(executor);
+        let sealed = SealedBlock::seal(executor, BlockAccessList::from);
         assert!(
             hook_dropped.load(Ordering::SeqCst),
             "state hook must drop during seal()"

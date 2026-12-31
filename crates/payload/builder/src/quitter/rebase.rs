@@ -251,26 +251,38 @@ impl Conflict {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quitter::{Parent, Prediction, Queue, Work, execute_batch};
-    use alloy_consensus::Header;
+    use crate::quitter::{Draft, Parent, Prediction, Queue, Work, execute_batch};
+    use alloy_consensus::{
+        Header, TxReceipt,
+        proofs::{calculate_receipt_root, calculate_transaction_root},
+    };
+    use alloy_eips::eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE};
     use alloy_primitives::{B256, Bytes, Signature};
-    use evm2::evm::{AccountInfo, InMemoryDB};
+    use evm2::{
+        bytecode::Bytecode,
+        evm::{AccountInfo, InMemoryDB},
+    };
     use reth_evm::{BlockExecutor, BlockExecutorFactory, ConfigureEvm, NextBlockEnvAttributes};
     use reth_primitives_traits::{SealedHeader, SignedTransaction};
     use reth_storage_api::noop::NoopProvider;
+    use reth_tasks::TaskExecutor;
     use reth_transaction_pool::{
         TransactionOrigin, ValidPoolTransaction, identifier::TransactionId,
     };
     use std::{
         num::NonZeroU64,
-        sync::{Arc, atomic::AtomicBool},
-        time::Instant,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
     };
     use tempo_chainspec::{TempoChainSpec, spec::DEV};
     use tempo_evm::{
-        TempoEvmConfig, TempoNextBlockEnvAttributes, alloy_sol_types::SolCall,
+        TempoBlockExecutor, TempoEvmConfig, TempoNextBlockEnvAttributes, alloy_sol_types::SolCall,
         expiring_nonces::staged_key,
     };
+    use tempo_payload_types::TempoPayloadAttributes;
     use tempo_precompiles::{
         PATH_USD_ADDRESS, STORAGE_CREDITS_ADDRESS, TIP403_REGISTRY_ADDRESS, storage::StorageCtx,
         tip20::ITIP20,
@@ -282,10 +294,11 @@ mod tests {
     use tempo_transaction_pool::transaction::TempoPooledTransaction;
     use test_case::test_case;
 
-    #[test]
-    fn fee_rebase_matches_serial_execution() {
+    const INITIAL: U256 = U256::from_limbs([1_000_000, 0, 0, 0]);
+    const TRANSFER: U256 = U256::from_limbs([100, 0, 0, 0]);
+
+    fn fee_fixture() -> (TempoEvmConfig, Parent, Cache, [BestTransaction; 3]) {
         let config = TempoEvmConfig::new(DEV.clone());
-        let provider = NoopProvider::<TempoChainSpec, TempoPrimitives>::new(DEV.clone());
         let timestamp = 10_000;
         let header = SealedHeader::seal_slow(TempoHeader {
             inner: Header {
@@ -358,7 +371,7 @@ mod tests {
         assert!(!sponsored.transaction.is_payment_v3());
         let transfer = ITIP20::transferCall {
             to: payer,
-            amount: U256::from(100),
+            amount: TRANSFER,
         };
         let funding = make_tx(1, Call::new(PATH_USD_ADDRESS, transfer.abi_encode()), None);
         let query = ITIP20::balanceOfCall {
@@ -381,7 +394,6 @@ mod tests {
                 .overlay_db_mut()
                 .insert_account_info(&address, AccountInfo::default().with_nonce(1));
         }
-        let initial = U256::from(1_000_000);
         StorageCtx::enter_evm_without_tip1060_accounting(&mut setup, || {
             let mut token = TIP20Token::from_address(PATH_USD_ADDRESS).unwrap();
             let admin = funding.sender();
@@ -389,24 +401,44 @@ mod tests {
                 .initialize(admin, "pathUSD", "pathUSD", "USD", Address::ZERO, admin)
                 .unwrap();
             for address in [admin, payer, observer.sender()] {
-                token.increment_balance(address, initial).unwrap();
+                token.increment_balance(address, INITIAL).unwrap();
             }
         });
         setup.state_mut().commit_transaction();
         setup.state_mut().clear_transaction_state();
-        let make_executor = || {
-            let mut evm =
-                BlockExecutorFactory::evm_with_env(&config, InMemoryDB::default(), env.clone());
-            evm.overlay_db_mut().cache = setup.overlay_db().cache.clone();
-            let ctx = config
-                .context_for_next_block(&parent.header, parent.attrs.clone())
-                .unwrap();
-            let mut executor = config.create_executor(evm, ctx);
-            executor.enable_block_access_list_builder();
-            executor.apply_pre_execution_changes().unwrap();
-            executor
-        };
+        let cache = std::mem::take(&mut setup.overlay_db_mut().cache);
+        drop(setup);
+        (config, parent, cache, [funding, sponsored, observer])
+    }
 
+    fn fee_executor<'a>(
+        config: &'a TempoEvmConfig,
+        parent: &Parent,
+        cache: &Cache,
+        attrs: &TempoNextBlockEnvAttributes,
+    ) -> TempoBlockExecutor<'a> {
+        let env = config.next_evm_env(&parent.header, attrs).unwrap();
+        let mut evm = BlockExecutorFactory::evm_with_env(config, InMemoryDB::default(), env);
+        evm.overlay_db_mut().cache = cache.clone();
+        let ctx = config
+            .context_for_next_block(&parent.header, attrs.clone())
+            .unwrap();
+        let mut executor = config.create_executor(evm, ctx);
+        executor.enable_block_access_list_builder();
+        executor.apply_pre_execution_changes().unwrap();
+        executor
+    }
+
+    #[test]
+    fn fee_rebase_matches_serial_execution() {
+        let (config, parent, cache, [funding, sponsored, observer]) = fee_fixture();
+        let provider = NoopProvider::<TempoChainSpec, TempoPrimitives>::new(DEV.clone());
+        let env = config.next_evm_env(&parent.header, &parent.attrs).unwrap();
+        let gas_price = env.block.basefee.to::<u128>();
+        let timestamp = parent.attrs.timestamp;
+        let payer = sponsored.transaction.fee_payer().unwrap();
+        let sets = config.expiring_nonce_sets();
+        let make_executor = || fee_executor(&config, &parent, &cache, &parent.attrs);
         let mut ordered = make_executor();
         let snapshot = ordered.evm().overlay_db().cache.clone();
         let mut worker = crate::quitter::WorkerState::default();
@@ -456,7 +488,7 @@ mod tests {
             .unwrap();
         let live = &mut ordered.evm_mut().overlay_db_mut().cache;
         let balances = &live.storage[&PATH_USD_ADDRESS].slots;
-        assert_eq!(balances[&fees.balance], initial + transfer.amount);
+        assert_eq!(balances[&fees.balance], INITIAL + TRANSFER);
         assert!(balances[&fees.custody] > U256::ZERO);
         assert_eq!(
             live.storage[&TIP_FEE_MANAGER_ADDRESS].slots[&fees.payout],
@@ -523,6 +555,182 @@ mod tests {
         let expected = serial.finish_with_block_access_list().unwrap();
         assert_eq!(expected.0.receipts.len(), txs.len());
         assert!(expected.0.receipts.iter().all(|receipt| receipt.success));
+        assert!(expected.1.is_some());
+        let root = sets.staged_root(key).unwrap();
+        assert!(sets.promote(key, || B256::repeat_byte(1)));
+        assert_eq!(proposer.finish_with_block_access_list().unwrap(), expected);
+        assert_eq!(sets.staged_root(key), Some(root));
+    }
+
+    #[tokio::test]
+    async fn replay_cut_at_second_rollover_matches_serial_tail() {
+        let (config, parent, initial, [funding, sponsored, observer]) = fee_fixture();
+        let mut history = InMemoryDB::default();
+        history.cache = initial;
+        history.insert_account_info(
+            &HISTORY_STORAGE_ADDRESS,
+            AccountInfo::default().with_code(Bytecode::new_raw(HISTORY_STORAGE_CODE.clone())),
+        );
+        let cache = history.cache;
+
+        let runtime = TaskExecutor::test();
+        let (roots_tx, roots_rx) = crate::spawn_roots_task(&runtime);
+        let mut scratch = fee_executor(&config, &parent, &cache, &parent.attrs);
+        let mut writer = fee_executor(&config, &parent, &cache, &parent.attrs);
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut draft = Draft {
+            claimed: false,
+            parent: parent.base,
+            environment: *scratch.evm().block(),
+            pre_execution: scratch.evm().state().bal_builder().cloned(),
+            closed: closed.clone(),
+            in_flight: Arc::new(AtomicBool::new(true)),
+            execution: scratch.prepare_execution(),
+            updates: Default::default(),
+            roots_tx,
+            roots_rx,
+            hashes: Some(Vec::new()),
+            count: 0,
+            gas: 0,
+            state_gas: 0,
+            general_gas: 0,
+            payments: 0,
+            reverted: 0,
+            fees: U256::ZERO,
+            tx_bytes: 0,
+            slh: 0,
+            bal_budget: 0,
+            reused: 0,
+            retried: 0,
+            misses: 0,
+        };
+        let mut run_ahead = |tx: &BestTransaction| {
+            let result = scratch
+                .execute_transaction_without_commit(tx.transaction.executable())
+                .unwrap();
+            assert!(result.result().status);
+            scratch
+                .evm_mut()
+                .overlay_db_mut()
+                .commit_pending(result.pending_state());
+            result
+        };
+        let prefix = [&funding, &sponsored];
+        for tx in prefix {
+            assert!(
+                draft
+                    .append(&mut writer, tx.clone(), run_ahead(tx), true)
+                    .unwrap()
+            );
+        }
+        // The scratch overlay has already charged the duplicate and a subsequent
+        // observer. Neither result may reach the frozen state or either ordered root.
+        let duplicate = run_ahead(&funding);
+        let speculative_observer = run_ahead(&observer);
+        assert!(
+            !draft
+                .append(&mut writer, funding.clone(), duplicate, true)
+                .unwrap()
+        );
+        let custody = TIP20Token::from_address_unchecked(PATH_USD_ADDRESS).balances
+            [TIP_FEE_MANAGER_ADDRESS]
+            .slot();
+        let dirty = speculative_observer
+            .pending_state()
+            .account_changes_for(&PATH_USD_ADDRESS)
+            .unwrap()
+            .storage
+            .slots[&custody]
+            .value
+            .original;
+        assert!(dirty > draft.execution.overlay().storage[&PATH_USD_ADDRESS].slots[&custody]);
+        drop(speculative_observer);
+        let queue = Queue::default();
+        *queue.0.draft.lock() = Some(draft);
+        let timestamp = parent.attrs.timestamp;
+        let mut attrs = TempoPayloadAttributes::new(None, timestamp + 1, 100, Bytes::new(), None);
+        let mut pacing = Duration::ZERO;
+        let mut take = |header: &SealedHeader<TempoHeader>| {
+            queue.take(
+                header,
+                &mut attrs,
+                &DEV,
+                |_, _| false,
+                &mut pacing,
+                |_| panic!("rootless build"),
+            )
+        };
+        let sibling = SealedHeader::seal_slow(TempoHeader {
+            inner: Header {
+                extra_data: Bytes::from_static(b"sibling"),
+                ..parent.header.inner.clone()
+            },
+            ..Default::default()
+        });
+        assert!(take(&sibling).is_none());
+        assert!(!closed.load(Ordering::Relaxed));
+        let mut frozen = take(&parent.header).unwrap();
+        assert!(closed.load(Ordering::Relaxed));
+        assert!(take(&parent.header).is_none());
+        assert_eq!(attrs.timestamp_millis(), timestamp * 1000 + 999);
+        assert_eq!(frozen.count, 2);
+        assert_eq!(frozen.hashes.take().unwrap(), prefix.map(|tx| *tx.hash()));
+
+        let mut final_attrs = parent.attrs.clone();
+        final_attrs.inner.timestamp = attrs.timestamp;
+        final_attrs.timestamp_millis_part = attrs.timestamp_millis_part();
+        let env = config.next_evm_env(&parent.header, &final_attrs).unwrap();
+        assert!(frozen.matches(&env, 0));
+        let mut proposer = fee_executor(&config, &parent, &cache, &final_attrs);
+        assert_eq!(
+            frozen.pre_execution.as_ref(),
+            proposer.evm().state().bal_builder()
+        );
+        proposer.swap_execution(&mut frozen.execution);
+        let mut serial = fee_executor(&config, &parent, &cache, &final_attrs);
+        for tx in prefix {
+            serial
+                .execute_transaction(tx.transaction.executable())
+                .unwrap();
+        }
+        assert_eq!(proposer.receipts(), serial.receipts());
+        drop(frozen.roots_tx);
+        let roots = tokio::time::timeout(Duration::from_secs(5), frozen.roots_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let transactions = prefix.map(|tx| tx.transaction.inner().clone().into_parts().0);
+        let receipts: Vec<_> = serial
+            .receipts()
+            .iter()
+            .map(|r| r.with_bloom_ref())
+            .collect();
+        assert_eq!(roots.transactions.len(), prefix.len());
+        assert_eq!(
+            roots.transactions_root,
+            calculate_transaction_root(&transactions)
+        );
+        assert_eq!(roots.receipts_root, calculate_receipt_root(&receipts));
+
+        // Execute the discarded observer on the retained prefix, not on the
+        // speculative overlay. Both histories must stage the same TIP-1173 root.
+        serial
+            .execute_transaction(observer.transaction.executable())
+            .unwrap();
+        proposer
+            .execute_transaction(observer.transaction.executable())
+            .unwrap();
+        let hashes = [*funding.hash(), *sponsored.hash(), *observer.hash()];
+        let key = staged_key(parent.base, timestamp, &hashes);
+        let sets = config.expiring_nonce_sets();
+        let expected = serial.finish_with_block_access_list().unwrap();
+        assert_eq!(
+            expected
+                .0
+                .state
+                .storage(&HISTORY_STORAGE_ADDRESS, U256::ZERO),
+            Some(U256::from_be_bytes(parent.base.0))
+        );
         assert!(expected.1.is_some());
         let root = sets.staged_root(key).unwrap();
         assert!(sets.promote(key, || B256::repeat_byte(1)));

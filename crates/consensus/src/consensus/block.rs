@@ -27,9 +27,13 @@ use std::{
     },
     time::Instant,
 };
+use tempo_alloy::contracts::precompiles::PaymentSlots;
 use tempo_chainspec::{BENCHMARK_CHAIN_IDS, TempoChainSpec, TempoHardfork, TempoHardforks};
 use tempo_payload_types::{EncodedBlock, TempoExecutionData};
-use tempo_primitives::TempoConsensusContext;
+use tempo_precompiles::{
+    storage::StorageKey, tip20::tip20_slots, tip403_registry::tip403_registry_slots,
+};
+use tempo_primitives::{TempoConsensusContext, TempoTxEnvelope};
 use tracing::warn;
 
 use crate::consensus::Digest;
@@ -45,6 +49,10 @@ const TOO_MANY_TRANSACTIONS: &str =
 // A block always starts with an RLP list. Tag 1 instead introduces a
 // Commonware byte string with exactly one zstd frame of the ordinary encoding.
 const ZSTD_V1: u8 = 1;
+// Tag 2 carries a length-prefixed execution frame, then a BAL frame. The
+// recipient can rebuild the dictionary for the second from the first.
+const ZSTD_V2: u8 = 2;
+const DICTIONARY_CALLS: usize = 16_384;
 const MIN_COMPRESSION_SIZE: usize = 64 * 1024;
 const MAX_EXPANSION: usize = 64;
 
@@ -94,6 +102,12 @@ fn benchmark() -> Option<Benchmark> {
     with_admission(|policy| policy.get().copied().flatten())
 }
 
+#[derive(Debug)]
+struct Compressed {
+    tag: u8,
+    bytes: bytes::Bytes,
+}
+
 /// Consensus block shared through commonware.
 ///
 /// This wraps the execution-layer block Tempo commits to.
@@ -114,7 +128,7 @@ pub(crate) struct Block {
     block_access_list: Option<Bytes>,
     /// Clones share both the compressed bytes and the decision to send plain bytes.
     #[eq(skip)]
-    compressed: Option<Arc<OnceLock<Option<bytes::Bytes>>>>,
+    compressed: Option<Arc<OnceLock<Option<Compressed>>>>,
 }
 
 impl Block {
@@ -326,8 +340,8 @@ impl std::ops::Deref for Block {
 impl Write for Block {
     fn write(&self, buf: &mut impl BufMut) {
         if let Some(frame) = self.compressed_frame() {
-            buf.put_u8(ZSTD_V1);
-            frame.write(buf);
+            buf.put_u8(frame.tag);
+            frame.bytes.write(buf);
         } else {
             self.write_plain(buf);
         }
@@ -335,8 +349,8 @@ impl Write for Block {
 
     fn write_bufs(&self, buf: &mut impl BufsMut) {
         if let Some(frame) = self.compressed_frame() {
-            buf.put_u8(ZSTD_V1);
-            frame.write_bufs(buf);
+            buf.put_u8(frame.tag);
+            frame.bytes.write_bufs(buf);
         } else {
             self.write_plain(buf);
         }
@@ -346,17 +360,19 @@ impl Write for Block {
 impl EncodeSize for Block {
     fn encode_size(&self) -> usize {
         self.compressed_frame()
-            .map_or_else(|| self.plain_size(), |frame| 1 + frame.encode_size())
+            .map_or_else(|| self.plain_size(), |frame| 1 + frame.bytes.encode_size())
     }
 
     fn encode_inline_size(&self) -> usize {
-        self.compressed_frame()
-            .map_or_else(|| self.plain_size(), |frame| 1 + frame.encode_inline_size())
+        self.compressed_frame().map_or_else(
+            || self.plain_size(),
+            |frame| 1 + frame.bytes.encode_inline_size(),
+        )
     }
 }
 
 impl Block {
-    fn compressed_frame(&self) -> Option<&bytes::Bytes> {
+    fn compressed_frame(&self) -> Option<&Compressed> {
         self.compressed
             .as_ref()?
             .get_or_init(|| {
@@ -365,10 +381,8 @@ impl Block {
                     return None;
                 }
                 let start = Instant::now();
-                let mut plain = Vec::with_capacity(size);
-                self.write_plain(&mut plain);
-                let mut frame = match zstd::bulk::compress(&plain, 1) {
-                    Ok(frame) => frame,
+                let (tag, mut frame) = match self.compress(size) {
+                    Ok(pair) => pair,
                     Err(error) => {
                         warn!(%error, "could not compress proposal; sending plain block");
                         return None;
@@ -382,15 +396,48 @@ impl Block {
                 tracing::debug!(
                     target: "tempo_consensus::wire",
                     hash = ?self.digest(),
+                    version = tag,
                     plain_bytes = size,
                     wire_bytes = wire,
                     wire_percent = 100 * wire / size,
                     compress_us = start.elapsed().as_micros(),
                     "compressed proposal"
                 );
-                Some(frame.into())
+                Some(Compressed {
+                    tag,
+                    bytes: frame.into(),
+                })
             })
             .as_ref()
+    }
+
+    fn compress(&self, size: usize) -> std::io::Result<(u8, Vec<u8>)> {
+        let body = self.encoded_execution_block();
+        if body.len() >= MIN_COMPRESSION_SIZE
+            && let Some(bal) = &self.block_access_list
+            && bal.len() >= MIN_COMPRESSION_SIZE
+        {
+            let dictionary = slot_dictionary(&self.body().transactions);
+            if dictionary.len() > 1 {
+                let execution = zstd::bulk::compress(body, 2)?;
+                let access_list =
+                    zstd::bulk::Compressor::with_dictionary(4, &dictionary)?.compress(bal)?;
+                if valid_frame_size(body.len(), execution.len())
+                    && valid_frame_size(bal.len(), access_list.len())
+                {
+                    let mut bytes = Vec::with_capacity(
+                        execution.len().encode_size() + execution.len() + access_list.len(),
+                    );
+                    execution.len().write(&mut bytes);
+                    bytes.extend_from_slice(&execution);
+                    bytes.extend_from_slice(&access_list);
+                    return Ok((ZSTD_V2, bytes));
+                }
+            }
+        }
+        let mut plain = Vec::with_capacity(size);
+        self.write_plain(&mut plain);
+        Ok((ZSTD_V1, zstd::bulk::compress(&plain, 1)?))
     }
 
     fn plain_size(&self) -> usize {
@@ -495,6 +542,32 @@ fn decode_partitioned(
     })
 }
 
+// A transfer often mentions its recipient once, then touches two unrelated
+// 32-byte mapping slots. Supply those bytes as a zstd dictionary. There is no
+// assumption that either slot was accessed: unmatched bytes remain literals.
+fn slot_dictionary(transactions: &[TempoTxEnvelope]) -> Vec<u8> {
+    // Start with zero so zstd cannot mistake a slot for a dictionary header.
+    let mut slots = Vec::with_capacity(1 + 66 * transactions.len().min(DICTIONARY_CALLS));
+    slots.push(0);
+    for (_, input) in transactions
+        .iter()
+        .flat_map(TempoTxEnvelope::calls)
+        .take(DICTIONARY_CALLS)
+    {
+        let Some(recipient) = PaymentSlots::classify(input).and_then(|payment| payment.to()) else {
+            continue;
+        };
+        for slot in [
+            tip20_slots::BALANCES,
+            tip403_registry_slots::RECEIVE_POLICIES,
+        ] {
+            slots.push(0xa0); // RLP prefix of a full-width storage key.
+            slots.extend_from_slice(&recipient.mapping_slot(slot).to_be_bytes::<32>());
+        }
+    }
+    slots
+}
+
 impl Read for Block {
     type Cfg = ();
 
@@ -502,12 +575,15 @@ impl Read for Block {
         buf: &mut impl commonware_codec::Buf,
         _cfg: &Self::Cfg,
     ) -> Result<Self, commonware_codec::Error> {
-        if buf.chunk().first() != Some(&ZSTD_V1) {
-            // Never reframe older archive entries or legacy network encodings.
-            let mut block = Self::read_plain(buf)?;
-            block.compressed = None;
-            return Ok(block);
-        }
+        let tag = match buf.chunk().first() {
+            Some(&tag @ (ZSTD_V1 | ZSTD_V2)) => tag,
+            _ => {
+                // Never reframe older archive entries or legacy network encodings.
+                let mut block = Self::read_payload(buf, None)?;
+                block.compressed = None;
+                return Ok(block);
+            }
+        };
         let Some(Benchmark {
             t16,
             compress: true,
@@ -521,34 +597,16 @@ impl Read for Block {
         buf.advance(1);
         let start = Instant::now();
         let frame = bytes::Bytes::read_cfg(buf, &(1..=max_plain_size()).into())?;
-        if !frame.starts_with(&zstd::zstd_safe::MAGICNUMBER.to_le_bytes()) {
-            return Err(commonware_codec::Error::Invalid(
-                "Block",
-                "expected zstd frame",
-            ));
-        }
-        let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(&frame) else {
-            return Err(commonware_codec::Error::Invalid(
-                "Block",
-                "missing zstd content size",
-            ));
+        let (mut plain, compressed_bal) = if tag == ZSTD_V2 {
+            let mut remaining = frame.clone();
+            let body = bytes::Bytes::read_cfg(&mut remaining, &(1..=MAX_RLP_BLOCK_SIZE).into())?;
+            let execution = decompress(&body, MAX_RLP_BLOCK_SIZE, &[])?;
+            (execution, Some(remaining))
+        } else {
+            (decompress(&frame, max_plain_size(), &[])?, None)
         };
-        let size = usize::try_from(size).map_err(|_| commonware_codec::Error::InvalidUsize)?;
-        if !valid_frame_size(size, frame.len()) {
-            return Err(commonware_codec::Error::InvalidLength(size));
-        }
-        if zstd::zstd_safe::find_frame_compressed_size(&frame) != Ok(frame.len()) {
-            return Err(commonware_codec::Error::Invalid(
-                "Block",
-                "expected one complete zstd frame",
-            ));
-        }
-        let mut plain =
-            bytes::Bytes::from(zstd::bulk::decompress(&frame, size).map_err(|err| {
-                commonware_codec::Error::Wrapped("decompressing block", err.into())
-            })?);
         let decompress_us = start.elapsed().as_micros();
-        if plain.len() != size || plain.first() == Some(&ZSTD_V1) {
+        if matches!(plain.first(), Some(&ZSTD_V1 | &ZSTD_V2)) {
             return Err(commonware_codec::Error::Invalid(
                 "Block",
                 "invalid or nested compressed block",
@@ -556,7 +614,11 @@ impl Read for Block {
         }
 
         // Decode once through the ordinary admission path, never recursively.
-        let mut block = Self::read_plain(&mut plain)?;
+        let mut block = Self::read_payload(&mut plain, compressed_bal)?;
+        let size = block.plain_size();
+        if !valid_frame_size(size, frame.len()) {
+            return Err(commonware_codec::Error::InvalidLength(size));
+        }
         if !plain.is_empty() {
             return Err(commonware_codec::Error::ExtraData(plain.len()));
         }
@@ -578,6 +640,7 @@ impl Read for Block {
         tracing::debug!(
             target: "tempo_consensus::wire",
             hash = ?block.digest(),
+            version = tag,
             plain_bytes = size,
             wire_bytes = 1 + frame.encode_size(),
             decompress_us,
@@ -585,9 +648,48 @@ impl Read for Block {
             admission_us = start.elapsed().as_micros(),
             "decoded compressed proposal"
         );
-        block.compressed = Some(Arc::new(OnceLock::from(Some(frame))));
+        block.compressed = Some(Arc::new(OnceLock::from(Some(Compressed {
+            tag,
+            bytes: frame,
+        }))));
         Ok(block)
     }
+}
+
+fn decompress(
+    frame: &[u8],
+    limit: usize,
+    dictionary: &[u8],
+) -> Result<bytes::Bytes, commonware_codec::Error> {
+    if !frame.starts_with(&zstd::zstd_safe::MAGICNUMBER.to_le_bytes()) {
+        return Err(commonware_codec::Error::Invalid(
+            "Block",
+            "expected zstd frame",
+        ));
+    }
+    let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(frame) else {
+        return Err(commonware_codec::Error::Invalid(
+            "Block",
+            "missing zstd content size",
+        ));
+    };
+    let size = usize::try_from(size).map_err(|_| commonware_codec::Error::InvalidUsize)?;
+    if size > limit || !valid_frame_size(size, frame.len()) {
+        return Err(commonware_codec::Error::InvalidLength(size));
+    }
+    if zstd::zstd_safe::find_frame_compressed_size(frame) != Ok(frame.len()) {
+        return Err(commonware_codec::Error::Invalid(
+            "Block",
+            "expected one complete zstd frame",
+        ));
+    }
+    let plain = zstd::bulk::Decompressor::with_dictionary(dictionary)
+        .and_then(|mut decoder| decoder.decompress(frame, size))
+        .map_err(|error| commonware_codec::Error::Wrapped("decompressing block", error.into()))?;
+    if plain.len() != size {
+        return Err(commonware_codec::Error::InvalidLength(plain.len()));
+    }
+    Ok(plain.into())
 }
 
 fn max_plain_size() -> usize {
@@ -604,7 +706,10 @@ fn valid_frame_size(plain: usize, compressed: usize) -> bool {
 }
 
 impl Block {
-    fn read_plain(buf: &mut impl commonware_codec::Buf) -> Result<Self, commonware_codec::Error> {
+    fn read_payload(
+        buf: &mut impl commonware_codec::Buf,
+        compressed_bal: Option<bytes::Bytes>,
+    ) -> Result<Self, commonware_codec::Error> {
         // XXX: this does not advance `buf`. Also, it assumes that the rlp
         // header is fully contained in the first chunk of `buf`. As per
         // `bytes::Buf::chunk`'s documentation, the first slice should never be
@@ -703,7 +808,21 @@ impl Block {
         if benchmark && transaction_count >= 4096 {
             tracing::debug!(target: "tempo_consensus::admission", hash=?inner.hash(), transactions=transaction_count, decode_us=started.elapsed().as_micros(), parallel, "decoded transaction ranges");
         }
-        let block_access_list = if benchmark && inner.block_access_list_hash().is_some() {
+        let block_access_list = if let Some(frame) = compressed_bal {
+            if !benchmark || inner.block_access_list_hash().is_none() {
+                return Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "unexpected BAL frame",
+                ));
+            }
+            let started = Instant::now();
+            let dictionary = slot_dictionary(&inner.body().transactions);
+            let bal = decompress(&frame, MAX_BAL_BYTES, &dictionary)?;
+            tracing::debug!(target: "tempo_consensus::wire", hash=?inner.hash(),
+                dictionary_bytes=dictionary.len(), bal_decode_us=started.elapsed().as_micros(),
+                "decoded access list with proposal dictionary");
+            Some(bal.into())
+        } else if benchmark && inner.block_access_list_hash().is_some() {
             let sidecar = bytes::Bytes::read_cfg(buf, &(0..=MAX_BAL_BYTES).into())?;
             (!sidecar.is_empty()).then(|| sidecar.into())
         } else {
@@ -1527,6 +1646,155 @@ pub(crate) mod tests {
                 error.downcast_ref::<Error>(),
                 Some(Error(ConsensusError::BlockAccessListHashMismatch(_)))
             ));
+        });
+    }
+
+    fn payment(nonce: u64) -> TempoTxEnvelope {
+        let mut input = vec![0; 68];
+        input[..4].copy_from_slice(&keccak256(b"transfer(address,uint256)")[..4]);
+        input[16..36].copy_from_slice(&keccak256(nonce.to_be_bytes())[..20]);
+        input[67] = 1;
+        TempoTxEnvelope::Legacy(
+            TxLegacy {
+                nonce,
+                input: input.into(),
+                to: tempo_precompiles::PATH_USD_ADDRESS.into(),
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        )
+    }
+
+    #[test]
+    fn payment_dictionary_bounds_calls_and_preserves_order() {
+        let transfer = payment(9);
+        let calls = vec![transfer.clone(); DICTIONARY_CALLS + 1];
+        let dictionary = slot_dictionary(&calls);
+        assert_eq!(dictionary.len(), 1 + 66 * DICTIONARY_CALLS);
+        assert_eq!(dictionary, slot_dictionary(&calls[..DICTIONARY_CALLS]));
+        assert_eq!(slot_dictionary(&[eip1559_transaction()]), [0]);
+        assert_eq!(dictionary[..67], slot_dictionary(&[transfer]));
+        assert_ne!(dictionary[..67], slot_dictionary(&[payment(10)]));
+    }
+
+    #[test]
+    fn dictionary_proposal_roundtrips_and_binds_all_access_list_bytes() {
+        with_compression(0, || {
+            let transactions: Vec<_> = (0..2048).map(payment).collect();
+            let dictionary = slot_dictionary(&transactions);
+            // Include both predicted and unrelated slots, in a different order
+            // from the calls. The header commits to the bytes, not the dictionary.
+            let mut bal = Vec::new();
+            for (i, keys) in dictionary[1..].chunks_exact(66).rev().enumerate() {
+                bal.extend_from_slice(keys);
+                bal.extend_from_slice(keccak256(i.to_be_bytes()).as_slice());
+            }
+            let mut execution =
+                execution_block_with_block_access_list_hash(keccak256(&bal)).into_block();
+            execution.body.transactions = transactions;
+            execution.header.inner.transactions_root =
+                calculate_transaction_root(&execution.body.transactions);
+            let sealed = SealedBlock::seal_slow(execution);
+            let block = Block::try_from_execution_block_with_encoded_cache(
+                TempoExecutionData {
+                    block: sealed.clone().into(),
+                    block_access_list: Some(bal.clone().into()),
+                },
+                EncodedBlock::default(),
+            )
+            .unwrap();
+            let mut plain = Vec::new();
+            block.write_plain(&mut plain);
+            let wire = block.encode();
+            assert_eq!(wire[0], ZSTD_V2);
+            assert_eq!(wire.len(), block.encode_size());
+            let decoded = Block::decode_cfg(block.encode_iobufs(), &()).unwrap();
+            assert_eq!(decoded.digest().0, sealed.hash());
+            assert_eq!(decoded.encode(), wire);
+            assert_eq!(
+                decoded
+                    .execution_data()
+                    .block_access_list
+                    .as_deref()
+                    .map(bytes::Bytes::as_ref),
+                Some(bal.as_slice())
+            );
+            let mut recovered = Vec::new();
+            decoded.write_plain(&mut recovered);
+            assert_eq!(recovered, plain);
+
+            let mut frame = block.compressed_frame().unwrap().bytes.clone();
+            let body =
+                bytes::Bytes::read_cfg(&mut frame, &(1..=MAX_RLP_BLOCK_SIZE).into()).unwrap();
+            let encode = |encoded: &[u8]| {
+                let mut payload = Vec::new();
+                body.write(&mut payload);
+                payload.extend_from_slice(encoded);
+                let mut envelope = vec![ZSTD_V2];
+                bytes::Bytes::from(payload).write(&mut envelope);
+                envelope
+            };
+            assert_eq!(encode(&frame).as_slice(), wire.as_ref());
+            assert!(matches!(
+                Block::decode_cfg(encode(&[]), &()),
+                Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "expected zstd frame"
+                ))
+            ));
+            let mut extra = frame.to_vec();
+            extra.extend_from_slice(&zstd::bulk::compress(&[], 1).unwrap());
+            assert!(matches!(
+                Block::decode_cfg(encode(&extra), &()),
+                Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "expected one complete zstd frame"
+                ))
+            ));
+            *bal.last_mut().unwrap() ^= 1;
+            let forged = zstd::bulk::Compressor::with_dictionary(4, &dictionary)
+                .unwrap()
+                .compress(&bal)
+                .unwrap();
+            let err = Block::decode_cfg(encode(&forged), &()).unwrap_err();
+            let commonware_codec::Error::Wrapped("validating execution block", error) = err else {
+                panic!("unexpected error: {err:?}");
+            };
+            assert!(matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error(ConsensusError::BlockAccessListHashMismatch(_)))
+            ));
+        });
+    }
+
+    #[test]
+    fn dictionary_frame_requires_a_commitment_and_compression_opt_in() {
+        let execution = encoded_block_with_legacy_transactions(1);
+        let mut payload = Vec::new();
+        bytes::Bytes::from(zstd::bulk::compress(&execution, 2).unwrap()).write(&mut payload);
+        let mut wire = vec![ZSTD_V2];
+        bytes::Bytes::from(payload).write(&mut wire);
+        assert!(matches!(
+            read_benchmark(&wire),
+            Err(commonware_codec::Error::Invalid(
+                "Block",
+                "compression disabled"
+            ))
+        ));
+        with_compression(0, || {
+            assert!(matches!(
+                Block::decode_cfg(wire, &()),
+                Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "unexpected BAL frame"
+                ))
+            ));
+            let mut body = Vec::new();
+            (MAX_RLP_BLOCK_SIZE + 1).write(&mut body);
+            let mut oversized = vec![ZSTD_V2];
+            bytes::Bytes::from(body).write(&mut oversized);
+            assert!(matches!(Block::decode_cfg(oversized, &()),
+                Err(commonware_codec::Error::InvalidLength(n)) if n == MAX_RLP_BLOCK_SIZE + 1));
         });
     }
 

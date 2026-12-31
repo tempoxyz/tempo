@@ -1,9 +1,9 @@
 //! Tests of how the engine validates the blocks it receives.
 
-use crate::utils::{TestNodeBuilder, t1_account, tempo_test_setup};
+use crate::utils::{LocalTestNode, TestNodeBuilder, t1_account, tempo_test_setup};
 use alloy::{
     consensus::BlockHeader,
-    primitives::{Address, Bytes, U256, bytes, keccak256},
+    primitives::{Address, B256, Bytes, U256, bytes, keccak256},
     providers::Provider,
     signers::SignerSync,
 };
@@ -15,12 +15,15 @@ use reth_node_metrics::recorder::{PrometheusRecorder, install_prometheus_recorde
 use reth_primitives_traits::SealedBlock;
 use std::{num::NonZeroU64, sync::Arc};
 use tempo_chainspec::{TempoChainSpec, spec::TEMPO_T1_BASE_FEE};
-use tempo_evm::consensus::validate_sidecar;
+use tempo_evm::{
+    alloy_eip7928::{BlockAccessIndex, BlockAccessList},
+    consensus::validate_sidecar,
+};
 use tempo_node::node::TempoNode;
 use tempo_payload_types::TempoExecutionData;
 use tempo_precompiles::PATH_USD_ADDRESS;
 use tempo_primitives::{
-    TempoHeader, TempoTransaction, TempoTxEnvelope,
+    Block, TempoHeader, TempoTransaction, TempoTxEnvelope,
     transaction::{Call, TEMPO_EXPIRING_NONCE_KEY},
 };
 use test_case::test_case;
@@ -124,8 +127,36 @@ fn executed_gas(recorder: &PrometheusRecorder) -> u64 {
         .unwrap_or(0)
 }
 
+/// Submit the same forged header to independent engines. The sidecar matches the
+/// header, so only execution can expose the forgery. The serial engine gets no hints.
+async fn assert_rejected_by_both(
+    parallel: &LocalTestNode,
+    serial: &LocalTestNode,
+    block: Block,
+    sidecar: Bytes,
+    validation_error: String,
+) -> eyre::Result<()> {
+    validate_sidecar(&block.header, Some(&sidecar))?;
+    let block = SealedBlock::seal_slow(block);
+    let expected = PayloadStatusEnum::Invalid { validation_error };
+    for (node, block_access_list) in [(parallel, Some(sidecar)), (serial, None)] {
+        let status = node
+            .inner
+            .add_ons_handle
+            .beacon_engine_handle
+            .new_payload(TempoExecutionData {
+                block: block.clone().into(),
+                block_access_list,
+            })
+            .await?;
+        assert_eq!(status.status, expected);
+    }
+    Ok(())
+}
+
 /// Distinct importers must agree with a real builder on changes visible at each BAL index.
-/// The contract writes NUMBER, TIMESTAMP, BASEFEE, COINBASE, PREVRANDAO and BLOCKHASH(number-1).
+/// Slots 0–5 hold NUMBER, TIMESTAMP, BASEFEE, COINBASE, PREVRANDAO and BLOCKHASH(number-1).
+/// Every call overwrites slot 6 with its first calldata word.
 #[tokio::test(flavor = "multi_thread")]
 async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -151,7 +182,7 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
     let mut deployer = t1_account(&wallet, 0);
     let contract = deployer.next_contract_address();
     let code = bytes!(
-        "601d600c600039601d6000f34360005542600155486002554160035544600455600143034060055500"
+        "6023600c60003960236000f34360005542600155486002554160035544600455600143034060055560003560065500"
     );
     let deploy = deployer.deploy(code).await;
     builder.rpc.inject_tx(deploy).await?;
@@ -168,6 +199,7 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
     );
     let valid_before = NonZeroU64::new(parent.block().timestamp() + 20);
     for nonce in 0..12 {
+        let input = U256::from(nonce + 1).to_be_bytes::<32>();
         let unsigned = TempoTransaction {
             chain_id: spec.chain_id(),
             max_fee_per_gas: u128::from(TEMPO_T1_BASE_FEE),
@@ -177,7 +209,7 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
             nonce_key: TEMPO_EXPIRING_NONCE_KEY,
             nonce,
             valid_before,
-            calls: vec![Call::new(contract, Bytes::new())],
+            calls: vec![Call::new(contract, Bytes::from(input))],
             ..Default::default()
         };
         let signature = deployer
@@ -190,7 +222,9 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
             .await?;
     }
     let payload = builder.new_payload().await?;
-    assert_eq!(payload.block().body().transactions.len(), 12);
+    let transactions = &payload.block().body().transactions;
+    assert_eq!(transactions.len(), 12);
+    let hash = payload.block().hash();
     let raw = payload.block_access_list().expect("builder omitted list");
     assert_eq!(
         Some(keccak256(raw)),
@@ -228,6 +262,10 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
         }
     })
     .await?;
+    // reorg_to only sends forkchoiceUpdated and checks the latest header. Unlike
+    // import_payload it cannot rescue a failed reconnect by submitting the child again.
+    disconnected.reorg_to(hash).await?;
+
     let mut archived = payload.clone().into_execution_data();
     archived.block_access_list = None;
     let serial_engine = &serial.inner.add_ons_handle.beacon_engine_handle;
@@ -281,6 +319,61 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
             deployer.address()
         )
     );
+
+    // Every call writes a distinct word in 1..=12. Replacing the first with 13 keeps
+    // the next SSTORE a nonzero overwrite, preserving gas, receipts and final state.
+    let slot = U256::from(6);
+    let mut list: BlockAccessList = alloy_rlp::decode_exact(raw)?;
+    let account = list
+        .iter_mut()
+        .find(|account| account.address == contract)
+        .unwrap();
+    let writes = &mut account
+        .storage_changes
+        .iter_mut()
+        .find(|change| change.slot == slot)
+        .unwrap()
+        .changes;
+    assert_eq!(writes.len(), transactions.len());
+    for (index, (write, tx)) in writes.iter().zip(transactions).enumerate() {
+        assert_eq!(
+            write.block_access_index,
+            BlockAccessIndex::from_tx_index(index as u64)
+        );
+        assert_eq!(
+            write.new_value,
+            U256::from(tx.as_aa().unwrap().tx().nonce + 1)
+        );
+    }
+    let final_value = writes.last().unwrap().new_value;
+    writes[0].new_value = U256::from(13);
+    let tampered = Bytes::from(alloy_rlp::encode(&list));
+    let mut wrong_history = payload.block().clone_block();
+    wrong_history.header.inner.block_access_list_hash = Some(keccak256(&tampered));
+    let mismatch = validate_sidecar(&wrong_history.header, Some(raw)).unwrap_err();
+    assert_rejected_by_both(
+        &parallel,
+        &serial,
+        wrong_history,
+        tampered,
+        mismatch.to_string(),
+    )
+    .await?;
+
+    // Keep the BAL and all signed transactions intact, but change the TIP-1173 commitment.
+    let mut wrong_root = payload.block().clone_block();
+    let root = wrong_root
+        .header
+        .expiring_nonce_root
+        .replace(B256::ZERO)
+        .unwrap();
+    assert_ne!(root, B256::ZERO);
+    let expected = format!(
+        "expiring nonce root mismatch: header {:?}, computed {root}",
+        wrong_root.header.expiring_nonce_root
+    );
+    assert_rejected_by_both(&parallel, &serial, wrong_root, raw.clone(), expected).await?;
+
     let header = payload.block().header().clone();
     assert!(
         payload
@@ -292,8 +385,14 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
             .iter()
             .all(|receipt| receipt.success)
     );
-    let hash = payload.block().hash();
-    assert_eq!(disconnected.import_payload(payload.clone()).await?, hash);
+    serial.reorg_to(hash).await?;
+    assert_eq!(parallel.import_payload(payload).await?, hash);
+    for node in [&disconnected, &serial, &parallel] {
+        assert_eq!(
+            node.rpc_provider().get_storage_at(contract, slot).await?,
+            final_value
+        );
+    }
     assert_eq!(
         disconnected
             .rpc_provider()
@@ -301,7 +400,6 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
             .await?,
         U256::from(parent.block().number() + 1)
     );
-    assert_eq!(parallel.import_payload(payload).await?, hash);
     let provider = parallel.rpc_provider();
     assert_eq!(
         provider.get_storage_at(contract, U256::ZERO).await?,

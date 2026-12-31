@@ -160,8 +160,8 @@ pub struct Args {
     )]
     pub bench_leader_term: Option<NonZeroU32>,
 
-    /// Compress large T16 benchmark proposals with zstd. Enable on every peer
-    /// and keep enabled when reopening archives containing compressed blocks.
+    /// Compress large T16 benchmark proposals with zstd. Every peer needs the
+    /// same codec version. Keep enabled when reopening compressed archives.
     #[arg(long = "consensus.bench-compress-proposals", hide = true)]
     pub bench_compress_proposals: bool,
 

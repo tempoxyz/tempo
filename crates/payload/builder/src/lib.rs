@@ -20,7 +20,7 @@ use crate::{
     prewarming::{BestTransactionsPrewarming, PrewarmedTransaction, PrewarmingExecutionContext},
 };
 use alloy_consensus::{BlockHeader as _, TxReceipt};
-use alloy_eip7928::bal::Bal;
+use alloy_eip7928::{BlockAccessList, bal::Bal};
 use alloy_eips::{eip1559::calculate_block_gas_limit, eip2718::Encodable2718};
 use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
 use alloy_rlp::Encodable;
@@ -1031,37 +1031,18 @@ where
         // Drop the roots task handle to trigger finalization
         drop(roots_tx);
 
-        let (execution_output, access_list) = executor.finish_with_block_access_list()?;
-        let finish_evm_elapsed = builder_finish_start.elapsed();
-        let execution_result = &execution_output.result;
-        let execution_state = &execution_output.state;
-        // Without the trie task there is no streamed hashed state. Hash the
-        // bundle on this thread while the CPU pool encodes the independent BAL.
-        let overlap = self.config.skip_state_root
-            && access_list.is_some()
-            && execution_result.receipts.len() >= 1024;
-        let encode_bal = || {
-            let bal_start = Instant::now();
-            let (bal_hash, bal_bytes) = access_list
-                .and_then(|list| {
-                    let list = Bal::from(list);
-                    if list.validate_gas_limit(block_gas_limit).is_err() {
-                        self.metrics.inc_bal_omitted("gas");
-                        return None;
-                    }
-                    let raw = encode::encode_access_list(&self.executor, list.as_slice());
-                    if raw.len() > MAX_BAL_BYTES {
-                        self.metrics.inc_bal_omitted("size");
-                        return None;
-                    }
-                    let hash = tempo_evm::consensus::sidecar_hash(&raw);
-                    self.metrics.bal_bytes.record(raw.len() as f64);
-                    Some((hash, Bytes::from(raw)))
-                })
-                .unzip();
-            (bal_hash, bal_bytes, bal_start.elapsed())
+        let encode_bal = |list: BlockAccessList| {
+            let list = Bal::from(list);
+            if list.validate_gas_limit(block_gas_limit).is_err() {
+                return Err("gas");
+            }
+            let raw = encode::encode_access_list(&self.executor, list.as_slice());
+            if raw.len() > MAX_BAL_BYTES {
+                return Err("size");
+            }
+            Ok((tempo_evm::consensus::sidecar_hash(&raw), Bytes::from(raw)))
         };
-        let mut hash_state = || {
+        let mut hash_state = |execution_state: &reth_evm::BundleState| {
             let hash_start = Instant::now();
             let hashed_state = if let Some(Ok(hashed_state)) = state_root_handle
                 .as_mut()
@@ -1075,22 +1056,57 @@ where
 
             Ok::<_, PayloadBuilderError>((hashed_state, hash_start.elapsed()))
         };
-        let ((bal_hash, bal_bytes, bal_encode_elapsed), (hashed_state, hashed_state_elapsed)) =
-            if overlap {
-                std::thread::scope(|scope| {
-                    let worker = std::thread::Builder::new()
+        // The last system call completes the BAL. Its conversion, encoding and hash can run
+        // alongside the nonce commitment, bundle conversion and persistent state hashing.
+        let overlap = self.config.skip_state_root
+            && hardfork.is_t16()
+            && executor.receipts().len() >= 1024
+            && executor.evm().state().bal_builder().is_some();
+        let (execution_output, finish_evm_elapsed, (bal, bal_encode_elapsed), state) = if overlap {
+            std::thread::scope(|scope| {
+                let (output, worker) = executor.finish_with_bal_task(|list| {
+                    let span = Span::current();
+                    std::thread::Builder::new()
                         .name("quitter-bal".into())
-                        .spawn_scoped(scope, encode_bal)
-                        .map_err(PayloadBuilderError::other)?;
-                    let state = hash_state();
-                    let bal = worker
+                        .spawn_scoped(scope, move || {
+                            let _entered = span.enter();
+                            let start = Instant::now();
+                            (Some(encode_bal(list.into())), start.elapsed())
+                        })
+                })?;
+                let finish = builder_finish_start.elapsed();
+                let state = hash_state(&output.state);
+                let bal = match worker.transpose().map_err(PayloadBuilderError::other)? {
+                    Some(worker) => worker
                         .join()
-                        .map_err(|_| PayloadBuilderError::Other("BAL encoding panicked".into()))?;
-                    Ok::<_, PayloadBuilderError>((bal, state?))
-                })?
-            } else {
-                (encode_bal(), hash_state()?)
-            };
+                        .map_err(|_| PayloadBuilderError::Other("BAL encoding panicked".into()))?,
+                    None => (None, Duration::ZERO),
+                };
+                Ok::<_, PayloadBuilderError>((output, finish, bal, state))
+            })?
+        } else {
+            let (output, list) = executor.finish_with_block_access_list()?;
+            let finish = builder_finish_start.elapsed();
+            let start = Instant::now();
+            let bal = (list.map(encode_bal), start.elapsed());
+            let state = hash_state(&output.state);
+            (output, finish, bal, state)
+        };
+        let (bal_hash, bal_bytes) = bal
+            .and_then(|result| match result {
+                Ok((hash, bytes)) => {
+                    self.metrics.bal_bytes.record(bytes.len() as f64);
+                    Some((hash, bytes))
+                }
+                Err(reason) => {
+                    self.metrics.inc_bal_omitted(reason);
+                    None
+                }
+            })
+            .unzip();
+        let (hashed_state, hashed_state_elapsed) = state?;
+        let execution_result = &execution_output.result;
+        let execution_state = &execution_output.state;
         let (state_root_outcome, sparse_trie_state_root_wait_elapsed) =
             if self.config.skip_state_root {
                 debug!(
