@@ -133,7 +133,7 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
         include_str!("../assets/test-genesis.json"),
     )?));
     let wallet = Wallet::default().with_chain_id(spec.chain_id());
-    let (mut nodes, _) = tempo_test_setup(3, spec.clone())
+    let (mut nodes, _) = tempo_test_setup(4, spec.clone())
         .with_connect_nodes(false)
         .with_dev_mode(true)
         .with_node(|_| {
@@ -147,6 +147,7 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
     let mut builder = nodes.remove(0);
     let parallel = nodes.remove(0);
     let serial = nodes.remove(0);
+    let disconnected = nodes.remove(0);
     let mut deployer = t1_account(&wallet, 0);
     let contract = deployer.next_contract_address();
     let code = bytes!(
@@ -195,6 +196,38 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
         Some(keccak256(raw)),
         payload.block().block_access_list_hash()
     );
+    // Deliver the child first. This importer has never seen the parent and
+    // cannot fetch it from peers. Connecting the parent must recover the BAL
+    // without a second submission of the child.
+    let metrics = install_prometheus_recorder();
+    let reconnected = || {
+        metrics
+            .handle()
+            .render()
+            .lines()
+            .find(|line| line.starts_with("reth_tempo_reconnected_bal_total"))
+            .and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let before = reconnected();
+    let disconnected_engine = &disconnected.inner.add_ons_handle.beacon_engine_handle;
+    assert_eq!(
+        disconnected_engine
+            .new_payload(payload.clone().into_execution_data())
+            .await?
+            .status,
+        PayloadStatusEnum::Syncing
+    );
+    assert_eq!(
+        disconnected.import_payload(parent.clone()).await?,
+        parent.block().hash()
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while reconnected() == before {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
     let mut archived = payload.clone().into_execution_data();
     archived.block_access_list = None;
     let serial_engine = &serial.inner.add_ons_handle.beacon_engine_handle;
@@ -260,6 +293,14 @@ async fn bal_import_matches_serial_and_detects_forged_changes() -> eyre::Result<
             .all(|receipt| receipt.success)
     );
     let hash = payload.block().hash();
+    assert_eq!(disconnected.import_payload(payload.clone()).await?, hash);
+    assert_eq!(
+        disconnected
+            .rpc_provider()
+            .get_storage_at(contract, U256::ZERO)
+            .await?,
+        U256::from(parent.block().number() + 1)
+    );
     assert_eq!(parallel.import_payload(payload).await?, hash);
     let provider = parallel.rpc_provider();
     assert_eq!(

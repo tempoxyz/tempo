@@ -160,6 +160,11 @@ pub struct Args {
     )]
     pub bench_leader_term: Option<NonZeroU32>,
 
+    /// Compress large T16 benchmark proposals with zstd. Enable on every peer
+    /// and keep enabled when reopening archives containing compressed blocks.
+    #[arg(long = "consensus.bench-compress-proposals", hide = true)]
+    pub bench_compress_proposals: bool,
+
     /// How many views validators may vote ahead of certified ancestry within a
     /// leader term. Zero makes the leader wait for each notarization before
     /// proposing again. Has no effect with a term of 1.
@@ -741,6 +746,16 @@ mod tests {
 
     fn parse(args: &[&str]) -> TestCli {
         TestCli::try_parse_from(std::iter::once("test").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn proposal_compression_requires_opt_in() {
+        assert!(!parse(&["--dev"]).consensus.bench_compress_proposals);
+        assert!(
+            parse(&["--dev", "--consensus.bench-compress-proposals"])
+                .consensus
+                .bench_compress_proposals
+        );
     }
 
     #[test]

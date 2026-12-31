@@ -5,7 +5,7 @@
 use alloy_consensus::BlockHeader as _;
 use alloy_primitives::{B256, Bytes};
 use bytes::{Buf, BufMut};
-use commonware_codec::{EncodeSize, Read, Write};
+use commonware_codec::{BufsMut, EncodeSize, Read, Write};
 use commonware_consensus::{
     Heightable,
     simplex::types::Context,
@@ -22,7 +22,7 @@ use reth_primitives_traits::{SealedBlock, SealedOrRecoveredBlock};
 use std::{
     fmt::Display,
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -42,17 +42,37 @@ use tempo_evm::consensus::{
 const TOO_MANY_TRANSACTIONS: &str =
     const_str::concat!("more than ", MAX_BLOCK_TRANSACTIONS, " transactions");
 
+// A block always starts with an RLP list. Tag 1 instead introduces a
+// Commonware byte string with exactly one zstd frame of the ordinary encoding.
+const ZSTD_V1: u8 = 1;
+const MIN_COMPRESSION_SIZE: usize = 64 * 1024;
+const MAX_EXPANSION: usize = 64;
+
 // Commonware uses the same unit codec config for the network and the archives.
 // Install the chain's admission rules before opening either, and fail closed otherwise.
-static BENCHMARK_T16: OnceLock<Option<u64>> = OnceLock::new();
+static BENCHMARK: OnceLock<Option<Benchmark>> = OnceLock::new();
+
+/// Benchmark-only wire rules, fixed before any consensus workers start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Benchmark {
+    t16: u64,
+    compress: bool,
+}
 
 /// Fixes the benchmark activation time for every consensus and archive reader in this process.
-pub(crate) fn configure_admission(spec: &TempoChainSpec) -> eyre::Result<()> {
+pub(crate) fn configure_admission(spec: &TempoChainSpec, compress: bool) -> eyre::Result<()> {
     let activation = if BENCHMARK_CHAIN_IDS.contains(&spec.chain_id())
         && let ForkCondition::Timestamp(start) = spec.tempo_fork_activation(TempoHardfork::T16)
     {
-        Some(start)
+        Some(Benchmark {
+            t16: start,
+            compress,
+        })
     } else {
+        eyre::ensure!(
+            !compress,
+            "`--consensus.bench-compress-proposals` requires a benchmark chain with T16 scheduled"
+        );
         None
     };
     eyre::ensure!(
@@ -62,15 +82,15 @@ pub(crate) fn configure_admission(spec: &TempoChainSpec) -> eyre::Result<()> {
     Ok(())
 }
 
-fn with_admission<T>(read: impl Fn(&OnceLock<Option<u64>>) -> T) -> T {
+fn with_admission<T>(read: impl Fn(&OnceLock<Option<Benchmark>>) -> T) -> T {
     #[cfg(test)]
     if let Ok(result) = tests::TEST_ADMISSION.try_with(&read) {
         return result;
     }
-    read(&BENCHMARK_T16)
+    read(&BENCHMARK)
 }
 
-fn benchmark_t16() -> Option<u64> {
+fn benchmark() -> Option<Benchmark> {
     with_admission(|policy| policy.get().copied().flatten())
 }
 
@@ -92,6 +112,9 @@ pub(crate) struct Block {
     /// The header commits to these RLP bytes. Historical blocks can omit them for serial rebuild.
     #[eq(skip)]
     block_access_list: Option<Bytes>,
+    /// Clones share both the compressed bytes and the decision to send plain bytes.
+    #[eq(skip)]
+    compressed: Option<Arc<OnceLock<Option<bytes::Bytes>>>>,
 }
 
 impl Block {
@@ -115,7 +138,8 @@ impl Block {
         data: TempoExecutionData,
         execution_block_encoded: EncodedBlock,
     ) -> Result<Self, Error> {
-        let benchmark = benchmark_t16().is_some_and(|start| data.block.timestamp() >= start);
+        let policy = benchmark().filter(|rules| data.block.timestamp() >= rules.t16);
+        let benchmark = policy.is_some();
         let TempoExecutionData {
             block: execution_block,
             block_access_list,
@@ -185,6 +209,9 @@ impl Block {
             execution_block,
             execution_block_encoded,
             block_access_list,
+            compressed: policy
+                .filter(|rules| rules.compress)
+                .map(|_| Default::default()),
         };
         let rlp_length = block.encoded_execution_block().len();
         if rlp_length > MAX_RLP_BLOCK_SIZE {
@@ -229,6 +256,7 @@ impl Block {
             execution_block: execution_block.into(),
             execution_block_encoded,
             block_access_list: None,
+            compressed: None,
         }
     }
 
@@ -297,6 +325,84 @@ impl std::ops::Deref for Block {
 
 impl Write for Block {
     fn write(&self, buf: &mut impl BufMut) {
+        if let Some(frame) = self.compressed_frame() {
+            buf.put_u8(ZSTD_V1);
+            frame.write(buf);
+        } else {
+            self.write_plain(buf);
+        }
+    }
+
+    fn write_bufs(&self, buf: &mut impl BufsMut) {
+        if let Some(frame) = self.compressed_frame() {
+            buf.put_u8(ZSTD_V1);
+            frame.write_bufs(buf);
+        } else {
+            self.write_plain(buf);
+        }
+    }
+}
+
+impl EncodeSize for Block {
+    fn encode_size(&self) -> usize {
+        self.compressed_frame()
+            .map_or_else(|| self.plain_size(), |frame| 1 + frame.encode_size())
+    }
+
+    fn encode_inline_size(&self) -> usize {
+        self.compressed_frame()
+            .map_or_else(|| self.plain_size(), |frame| 1 + frame.encode_inline_size())
+    }
+}
+
+impl Block {
+    fn compressed_frame(&self) -> Option<&bytes::Bytes> {
+        self.compressed
+            .as_ref()?
+            .get_or_init(|| {
+                let size = self.plain_size();
+                if size < MIN_COMPRESSION_SIZE {
+                    return None;
+                }
+                let start = Instant::now();
+                let mut plain = Vec::with_capacity(size);
+                self.write_plain(&mut plain);
+                let mut frame = match zstd::bulk::compress(&plain, 1) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        warn!(%error, "could not compress proposal; sending plain block");
+                        return None;
+                    }
+                };
+                if !valid_frame_size(size, frame.len()) {
+                    return None;
+                }
+                frame.shrink_to_fit();
+                let wire = 1 + frame.len().encode_size() + frame.len();
+                tracing::debug!(
+                    target: "tempo_consensus::wire",
+                    hash = ?self.digest(),
+                    plain_bytes = size,
+                    wire_bytes = wire,
+                    wire_percent = 100 * wire / size,
+                    compress_us = start.elapsed().as_micros(),
+                    "compressed proposal"
+                );
+                Some(frame.into())
+            })
+            .as_ref()
+    }
+
+    fn plain_size(&self) -> usize {
+        let mut size = self.encoded_execution_block().len();
+        if self.block_access_list_hash().is_some() {
+            let len = self.block_access_list.as_ref().map_or(0, |bal| bal.len());
+            size += len.encode_size() + len;
+        }
+        size
+    }
+
+    fn write_plain(&self, buf: &mut impl BufMut) {
         buf.put_slice(self.encoded_execution_block());
         // Legacy blocks remain byte-identical. Zero length is the serial reconstruction marker;
         // even an empty EIP-7928 list takes one RLP byte (0xc0).
@@ -396,6 +502,109 @@ impl Read for Block {
         buf: &mut impl commonware_codec::Buf,
         _cfg: &Self::Cfg,
     ) -> Result<Self, commonware_codec::Error> {
+        if buf.chunk().first() != Some(&ZSTD_V1) {
+            // Never reframe older archive entries or legacy network encodings.
+            let mut block = Self::read_plain(buf)?;
+            block.compressed = None;
+            return Ok(block);
+        }
+        let Some(Benchmark {
+            t16,
+            compress: true,
+        }) = benchmark()
+        else {
+            return Err(commonware_codec::Error::Invalid(
+                "Block",
+                "compression disabled",
+            ));
+        };
+        buf.advance(1);
+        let start = Instant::now();
+        let frame = bytes::Bytes::read_cfg(buf, &(1..=max_plain_size()).into())?;
+        if !frame.starts_with(&zstd::zstd_safe::MAGICNUMBER.to_le_bytes()) {
+            return Err(commonware_codec::Error::Invalid(
+                "Block",
+                "expected zstd frame",
+            ));
+        }
+        let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(&frame) else {
+            return Err(commonware_codec::Error::Invalid(
+                "Block",
+                "missing zstd content size",
+            ));
+        };
+        let size = usize::try_from(size).map_err(|_| commonware_codec::Error::InvalidUsize)?;
+        if !valid_frame_size(size, frame.len()) {
+            return Err(commonware_codec::Error::InvalidLength(size));
+        }
+        if zstd::zstd_safe::find_frame_compressed_size(&frame) != Ok(frame.len()) {
+            return Err(commonware_codec::Error::Invalid(
+                "Block",
+                "expected one complete zstd frame",
+            ));
+        }
+        let mut plain =
+            bytes::Bytes::from(zstd::bulk::decompress(&frame, size).map_err(|err| {
+                commonware_codec::Error::Wrapped("decompressing block", err.into())
+            })?);
+        let decompress_us = start.elapsed().as_micros();
+        if plain.len() != size || plain.first() == Some(&ZSTD_V1) {
+            return Err(commonware_codec::Error::Invalid(
+                "Block",
+                "invalid or nested compressed block",
+            ));
+        }
+
+        // Decode once through the ordinary admission path, never recursively.
+        let mut block = Self::read_plain(&mut plain)?;
+        if !plain.is_empty() {
+            return Err(commonware_codec::Error::ExtraData(plain.len()));
+        }
+        if block.header().timestamp() < t16 {
+            return Err(commonware_codec::Error::Invalid(
+                "Block",
+                "compression before T16",
+            ));
+        }
+        // The legacy decoder also accepts bare typed envelopes. A new frame
+        // must contain the canonical network RLP, not just the same tx root.
+        let canonical_start = Instant::now();
+        if alloy_rlp::encode(block.block()).as_slice() != block.encoded_execution_block().as_ref() {
+            return Err(commonware_codec::Error::Invalid(
+                "Block",
+                "noncanonical execution block",
+            ));
+        }
+        tracing::debug!(
+            target: "tempo_consensus::wire",
+            hash = ?block.digest(),
+            plain_bytes = size,
+            wire_bytes = 1 + frame.encode_size(),
+            decompress_us,
+            canonical_check_us = canonical_start.elapsed().as_micros(),
+            admission_us = start.elapsed().as_micros(),
+            "decoded compressed proposal"
+        );
+        block.compressed = Some(Arc::new(OnceLock::from(Some(frame))));
+        Ok(block)
+    }
+}
+
+fn max_plain_size() -> usize {
+    MAX_RLP_BLOCK_SIZE + MAX_BAL_BYTES.encode_size() + MAX_BAL_BYTES
+}
+
+// Both sides enforce the same expansion limit. Plain encoding is always
+// available, even when an unusually repetitive proposal would exceed it.
+fn valid_frame_size(plain: usize, compressed: usize) -> bool {
+    plain <= max_plain_size()
+        && compressed < plain
+        && 1 + compressed.encode_size() + compressed < plain
+        && plain <= MAX_EXPANSION * compressed
+}
+
+impl Block {
+    fn read_plain(buf: &mut impl commonware_codec::Buf) -> Result<Self, commonware_codec::Error> {
         // XXX: this does not advance `buf`. Also, it assumes that the rlp
         // header is fully contained in the first chunk of `buf`. As per
         // `bytes::Buf::chunk`'s documentation, the first slice should never be
@@ -437,7 +646,7 @@ impl Read for Block {
         // Skip the block header.
         alloy_rlp::Header::decode_bytes(&mut fields, true).map_err(rlp_error)?;
         let raw_header = &payload[..payload.len() - fields.len()];
-        let benchmark = match benchmark_t16() {
+        let benchmark = match benchmark().map(|rules| rules.t16) {
             None => false,
             Some(0) => true,
             Some(start) => {
@@ -513,22 +722,11 @@ impl Read for Block {
 
 impl commonware_consensus::BoundedBlock for Block {
     fn max_encode_size(_cfg: &Self::Cfg) -> usize {
-        if benchmark_t16().is_some() {
-            MAX_RLP_BLOCK_SIZE + MAX_BAL_BYTES.encode_size() + MAX_BAL_BYTES
+        if benchmark().is_some() {
+            max_plain_size()
         } else {
             MAX_RLP_BLOCK_SIZE
         }
-    }
-}
-
-impl EncodeSize for Block {
-    fn encode_size(&self) -> usize {
-        let mut size = self.encoded_execution_block().len();
-        if self.block_access_list_hash().is_some() {
-            let len = self.block_access_list.as_ref().map_or(0, |bal| bal.len());
-            size += len.encode_size() + len;
-        }
-        size
     }
 }
 
@@ -617,10 +815,10 @@ pub(crate) mod tests {
         proofs::calculate_transaction_root,
     };
     use alloy_primitives::{B256, Signature, bytes, keccak256};
-    use commonware_codec::Encode;
-    use commonware_runtime::{Runner as _, deterministic};
+    use commonware_codec::{Decode, Encode};
+    use commonware_runtime::{Runner as _, deterministic, iobuf::EncodeExt as _};
     use reth_node_core::primitives::SealedBlock;
-    use tempo_chainspec::spec::DEV;
+    use tempo_chainspec::spec::{DEV, MODERATO};
     use tempo_primitives::{Block as TempoBlock, TempoHeader, TempoTxEnvelope};
 
     use super::*;
@@ -628,7 +826,7 @@ pub(crate) mod tests {
     // A deterministic runner polls every actor on the calling thread. Scope the
     // startup policy to the whole runner, including the payload job's second check.
     tokio::task_local! {
-        pub(crate) static TEST_ADMISSION: OnceLock<Option<u64>>;
+        pub(crate) static TEST_ADMISSION: OnceLock<Option<Benchmark>>;
     }
 
     /// Runs one deterministic executor test with the dev chain's benchmark admission policy.
@@ -636,7 +834,7 @@ pub(crate) mod tests {
         test: impl FnOnce(deterministic::Context) -> F,
     ) {
         TEST_ADMISSION.sync_scope(OnceLock::new(), || {
-            configure_admission(&DEV).unwrap();
+            configure_admission(&DEV, false).unwrap();
             deterministic::Runner::default().start(test);
         });
     }
@@ -1082,10 +1280,19 @@ pub(crate) mod tests {
         ));
     }
 
+    /// Runs a synchronous test under the ordinary T16 benchmark wire rules.
+    pub(crate) fn with_benchmark<T>(f: impl FnOnce() -> T) -> T {
+        TEST_ADMISSION.sync_scope(
+            OnceLock::from(Some(Benchmark {
+                t16: 0,
+                compress: false,
+            })),
+            f,
+        )
+    }
+
     fn read_benchmark(bytes: &[u8]) -> Result<Block, commonware_codec::Error> {
-        TEST_ADMISSION.sync_scope(OnceLock::from(Some(0)), || {
-            Block::read_cfg(&mut commonware_codec::Copying(bytes), &())
-        })
+        with_benchmark(|| Block::read_cfg(&mut commonware_codec::Copying(bytes), &()))
     }
 
     #[test_case::test_case(None)]
@@ -1098,9 +1305,13 @@ pub(crate) mod tests {
         sidecar.write(&mut encoded);
         let mut input = commonware_codec::Copying(encoded.as_slice());
         let error = TEST_ADMISSION
-            .sync_scope(OnceLock::from(activation), || {
-                Block::read_cfg(&mut input, &())
-            })
+            .sync_scope(
+                OnceLock::from(activation.map(|t16| Benchmark {
+                    t16,
+                    compress: false,
+                })),
+                || Block::read_cfg(&mut input, &()),
+            )
             .unwrap_err();
         let commonware_codec::Error::Wrapped("validating execution block", error) = error else {
             panic!("unexpected error: {error:?}");
@@ -1184,14 +1395,250 @@ pub(crate) mod tests {
     #[test]
     fn archived_block_keeps_commitment_and_requests_rebuild() {
         let block = execution_block_with_block_access_list_hash(keccak256([0xc0]));
-        let archived = TEST_ADMISSION.sync_scope(OnceLock::from(Some(0)), || {
-            Block::try_from_execution_block(block.clone()).unwrap()
-        });
+        let archived = with_benchmark(|| Block::try_from_execution_block(block.clone()).unwrap());
         let encoded = archived.encode();
         let decoded = read_benchmark(&encoded).unwrap();
         assert_eq!(decoded.digest().0, block.hash());
         assert!(!decoded.has_access_list());
         assert!(decoded.execution_data().block_access_list.is_none());
+    }
+
+    fn with_compression<T>(t16: u64, f: impl FnOnce() -> T) -> T {
+        TEST_ADMISSION.sync_scope(
+            OnceLock::from(Some(Benchmark {
+                t16,
+                compress: true,
+            })),
+            f,
+        )
+    }
+
+    fn framed(frame: Vec<u8>) -> Vec<u8> {
+        let mut wire = vec![ZSTD_V1];
+        bytes::Bytes::from(frame).write(&mut wire);
+        wire
+    }
+
+    fn compressed(plain: &[u8]) -> Vec<u8> {
+        framed(zstd::bulk::compress(plain, 1).unwrap())
+    }
+
+    #[test]
+    fn compression_requires_benchmark_chain_and_explicit_opt_in() {
+        TEST_ADMISSION.sync_scope(OnceLock::new(), || {
+            assert_eq!(
+                configure_admission(&MODERATO, true).unwrap_err().to_string(),
+                "`--consensus.bench-compress-proposals` requires a benchmark chain with T16 scheduled"
+            );
+            configure_admission(&DEV, true).unwrap();
+            assert_eq!(
+                configure_admission(&DEV, false).unwrap_err().to_string(),
+                "cannot change consensus block admission while the process is running"
+            );
+        });
+        let plain = encoded_block_with_legacy_transactions(1);
+        let wire = compressed(&plain);
+        assert!(matches!(
+            read_benchmark(&wire),
+            Err(commonware_codec::Error::Invalid(
+                "Block",
+                "compression disabled"
+            ))
+        ));
+        with_compression(1, || {
+            assert!(matches!(
+                Block::decode_cfg(wire.clone(), &()),
+                Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "compression before T16"
+                ))
+            ));
+            assert_eq!(
+                Block::decode_cfg(plain.clone(), &())
+                    .unwrap()
+                    .encode()
+                    .as_ref(),
+                plain
+            );
+        });
+        with_compression(0, || {
+            let decoded = Block::decode_cfg(wire, &()).unwrap();
+            assert_eq!(decoded.encoded_execution_block().as_ref(), plain);
+            assert_eq!(
+                Block::try_from_execution_block(decoded.block().clone())
+                    .unwrap()
+                    .encode()
+                    .as_ref(),
+                plain
+            );
+        });
+    }
+
+    #[test]
+    fn compressed_proposal_shares_one_frame_and_preserves_commitments() {
+        with_compression(0, || {
+            let sidecar: Bytes = (0..32_768u32)
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+                .into();
+            let sealed = execution_block_with_block_access_list_hash(keccak256(&sidecar));
+            let mut plain = alloy_rlp::encode(&sealed);
+            sidecar.write(&mut plain);
+            let block = Block::try_from_execution_block_with_encoded_cache(
+                TempoExecutionData {
+                    block: sealed.clone().into(),
+                    block_access_list: Some(sidecar.clone()),
+                },
+                EncodedBlock::default(),
+            )
+            .unwrap();
+            let clone = block.clone();
+            assert!(clone.compressed.as_ref().unwrap().get().is_none());
+            let size = block.encode_size();
+            assert!(size < plain.len());
+            assert!(std::ptr::eq(
+                block.compressed_frame().unwrap(),
+                clone.compressed_frame().unwrap()
+            ));
+            let wire = clone.encode();
+            assert_eq!(wire[0], ZSTD_V1);
+            assert_eq!(wire.len(), size);
+            let decoded = Block::decode_cfg(block.encode_iobufs(), &()).unwrap();
+            assert_eq!(decoded.digest().0, sealed.hash());
+            assert_eq!(decoded.commitment(), block.commitment());
+            assert_eq!(decoded.execution_data().block_access_list, Some(sidecar));
+            assert_eq!(decoded.encode(), wire);
+            let mut restored = Vec::new();
+            decoded.write_plain(&mut restored);
+            assert_eq!(restored, plain);
+            assert_eq!(
+                Block::decode_cfg(plain.clone(), &())
+                    .unwrap()
+                    .encode()
+                    .as_ref(),
+                plain
+            );
+            *plain.last_mut().unwrap() ^= 1;
+            let err = Block::decode_cfg(compressed(&plain), &()).unwrap_err();
+            let commonware_codec::Error::Wrapped("validating execution block", error) = err else {
+                panic!("unexpected error: {err:?}");
+            };
+            assert!(matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error(ConsensusError::BlockAccessListHashMismatch(_)))
+            ));
+        });
+    }
+
+    #[test]
+    fn compressed_frames_require_exactly_one_canonical_block() {
+        with_compression(0, || {
+            let bare = encoded_block_with_raw_transaction_list(
+                &eip1559_envelope(),
+                &[eip1559_transaction()],
+            );
+            assert!(matches!(
+                Block::decode_cfg(compressed(&bare), &()),
+                Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "noncanonical execution block"
+                ))
+            ));
+            let mut plain = encoded_block_with_legacy_transactions(1);
+            let wire = compressed(&plain);
+            for len in 1..wire.len() {
+                assert!(matches!(
+                    Block::decode_cfg(wire[..len].to_vec(), &()),
+                    Err(commonware_codec::Error::EndOfBuffer)
+                ));
+            }
+            assert!(matches!(
+                Block::decode_cfg(compressed(&wire.repeat(4)), &()),
+                Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "invalid or nested compressed block"
+                ))
+            ));
+            let mut frame = zstd::bulk::compress(&plain, 1).unwrap();
+            let mut concatenated = frame.clone();
+            concatenated.extend(zstd::bulk::compress(&[], 1).unwrap());
+            assert!(matches!(
+                Block::decode_cfg(framed(concatenated), &()),
+                Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "expected one complete zstd frame"
+                ))
+            ));
+            frame.truncate(frame.len() - 1);
+            assert!(matches!(
+                Block::decode_cfg(framed(frame), &()),
+                Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "expected one complete zstd frame"
+                ))
+            ));
+            plain.push(0);
+            assert!(matches!(
+                Block::decode_cfg(compressed(&plain), &()),
+                Err(commonware_codec::Error::ExtraData(1))
+            ));
+        });
+    }
+
+    #[test]
+    fn compressed_frames_require_content_size_and_valid_payload() {
+        with_compression(0, || {
+            let plain = encoded_block_with_legacy_transactions(1);
+            let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+            compressor.include_contentsize(false).unwrap();
+            let unknown = compressor.compress(&plain).unwrap();
+            assert!(matches!(
+                Block::decode_cfg(framed(unknown), &()),
+                Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "missing zstd content size"
+                ))
+            ));
+            compressor.include_contentsize(true).unwrap();
+            compressor.include_checksum(true).unwrap();
+            let mut corrupt = compressor.compress(&plain).unwrap();
+            *corrupt.last_mut().unwrap() ^= 1;
+            assert!(matches!(
+                Block::decode_cfg(framed(corrupt), &()),
+                Err(commonware_codec::Error::Wrapped("decompressing block", _))
+            ));
+        });
+    }
+
+    #[test]
+    fn compressed_frames_bound_input_output_and_expansion() {
+        with_compression(0, || {
+            let mut oversized = vec![ZSTD_V1];
+            (max_plain_size() + 1).write(&mut oversized);
+            assert!(
+                matches!(Block::decode_cfg(oversized, &()), Err(commonware_codec::Error::InvalidLength(len)) if len == max_plain_size() + 1)
+            );
+            assert!(matches!(
+                Block::decode_cfg(framed(vec![0; 24]), &()),
+                Err(commonware_codec::Error::Invalid(
+                    "Block",
+                    "expected zstd frame"
+                ))
+            ));
+            let plain = vec![0; MIN_COMPRESSION_SIZE];
+            assert!(matches!(
+                Block::decode_cfg(compressed(&plain), &()),
+                Err(commonware_codec::Error::InvalidLength(MIN_COMPRESSION_SIZE))
+            ));
+            assert!(!valid_frame_size(
+                max_plain_size() + 1,
+                max_plain_size() / 2
+            ));
+            assert!(valid_frame_size(max_plain_size(), max_plain_size() / 2));
+            assert!(!valid_frame_size(100, 98));
+            assert!(valid_frame_size(MAX_EXPANSION * 100, 100));
+            assert!(!valid_frame_size(MAX_EXPANSION * 100 + 1, 100));
+        });
     }
 
     #[test]

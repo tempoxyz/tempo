@@ -133,9 +133,9 @@ mod tests {
         let peers = commonware_utils::NZU32!(20);
         TEST_ADMISSION.sync_scope(Default::default(), || {
             assert_eq!(max_message_size(peers), 8_388_780);
-            configure_admission(&DEV).unwrap();
+            configure_admission(&DEV, false).unwrap();
             assert_eq!(max_message_size(peers), 16_777_392);
-            let err = configure_admission(&MODERATO).unwrap_err();
+            let err = configure_admission(&MODERATO, false).unwrap_err();
             assert_eq!(
                 err.to_string(),
                 "cannot change consensus block admission while the process is running"

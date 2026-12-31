@@ -43,10 +43,9 @@ fn execution_fallback_keeps_bal_commitment_for_serial_rebuild() {
         body: Default::default(),
     });
 
-    let restored = crate::consensus::block::tests::TEST_ADMISSION
-        .sync_scope(std::sync::OnceLock::from(Some(0)), || {
-            validate_execution_block(block.into()).unwrap()
-        });
+    let restored = crate::consensus::block::tests::with_benchmark(|| {
+        validate_execution_block(block.into()).unwrap()
+    });
     assert_eq!(
         restored.header().inner.block_access_list_hash,
         Some(B256::repeat_byte(42))

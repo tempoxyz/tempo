@@ -1,5 +1,6 @@
 use crate::{TempoExecutionData, TempoPayloadTypes};
-use alloy_primitives::B256;
+use alloy_primitives::{B256, Bytes};
+use parking_lot::Mutex;
 use reth_chain_state::ExecutedBlock;
 use reth_engine_tree::tree::{
     CacheWaitDurations, EngineApiTreeState, ValidationOutcome, WaitForCaches,
@@ -19,7 +20,7 @@ use reth_payload_builder::PayloadBuilderResources;
 use reth_primitives_traits::{AlloyBlockHeader as _, SealedBlock, SealedHeader};
 use reth_storage_api::HeaderProvider;
 use reth_storage_overlay::OverlayManager;
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 use tempo_evm::consensus::validate_sidecar;
 use tempo_payload_types::TempoPayloadAttributes;
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives};
@@ -60,6 +61,33 @@ impl PayloadValidator<TempoPayloadTypes> for TempoEngineValidator {
     }
 }
 
+/// Reth buffers a disconnected newPayload as a plain block, without its sidecar.
+/// Keep the last few checked attachments so a reconnect can still execute in
+/// parallel. Missing or evicted entries use the normal serial rebuild.
+#[derive(Debug, Default)]
+struct BufferedLists(VecDeque<(B256, Bytes)>);
+
+impl BufferedLists {
+    // Two optimistic windows. Entries share the received bytes; each sidecar
+    // is bounded by MAX_BAL_BYTES before reaching this cache.
+    const LIMIT: usize = 8;
+
+    fn remember(&mut self, hash: B256, bytes: Bytes) {
+        if self.0.iter().any(|(existing, _)| *existing == hash) {
+            return;
+        }
+        if self.0.len() == Self::LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back((hash, bytes));
+    }
+
+    fn take(&mut self, hash: B256) -> Option<Bytes> {
+        let index = self.0.iter().position(|(id, _)| *id == hash)?;
+        self.0.remove(index).map(|(_, bytes)| bytes)
+    }
+}
+
 /// Engine validator that validates the header of a block before the inner validator executes
 /// the block.
 ///
@@ -73,6 +101,8 @@ pub struct EagerHeaderValidator<V, P, C> {
     provider: P,
     /// The consensus rules that a header must satisfy.
     consensus: C,
+    /// Scoped to this engine instance, never used as evidence of validity.
+    buffered: Mutex<BufferedLists>,
 }
 
 impl<V, P, C> EagerHeaderValidator<V, P, C>
@@ -135,7 +165,12 @@ where
             payload.block_access_list.as_ref().map(AsRef::as_ref),
         )
         .map_err(NewPayloadError::other)?;
-        self.inner.convert_payload_to_block(payload)
+        let raw = payload.block_access_list.clone();
+        let block = self.inner.convert_payload_to_block(payload)?;
+        if let Some(raw) = raw {
+            self.buffered.lock().remember(block.hash(), raw);
+        }
+        Ok(block)
     }
 
     fn validate_payload(
@@ -181,6 +216,20 @@ where
         .is_err()
         {
             SealedBlockWithAccessList::from_block(block.split().0)
+        } else {
+            block
+        };
+        // A header commitment permits parallel validation, never skipping
+        // validation. Recheck against this block before handing the bytes to reth.
+        let block = if block.data().is_none()
+            && block.header().block_access_list_hash().is_some()
+            && let Some(bytes) = self.buffered.get_mut().take(block.block().hash())
+            && validate_sidecar(block.header(), Some(bytes.as_ref())).is_ok()
+        {
+            metrics::counter!("tempo_reconnected_bal_total").increment(1);
+            reth_tracing::tracing::debug!(target: "engine::tree::bal_execution_path",
+                hash = %block.block().hash(), "restored buffered access list");
+            SealedBlockWithAccessList::new(block.split().0, Some(bytes.into()))
         } else {
             block
         };
@@ -264,6 +313,27 @@ where
                 .await?,
             provider: ctx.node.provider().clone(),
             consensus: ctx.node.consensus().clone(),
+            buffered: Mutex::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffered_lists_are_bounded_and_consumed_once_by_exact_hash() {
+        let mut lists = BufferedLists::default();
+        let hash = |n| B256::repeat_byte(n);
+        for n in 0..=BufferedLists::LIMIT as u8 {
+            lists.remember(hash(n), Bytes::from(vec![n]));
+            lists.remember(hash(n), Bytes::from(vec![n]));
+        }
+        assert_eq!(lists.take(hash(0)), None);
+        assert_eq!(lists.take(hash(1)), Some(Bytes::from_static(&[1])));
+        assert_eq!(lists.take(hash(1)), None);
+        assert_eq!(lists.take(hash(3)), Some(Bytes::from_static(&[3])));
+        assert_eq!(lists.0.len(), BufferedLists::LIMIT - 2);
     }
 }

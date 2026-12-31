@@ -111,7 +111,10 @@ pub async fn run_consensus_stack(
         );
     }
 
-    consensus::block::configure_admission(&execution_node.chain_spec())?;
+    consensus::block::configure_admission(
+        &execution_node.chain_spec(),
+        config.bench_compress_proposals,
+    )?;
     let backfill_quota = commonware_runtime::Quota::per_second(config.backfill_frequency);
     let max_message_size = network::max_message_size(config.max_peers_per_set);
 
@@ -208,7 +211,7 @@ pub async fn run_follow_stack(
     gossip_transport: Option<tempo_node::gossip::TransportHandle>,
 ) -> eyre::Result<()> {
     let chain_spec = execution_node.chain_spec();
-    consensus::block::configure_admission(&chain_spec)?;
+    consensus::block::configure_admission(&chain_spec, config.bench_compress_proposals)?;
 
     let epoch_length = chain_spec
         .info
