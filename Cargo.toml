@@ -375,6 +375,7 @@ eyre = "0.6.12"
 futures = "0.3.31"
 governor = "0.10.4"
 http = "1.4.0"
+imbl = "7.0.2"
 indexmap = "2.13.0"
 indicatif = "0.18"
 insta = { version = "1", features = ["yaml"] }
@@ -406,6 +407,7 @@ semver = "1"
 serde = { version = "1.0.228", features = ["derive"], default-features = false }
 serde_json = { version = "1.0.149", features = ["alloc", "raw_value"], default-features = false }
 schnellru = "0.2"
+smallvec = "1.15"
 sha2 = { version = "0.10", default-features = false }
 # SHAKE256 for tempo-primitives' HashSLH-DSA rejection test; matches slh-dsa's.
 sha3 = { version = "0.11", default-features = false }

@@ -34,11 +34,13 @@ use reth_node_ethereum as _;
 
 pub mod engine;
 pub mod executed_state;
+mod expiring_nonces;
 pub mod gossip;
 pub mod network;
 pub mod node;
 pub mod rpc;
 pub mod telemetry;
+pub use expiring_nonces::ExpiringNonceTracker;
 pub use tempo_evm as evm;
 pub use tempo_evm::consensus;
 pub use tempo_primitives as primitives;

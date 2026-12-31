@@ -81,6 +81,17 @@ pub enum TempoInvalidTransaction {
     #[error("expiring nonce transaction requires valid_before to be set")]
     ExpiringNonceMissingValidBefore,
 
+    /// The expiry of an expiring nonce transaction is outside the allowed window.
+    #[error("expiring nonce validBefore {valid_before} is outside ({timestamp}, {max_allowed}]")]
+    InvalidExpiringNonceExpiry {
+        /// Block timestamp in seconds.
+        timestamp: u64,
+        /// Transaction expiry in seconds.
+        valid_before: u64,
+        /// Latest allowed expiry in seconds.
+        max_allowed: u64,
+    },
+
     /// Expiring nonce transaction whose replay hash is already recorded and unexpired,
     /// i.e. the same transaction was already included.
     #[error("expiring nonce transaction already included")]
@@ -296,6 +307,7 @@ impl TempoInvalidTransaction {
             // State- or fork-dependent: may resolve as the chain advances.
             Self::ValidAfter { .. }
             | Self::ValidBefore { .. }
+            | Self::InvalidExpiringNonceExpiry { .. }
             | Self::ExpiringNonceReplay
             | Self::ExpiringNonceNonceNotZero
             | Self::InvalidFeeToken(_)
