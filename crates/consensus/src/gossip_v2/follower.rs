@@ -318,7 +318,11 @@ where
         let mut hasher = Keccak256::new();
         hasher.update([certificate.scheme() as u8]);
         hasher.update(certificate.finalization());
-        let id = hasher.finalize();
+        let candidate = Candidate {
+            certificate,
+            id: hasher.finalize(),
+            receipt,
+        };
 
         // A higher-round replacement keeps the slot's ticket because the ticket
         // tracks how long the peer has waited, not the age of the certificate.
@@ -336,33 +340,19 @@ where
         let inserted = match state.follow.slot.as_mut() {
             Some(current) => {
                 if current.state != SlotState::Ready {
-                    let successor = Successor {
-                        certificate,
-                        id,
-                        receipt,
-                    };
-                    if state.follow.successor.replace(successor).is_some() {
+                    if state.follow.successor.replace(candidate).is_some() {
                         outbox.metrics.dropped_locked_replacement.inc();
                     }
                     return;
                 }
 
-                current.certificate = certificate;
-                current.id = id;
-                current.receipt = receipt;
+                current.candidate = candidate;
                 // Older than the certificate that now fills the slot.
                 state.follow.successor = None;
                 false
             }
             None => {
-                let ready_ticket = self.issue_ready_ticket();
-                state.follow.slot = Some(Slot {
-                    certificate,
-                    id,
-                    receipt,
-                    state: SlotState::Ready,
-                    ready_ticket,
-                });
+                state.follow.slot = Some(Slot::ready(candidate, self.issue_ready_ticket()));
                 true
             }
         };
@@ -843,7 +833,7 @@ where
                 peer = %peer.peer_id,
                 %epoch,
                 %available,
-                round = %slot.certificate.round(),
+                round = %slot.candidate.certificate.round(),
                 "releasing quarantined certificate after processing its epoch boundary",
             );
             slot.state = SlotState::Ready;
@@ -873,7 +863,7 @@ where
         let mut waited = Vec::new();
         for (peer, state) in peers.iter_mut() {
             if let Some(slot) = &state.follow.slot
-                && slot.certificate.round() <= round
+                && slot.candidate.certificate.round() <= round
             {
                 // No judgement will settle a certificate that waited for its
                 // epoch, so the one that followed it is queued here. The one
@@ -932,16 +922,16 @@ where
                 .expect("selected peer has a slot");
             debug_assert_eq!(slot.state, SlotState::Ready);
             slot.state = SlotState::Judging;
-            let round = slot.certificate.round();
+            let round = slot.candidate.certificate.round();
 
             (
                 Pending {
                     peer,
                     round,
-                    id: slot.id,
-                    receipt: slot.receipt,
+                    id: slot.candidate.id,
+                    receipt: slot.candidate.receipt,
                 },
-                slot.certificate.clone(),
+                slot.candidate.certificate.clone(),
             )
         };
 
@@ -1070,7 +1060,7 @@ where
         peers: &mut BTreeMap<Session, Peer>,
         outbox: &mut Outbox<impl PeerControl>,
         peer: Session,
-        successor: Option<Successor>,
+        successor: Option<Candidate>,
     ) {
         let Some(successor) = successor else {
             return;
@@ -1086,13 +1076,7 @@ where
             outbox.metrics.dropped_locked_replacement.inc();
             return;
         }
-        state.follow.slot = Some(Slot {
-            certificate: successor.certificate,
-            id: successor.id,
-            receipt: successor.receipt,
-            state: SlotState::Ready,
-            ready_ticket: self.issue_ready_ticket(),
-        });
+        state.follow.slot = Some(Slot::ready(successor, self.issue_ready_ticket()));
         update_slot_metrics(peers, &outbox.metrics);
     }
     /// Holds the judged certificate until its epoch is reached. Returns
@@ -1110,7 +1094,7 @@ where
         else {
             return false;
         };
-        if slot.id != pending.id || slot.state != SlotState::Judging {
+        if slot.candidate.id != pending.id || slot.state != SlotState::Judging {
             return false;
         }
 
@@ -1147,7 +1131,7 @@ pub(super) struct Following {
     /// the round until a later one arrives. Of several the newest is kept,
     /// which bounds the memory to one more frame for each peer whose slot is
     /// locked.
-    successor: Option<Successor>,
+    successor: Option<Candidate>,
     /// When the peer must have answered this node's request.
     answer_due: Option<SystemTime>,
     /// When the peer must have confirmed this node's prune.
@@ -1191,11 +1175,29 @@ enum SlotState {
 
 /// A peer's current candidate or quarantined certificate.
 struct Slot {
-    certificate: wire::Certificate,
-    id: CertificateId,
-    receipt: Receipt,
+    candidate: Candidate,
     state: SlotState,
     ready_ticket: ReadyTicket,
+}
+
+impl Slot {
+    /// A slot whose certificate waits to be judged, behind the slots with
+    /// smaller tickets.
+    fn ready(candidate: Candidate, ready_ticket: ReadyTicket) -> Self {
+        Self {
+            candidate,
+            state: SlotState::Ready,
+            ready_ticket,
+        }
+    }
+}
+
+/// A certificate a peer sent, and what the follower tracks about it until it
+/// is judged.
+struct Candidate {
+    id: CertificateId,
+    certificate: wire::Certificate,
+    receipt: Receipt,
 }
 
 /// The peer a follower asked to push every certificate.
@@ -1223,14 +1225,6 @@ struct Pending {
 }
 
 type PendingJudgement = (Pending, Option<eyre::Result<(), CertificateError>>);
-
-/// The newest certificate a peer sent while its previous one was being judged
-/// or waited for its epoch.
-struct Successor {
-    certificate: wire::Certificate,
-    id: CertificateId,
-    receipt: Receipt,
-}
 
 impl Peer {
     /// Whether the peer left a request unanswered for longer than
@@ -1304,12 +1298,18 @@ fn remove_certificate_slots(
 ) -> Vec<Session> {
     let mut removed = Vec::new();
     for (peer, state) in peers.iter_mut() {
-        if state.follow.slot.as_ref().is_some_and(|slot| slot.id == id) {
+        if state
+            .follow
+            .slot
+            .as_ref()
+            .is_some_and(|slot| slot.candidate.id == id)
+        {
             state.follow.slot = None;
             state.follow.successor = None;
             removed.push(*peer);
         }
     }
+
     update_slot_metrics(peers, metrics);
     removed
 }
