@@ -1,6 +1,7 @@
 """Checks that every operation in interface.rs has the same contract: wf() is kept, and the result is
 what the rule of the same name gives for the same arguments. Also that src/spec/ has no code to run,
-and that PoolCore and Best have no function that isn't in the interface.
+that PoolCore and Best have no function that isn't in the interface, and that no property or example is
+gone.
 
 Usage: python3 check_contracts.py
 """
@@ -12,8 +13,7 @@ TRUSTED = SRC / "trusted.rs"
 
 # What this needs besides wf(). It is the only one.
 REQUIRES = {
-    "BestOperations::add": "old(self).wf(), forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != "
-    "stored@.tx.key ==> old(self)@.txs[key].id != stored.id,",
+    "BestOperations::add": "old(self).wf(), old(self)@.has_free_id(stored@),",
 }
 # A field of the pool instead of a rule.
 FIELDS = {"PoolOperations::base_fee"}
@@ -22,6 +22,13 @@ IMPLS = {
     "pool_core.rs": ["View for PoolCore<T>", "PoolOperations<T> for PoolCore<T>", "View for Best<T>",
                      "BestOperations<T> for Best<T>"],
     "lib.rs": ["std::fmt::Debug for PoolCore<T>", "std::fmt::Debug for Best<T>"],
+}
+# What is proved about the rules. One that is taken out has to be taken out here too.
+PROOFS = {
+    "properties.rs": ["enforce_works", "lanes_are_limited", "replacement_is_accepted", "full_means_victim",
+                      "has_one_lowest", "something_is_evictable", "has_one_last_pending", "eviction_strands_nothing",
+                      "has_one_best", "take_follows_nonces", "add_keeps_nonces"],
+    "examples.rs": ["gaps", "blocks_and_reorgs", "ahead_of_the_update", "ranking", "eviction_from_the_end", "queued_first", "building"],
 }
 
 def code_of(path):
@@ -104,6 +111,9 @@ def main():
         for kind, name, end in re.findall(r"((?:[\w()]+ )*)\bfn (\w+)[^;{]*([;{])", code_of(path)):
             if not {"spec", "proof"} & set(kind.split()) and (path != INTERFACE or end == "{"):
                 problems.append(f"{path.name}: {name} is implementation")
+    for name, proofs in PROOFS.items():
+        if re.findall(r"^(?:pub )?proof fn (\w+)", code_of(SRC / "spec" / name), re.M) != proofs:
+            problems.append(f"{name}: it doesn't have exactly the proofs listed here")
     # Nothing else may be public that isn't in the interface.
     if re.findall(r"\bpub\b.*", code_of(SRC / "pool_core.rs")) != ["pub struct PoolCore<T> {", "pub struct Best<T> {"]:
         problems.append("pool_core.rs: it makes more than PoolCore and Best public")

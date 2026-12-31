@@ -1181,6 +1181,7 @@ where
         self.aa_2d_pool
             .read()
             .pending_transactions()
+            .rev()
             .take(max)
             .collect()
     }

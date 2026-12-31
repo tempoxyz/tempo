@@ -177,8 +177,8 @@ impl AA2dPool {
         self.list(true).chain(self.list(false))
     }
 
-    /// Returns the pending transactions, or the queued ones.
-    fn list(&self, pending: bool) -> impl Iterator<Item = &ValidTx> {
+    /// Returns the pending transactions, or the queued ones, best last.
+    fn list(&self, pending: bool) -> impl DoubleEndedIterator<Item = &ValidTx> {
         self.core.list(pending).into_iter().map(transaction_of)
     }
 
@@ -254,10 +254,11 @@ impl AA2dPool {
         self.list(false).cloned()
     }
 
-    /// Returns all transactions that are pending.
+    /// Returns all transactions that are pending, best last.
     pub(crate) fn pending_transactions(
         &self,
-    ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
+    ) -> impl DoubleEndedIterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_
+    {
         self.list(true).cloned()
     }
 
@@ -432,16 +433,21 @@ impl AA2dPool {
         self.core.get_by_hash(tx_hash).is_some()
     }
 
+    /// The transactions that can be propagated: the pending ones, then the queued ones, best first,
+    /// because callers can take only the first few.
     fn pooled(&self) -> impl Iterator<Item = &ValidTx> {
-        self.iter().filter(|tx| tx.propagate)
+        // The queued ones are only listed if a caller gets to them.
+        let queued = std::iter::once_with(|| self.list(false).rev()).flatten();
+        let all = self.list(true).rev().chain(queued);
+        all.filter(|tx| tx.propagate)
     }
 
-    /// Returns hashes of transactions in the pool that can be propagated.
+    /// Returns hashes of transactions in the pool that can be propagated, best first.
     pub(crate) fn pooled_transactions_hashes_iter(&self) -> impl Iterator<Item = TxHash> {
         self.pooled().map(|tx| *tx.hash())
     }
 
-    /// Returns transactions in the pool that can be propagated
+    /// Returns transactions in the pool that can be propagated, best first.
     pub(crate) fn pooled_transactions_iter(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
@@ -779,6 +785,7 @@ mod tests {
     use alloy_primitives::{Address, B256, Bytes, Signature, U256, map::HashMap};
     use alloy_signer_local::PrivateKeySigner;
     use evm2::evm::AccountInfo;
+    use proptest::prelude::*;
     use reth_primitives_traits::Recovered;
     use reth_transaction_pool::PoolTransaction;
     use reth_trie_common::bundle_state::{AccountStatus, StorageSlot};
@@ -2722,6 +2729,43 @@ mod tests {
 
         let txs: Vec<_> = pool.pooled_transactions_iter().collect();
         assert_eq!(txs.len(), 2);
+    }
+
+    #[test]
+    fn pooled_transactions_are_pending_first_and_best_first() {
+        let mut pool = AA2dPool::default();
+        let mut add = |nonce_key, nonce, tip: u128| {
+            let tx = TxBuilder::aa(Address::random())
+                .nonce_key(nonce_key)
+                .nonce(nonce)
+                .max_priority_fee(tip)
+                .max_fee(u128::from(TEMPO_T1_BASE_FEE) + tip)
+                .build();
+            let tx = Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local));
+            pool.add_transaction(tx.clone(), 0, TempoHardfork::T1)
+                .unwrap();
+            *tx.hash()
+        };
+        let low = add(U256::ONE, 0, 1);
+        let high = add(U256::MAX, 0, 3);
+        let middle = add(U256::ONE, 0, 2);
+        // These wait for nonce 0.
+        let queued_low = add(U256::ONE, 1, 4);
+        let queued_high = add(U256::ONE, 1, 5);
+
+        let hashes: Vec<_> = pool.pooled_transactions_hashes_iter().collect();
+        assert_eq!(hashes, [high, middle, low, queued_high, queued_low]);
+        let txs: Vec<_> = pool
+            .pooled_transactions_iter()
+            .map(|tx| *tx.hash())
+            .collect();
+        assert_eq!(txs, hashes);
+        let best: Vec<_> = pool
+            .pending_transactions()
+            .rev()
+            .map(|tx| *tx.hash())
+            .collect();
+        assert_eq!(best, [high, middle, low]);
     }
 
     // ============================================
@@ -5192,6 +5236,97 @@ mod tests {
         assert_eq!(pool.pending_and_queued_txn_count(), (1, 2));
         assert!(pool.core.is_pending(&pool_tx(again).facts.key));
         pool.assert_invariants();
+    }
+
+    proptest! {
+        /// Each step drops some of the last blocks and adds new ones. A block raises the nonces of
+        /// some lanes, or only changes their accounts otherwise if it raises them by zero.
+        #[test]
+        fn lanes_follow_the_state_through_blocks_and_reorgs(
+            steps in prop::collection::vec(
+                (0usize..4, prop::collection::vec(prop::collection::vec((0usize..6, 0u64..4), 0..5), 1..4)),
+                1..12,
+            )
+        ) {
+            const WAITING: u64 = 1000;
+            let mut pool = AA2dPool::default();
+            // The first three lanes are of the protocol nonce, the others of nonce slots.
+            let lanes: Vec<_> = (0..6)
+                .map(|lane| {
+                    let tx = TxBuilder::aa(Address::random()).nonce(WAITING);
+                    let tx = if lane < 3 { tx } else { tx.nonce_key(U256::from(lane)) }.build();
+                    let sender = tx.sender();
+                    let slot = tx.nonce_key_slot();
+                    let id = nonce_id_of(&tx);
+                    let tx = Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local));
+                    // It waits for the nonces before it, so that the pool keeps the lane.
+                    pool.add_transaction(tx, 0, TempoHardfork::T1).unwrap();
+                    (id, sender, slot)
+                })
+                .collect();
+            // What blocks changed: for each lane, its nonce before and after them.
+            let state_changes = |changes: &HashMap<usize, (u64, u64)>| {
+                let mut storage = HashMap::default();
+                let mut accounts = AddressMap::default();
+                for (&lane, &(before, after)) in changes {
+                    let (_, sender, slot) = lanes[lane];
+                    if lane < 3 {
+                        let info = |nonce| Some(AccountInfo { nonce, ..Default::default() });
+                        let account = BundleAccount::new(
+                            info(before),
+                            info(after),
+                            Default::default(),
+                            AccountStatus::Changed,
+                        );
+                        accounts.insert(sender, account);
+                    } else if before != after {
+                        let value = StorageSlot::new_changed(U256::from(before), U256::from(after));
+                        storage.insert(slot.unwrap(), value);
+                    }
+                }
+                let account = BundleAccount::new(None, None, storage, AccountStatus::Changed);
+                accounts.insert(NONCE_PRECOMPILE_ADDRESS, account);
+                accounts
+            };
+            let merge = |blocks: &[HashMap<usize, (u64, u64)>]| {
+                let mut merged = HashMap::default();
+                for block in blocks {
+                    for (&lane, &(before, after)) in block {
+                        merged.entry(lane).or_insert((before, after)).1 = after;
+                    }
+                }
+                merged
+            };
+
+            let mut nonces = [0u64; 6];
+            let mut chain: Vec<HashMap<usize, (u64, u64)>> = Vec::new();
+            for (dropped, added) in steps {
+                let kept = chain.len().saturating_sub(dropped);
+                let orphaned = chain.split_off(kept);
+                for block in orphaned.iter().rev() {
+                    for (&lane, &(before, _)) in block {
+                        nonces[lane] = before;
+                    }
+                }
+                for raised in added {
+                    let mut block = HashMap::default();
+                    for (lane, by) in raised {
+                        let before = nonces[lane];
+                        nonces[lane] += by;
+                        block.entry(lane).or_insert((before, before)).1 = nonces[lane];
+                    }
+                    chain.push(block);
+                }
+
+                let state = state_changes(&merge(&chain[kept..]));
+                let dropped = (!orphaned.is_empty()).then(|| state_changes(&merge(&orphaned)));
+                pool.update(changes_of(&state, dropped.as_ref()));
+
+                for (lane, (id, ..)) in lanes.iter().enumerate() {
+                    prop_assert_eq!(pool.core.next_nonce(id), Some(nonces[lane]));
+                }
+            }
+        }
     }
 
     #[test]

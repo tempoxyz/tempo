@@ -655,6 +655,12 @@ impl Candidates {
         }
     }
 
+    /// No other transaction has the id of this one. That is always so for transactions of one pool.
+    pub open spec fn has_free_id(self, stored: PooledTx) -> bool {
+        forall|key: TxKey| #[trigger] self.txs.contains_key(key) && key != stored.tx.key ==> self.txs[key].id
+            != stored.id
+    }
+
     /// Add a transaction that became pending, in place of the one it replaced. pool_nonce is its
     /// lane's next nonce in the pool. One that could be taken now but tips more than the last one
     /// taken came too late: the block stays in order without it.

@@ -927,8 +927,7 @@ impl<T> IndexedBest<T> {
     pub fn add(&mut self, stored: Stored<T>, next: u64)
         requires
             old(self).wf(),
-            forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != stored@.tx.key
-                ==> old(self)@.txs[key].id != stored.id,
+            old(self)@.has_free_id(stored@),
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.add(stored@, next),
@@ -1686,8 +1685,7 @@ proof fn lemma_added<T>(
         agrees(model, added, sorted, unlocked, lanes),
         model.touched.contains(l),
         stored.tx.key == TxKey::Lane(l, nonce),
-        forall|key: TxKey| #[trigger] model.txs.contains_key(key) && key != stored.tx.key ==> model.txs[key].id
-            != stored.id,
+        model.has_free_id(stored),
         result == model.add(stored, 0),
         lanes_after == lanes.insert(l, lanes_after[l]),
         lanes_after[l].next == next_of(lanes, l),
@@ -1796,8 +1794,7 @@ proof fn lemma_added_expiring<T>(
     requires
         agrees(model, added, sorted, unlocked, lanes),
         stored.tx.key == TxKey::Expiring(id),
-        forall|key: TxKey| #[trigger] model.txs.contains_key(key) && key != stored.tx.key ==> model.txs[key].id
-            != stored.id,
+        model.has_free_id(stored),
         added_after == added.insert(id, added_after[id]),
         ({
             let rest = if added.contains_key(id) && added[id] is Some { unlocked.remove(added[id]->0) } else { unlocked };

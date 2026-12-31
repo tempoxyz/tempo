@@ -163,8 +163,7 @@ pub trait BestOperations<T>: Sized + View<V = Candidates> {
     fn add(&mut self, stored: Stored<T>, pool_nonce: u64)
         requires
             old(self).wf(),
-            forall|key: TxKey| #[trigger] old(self)@.txs.contains_key(key) && key != stored@.tx.key
-                ==> old(self)@.txs[key].id != stored.id,
+            old(self)@.has_free_id(stored@),
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.add(stored@, pool_nonce),

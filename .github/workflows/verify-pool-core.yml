@@ -8,10 +8,16 @@ on:
     paths:
       - crates/pool-core/**
       - .github/workflows/verify-pool-core.yml
+      # The versions of vstd and alloy-primitives, which the proof relies on.
+      - Cargo.toml
+      - Cargo.lock
   pull_request:
     paths:
       - crates/pool-core/**
       - .github/workflows/verify-pool-core.yml
+      # The versions of vstd and alloy-primitives, which the proof relies on.
+      - Cargo.toml
+      - Cargo.lock
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -37,6 +43,8 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          # With the parent, to see what changed.
+          fetch-depth: 2
 
       - name: Check the form of the contracts
         run: python3 crates/pool-core/check_contracts.py
@@ -53,4 +61,10 @@ jobs:
         run: crates/pool-core/verify.sh
 
       - name: Check that Verus rejects injected bugs
-        run: python3 crates/pool-core/mutants.py
+        # Takes long, and new versions of the dependencies don't change what the bugs break.
+        run: |
+          if git diff --quiet HEAD^1 -- crates/pool-core .github/workflows/verify-pool-core.yml; then
+            echo "The crate didn't change"
+          else
+            python3 crates/pool-core/mutants.py
+          fi
