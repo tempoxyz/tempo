@@ -301,7 +301,10 @@ use tempo_contracts::precompiles::{
     ITIP20::{self, ITIP20Instance},
     ITIP20Factory,
 };
-use tempo_node::{node::TempoNode, rpc::error::TempoEthApiError};
+use tempo_node::{
+    node::{TempoNode, TempoNodeArgs},
+    rpc::error::TempoEthApiError,
+};
 use tempo_payload_types::{TempoBuiltPayload, TempoPayloadAttributes};
 use tempo_precompiles::{PATH_USD_ADDRESS, TIP20_FACTORY_ADDRESS, tip20::ISSUER_ROLE};
 
@@ -538,6 +541,7 @@ pub(crate) struct TestNodeBuilder {
     external_rpc: Option<Url>,
     dynamic_validator: Option<Arc<std::sync::Mutex<Address>>>,
     schedule: ForkSchedule,
+    parallel_builder: bool,
 }
 
 impl TestNodeBuilder {
@@ -552,6 +556,7 @@ impl TestNodeBuilder {
             external_rpc: None,
             dynamic_validator: None,
             schedule: ForkSchedule::Devnet,
+            parallel_builder: false,
         }
     }
 
@@ -596,6 +601,12 @@ impl TestNodeBuilder {
         self
     }
 
+    /// Build payloads with the parallel payload builder (`--builder.parallel`).
+    pub(crate) fn with_parallel_builder(mut self) -> Self {
+        self.parallel_builder = true;
+        self
+    }
+
     /// Set a dynamic validator that can be changed at runtime
     pub(crate) fn with_dynamic_validator(
         mut self,
@@ -622,10 +633,22 @@ impl TestNodeBuilder {
         let chain_spec = self.build_chain_spec()?;
         let hardfork = chain_spec.tempo_hardfork_at(0);
 
-        let (node, _wallet) = tempo_test_setup(1, Arc::new(chain_spec))
-            .with_dev_mode(true)
-            .build_single()
-            .await?;
+        let mut setup = tempo_test_setup(1, Arc::new(chain_spec)).with_dev_mode(true);
+        if self.parallel_builder {
+            let args = TempoNodeArgs {
+                builder_parallel: true,
+                ..Default::default()
+            };
+            setup = setup
+                .with_node(move |_| TempoNode::new(&args, None))
+                // Like consensus builds, give the builder a budget so it waits for prewarmed
+                // transactions instead of finishing at the first empty iterator poll.
+                .with_attributes_generator(|timestamp| {
+                    TempoPayloadAttributes::new(None, timestamp, 0, Bytes::new(), None)
+                        .with_payload_build_budget(Duration::from_millis(400))
+                });
+        }
+        let (node, _wallet) = setup.build_single().await?;
 
         Ok(SingleNodeSetup {
             node: node.into(),

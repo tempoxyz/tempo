@@ -667,14 +667,35 @@ where
                 best_txs.on_new_result(result);
             };
 
-            let execution_result = if let Some(replay) = pool_tx.replay.take() {
-                parallel_transactions_executed += 1;
-                executor.execute_transaction_with_actions(
+            let replay_result = match pool_tx.replay.take() {
+                Some(replay) => match executor.execute_transaction_with_actions(
                     tx.transaction.executable(),
                     *replay,
-                    result_closure,
-                )
-            } else {
+                    &mut result_closure,
+                ) {
+                    Ok(()) => {
+                        parallel_transactions_executed += 1;
+                        Some(Ok(()))
+                    }
+                    // The replay was recorded on parent state and no longer applies on top of
+                    // this block, which says nothing about the transaction's validity.
+                    Err(err)
+                        if StorageActionReplayError::from_block_execution_error(&err).is_some() =>
+                    {
+                        self.metrics.replay_fallbacks.increment(1);
+                        trace!(
+                            target: "payload_builder",
+                            tx_hash = ?tx.hash(),
+                            ?err,
+                            "Executing transaction sequentially after failed replay"
+                        );
+                        None
+                    }
+                    Err(err) => Some(Err(err)),
+                },
+                None => None,
+            };
+            let execution_result = replay_result.unwrap_or_else(|| {
                 executor.invalidate_expiring_nonce_cache();
                 executor
                     .execute_transaction_without_commit(tx.transaction.executable())
@@ -682,7 +703,7 @@ where
                         result_closure(&result);
                         executor.commit_transaction(result).map(|_| ())
                     })
-            };
+            });
 
             if let Err(err) = execution_result {
                 match err {
@@ -718,29 +739,6 @@ where
                             self.metrics.inc_pool_tx_skipped("invalid_tx");
                         }
                         continue;
-                    }
-                    BlockExecutionError::Internal(err) => {
-                        if let Some(err) =
-                            StorageActionReplayError::from_internal_block_execution_error(&err)
-                        {
-                            invalid_pool_transaction_execution_attempts += 1;
-                            best_txs.mark_invalid(
-                                &pool_tx,
-                                InvalidPoolTransactionError::Consensus(
-                                    InvalidTransactionError::TxTypeNotSupported,
-                                ),
-                            );
-                            self.metrics.inc_pool_tx_skipped("invalid_replay");
-                            trace!(
-                                target: "payload_builder",
-                                tx_hash = ?tx.hash(),
-                                ?err,
-                                "Skipping invalid replay transaction"
-                            );
-                            continue;
-                        } else {
-                            return Err(PayloadBuilderError::evm(err));
-                        }
                     }
                     _ => return Err(PayloadBuilderError::evm(err)),
                 }

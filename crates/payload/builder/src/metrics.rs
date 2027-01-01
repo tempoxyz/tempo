@@ -1,7 +1,10 @@
 use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageKey, StorageValue};
 use metrics::Gauge;
 use reth_errors::ProviderResult;
-use reth_metrics::{Metrics, metrics::Histogram};
+use reth_metrics::{
+    Metrics,
+    metrics::{Counter, Histogram},
+};
 use reth_primitives_traits::{Account, Bytecode};
 use reth_storage_api::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, StateProofProvider,
@@ -45,6 +48,8 @@ pub(crate) struct TempoPayloadBuilderMetrics {
     pub(crate) parallel_transactions_executed: Histogram,
     /// Number of pool transactions committed through parallel storage-action replay in the last payload.
     pub(crate) parallel_transactions_executed_last: Gauge,
+    /// Number of pool transactions executed sequentially because their parallel replay failed.
+    pub(crate) replay_fallbacks: Counter,
     /// Number of pool transaction execution attempts rejected as invalid.
     pub(crate) invalid_pool_transaction_execution_attempts: Histogram,
     /// Ratio of yielded pool transactions that were included in the payload.
