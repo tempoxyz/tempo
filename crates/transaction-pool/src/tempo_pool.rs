@@ -100,6 +100,8 @@ pub struct TempoTransactionPool<Client, EvmConfig = TempoEvmConfig> {
     ///
     /// Never locked together with `aa_2d_pool`.
     delayed_pool: Arc<RwLock<DelayedPool>>,
+    /// Skip repeat announcements when every peer already heard from the RPC node.
+    direct_gossip: bool,
     /// Single-slot mailbox. Superseded parents never queue behind one another.
     speculation: watch::Sender<Option<SpeculationParent>>,
 }
@@ -125,10 +127,18 @@ where
             aa_2d_pool: Arc::new(RwLock::new(aa_2d_pool)),
             admission_metrics: AdmissionMetrics::default(),
             delayed_pool: Default::default(),
+            direct_gossip: false,
             speculation: watch::Sender::new(None),
         }
         // Sets the delayed sub-pool's base fee as well.
         .with_delayed_pool_config(DelayedPoolConfig::default())
+    }
+
+    /// On a fully connected benchmark network, only the node that accepted a
+    /// transaction locally needs to announce it. All peers still validate it.
+    pub fn with_direct_gossip(mut self, direct: bool) -> Self {
+        self.direct_gossip = direct;
+        self
     }
 
     /// Sets the limits of the delayed sub-pool, replacing it with an empty one.
@@ -693,7 +703,7 @@ where
         let tx = Arc::new(ValidPoolTransaction {
             transaction,
             transaction_id,
-            propagate,
+            propagate: propagate && !(self.direct_gossip && origin.is_external()),
             timestamp: Instant::now(),
             origin,
             authority_ids: None,
@@ -755,7 +765,7 @@ where
                 let tx = ValidPoolTransaction {
                     transaction,
                     transaction_id,
-                    propagate,
+                    propagate: propagate && !(self.direct_gossip && origin.is_external()),
                     timestamp: Instant::now(),
                     origin,
                     authority_ids: None,
@@ -827,6 +837,7 @@ impl<Client, EvmConfig> Clone for TempoTransactionPool<Client, EvmConfig> {
             aa_2d_pool: Arc::clone(&self.aa_2d_pool),
             admission_metrics: self.admission_metrics.clone(),
             delayed_pool: Arc::clone(&self.delayed_pool),
+            direct_gossip: self.direct_gossip,
             speculation: self.speculation.clone(),
         }
     }
@@ -4109,6 +4120,45 @@ mod tests {
             .nonce_key(U256::MAX)
             .valid_after(tip + 20)
             .valid_before(tip + 28)
+    }
+
+    #[tokio::test]
+    async fn direct_gossip_keeps_peer_transactions_without_reannouncing_them() {
+        for direct in [false, true] {
+            for origin in [
+                TransactionOrigin::Local,
+                TransactionOrigin::External,
+                TransactionOrigin::Private,
+            ] {
+                for delayed in [false, true] {
+                    let sender = Address::random();
+                    let tip = now_secs();
+                    let (_provider, pool) = create_validating_pool(sender, tip, Default::default());
+                    let pool = pool.with_direct_gossip(direct);
+                    let mut relay = pool.pending_transactions_listener();
+                    let mut all =
+                        pool.pending_transactions_listener_for(TransactionListenerKind::All);
+                    let tx = if delayed {
+                        delayed_tx(sender, tip).build()
+                    } else {
+                        TxBuilder::aa(sender)
+                            .nonce_key(U256::MAX)
+                            .valid_before(tip + 20)
+                            .build()
+                    };
+                    let hash = *tx.hash();
+                    pool.clone().add_transaction(origin, tx).await.unwrap();
+                    assert!(pool.contains(&hash));
+                    assert_eq!(all.try_recv(), Ok(hash));
+                    let announce = origin.is_local() || (!direct && origin.is_external());
+                    assert_eq!(
+                        relay.try_recv().ok(),
+                        announce.then_some(hash),
+                        "{origin:?}, direct={direct}, delayed={delayed}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -144,6 +144,12 @@ pub struct TempoNodeArgs {
     #[arg(long = "builder.bal", conflicts_with = "builder_parallel")]
     pub builder_bal: bool,
 
+    /// In a fully connected benchmark, let the RPC node send each transaction to every
+    /// peer. Peers still validate and insert it, but do not announce it a second time.
+    /// Requires --tx-propagation-mode all.
+    #[arg(long = "txpool.bench-direct-gossip", requires = "builder_quitter")]
+    pub bench_direct_gossip: bool,
+
     /// Prepare T16 benchmark proposals in the background, falling back to the pool on a miss.
     /// Implies --builder.bal. Requires a network whose validators understand BAL proposals.
     #[arg(long = "builder.quitter", conflicts_with = "builder_parallel")]
@@ -194,6 +200,7 @@ impl Default for TempoNodeArgs {
             builder_parallel: false,
             builder_bal: false,
             builder_quitter: false,
+            bench_direct_gossip: false,
             builder_quitter_immediate: false,
             builder_quitter_handoff: false,
             bench_lagged_blockhash: false,
@@ -212,6 +219,7 @@ impl TempoNodeArgs {
             max_txs_per_lane: self.max_txs_per_lane,
             delayed_max_count: self.delayed_max_count,
             address_filter: self.txpool_filter.clone().unwrap_or_default(),
+            bench_direct_gossip: self.bench_direct_gossip,
             ..Default::default()
         }
     }
@@ -821,6 +829,8 @@ pub struct TempoPoolBuilder {
     pub max_txs_per_lane: usize,
     /// Maximum number of transactions in the delayed sub-pool.
     pub delayed_max_count: NonZeroUsize,
+    /// Disable relaying peer transactions on a fully connected benchmark network.
+    pub bench_direct_gossip: bool,
     /// Whether to skip the FeeAMM liquidity check during pool admission.
     pub disable_fee_amm_check: bool,
     /// Addresses checked during pool admission; see [`AddressFilter`] for what it checks.
@@ -888,6 +898,7 @@ impl TempoPoolBuilder {
             max_tempo_authorizations,
             max_txs_per_lane: _,
             delayed_max_count: _,
+            bench_direct_gossip: _,
             disable_fee_amm_check,
             address_filter,
             additional_stateless_validation,
@@ -1025,6 +1036,7 @@ impl core::fmt::Debug for TempoPoolBuilder {
             .field("max_tempo_authorizations", &self.max_tempo_authorizations)
             .field("max_txs_per_lane", &self.max_txs_per_lane)
             .field("delayed_max_count", &self.delayed_max_count)
+            .field("bench_direct_gossip", &self.bench_direct_gossip)
             .field("disable_fee_amm_check", &self.disable_fee_amm_check)
             .field("address_filter", &self.address_filter)
             .field(
@@ -1046,6 +1058,7 @@ impl Default for TempoPoolBuilder {
             max_tempo_authorizations: DEFAULT_MAX_TEMPO_AUTHORIZATIONS,
             max_txs_per_lane: DEFAULT_MAX_TXS_PER_LANE,
             delayed_max_count: DEFAULT_DELAYED_MAX_COUNT,
+            bench_direct_gossip: false,
             disable_fee_amm_check: false,
             address_filter: AddressFilter::default(),
             additional_stateless_validation: None,
@@ -1065,6 +1078,16 @@ where
         ctx: &BuilderContext<Node>,
         evm_config: TempoEvmConfig,
     ) -> eyre::Result<Self::Pool> {
+        let direct = self.bench_direct_gossip;
+        if direct {
+            use reth_ethereum::network::transactions::TransactionPropagationMode;
+
+            eyre::ensure!(
+                BENCHMARK_CHAIN_IDS.contains(&ctx.chain_spec().chain().id())
+                    && ctx.config().network.propagation_mode == TransactionPropagationMode::All,
+                "direct gossip requires a benchmark chain and --tx-propagation-mode all",
+            );
+        }
         let pool_config = ctx.pool_config();
 
         let validator =
@@ -1077,13 +1100,15 @@ where
                 .with_minimum_priority_fee(ctx.config().txpool.minimum_priority_fee)
                 .with_additional_tasks(ctx.config().txpool.additional_validation_tasks);
         let lazy_kzg_settings = ctx.config().debug.lazy_kzg_settings;
-        let transaction_pool = self.build_with_validator(
-            ctx.provider().clone(),
-            validator,
-            ctx.task_executor().clone(),
-            pool_config.clone(),
-            lazy_kzg_settings,
-        )?;
+        let transaction_pool = self
+            .build_with_validator(
+                ctx.provider().clone(),
+                validator,
+                ctx.task_executor().clone(),
+                pool_config.clone(),
+                lazy_kzg_settings,
+            )?
+            .with_direct_gossip(direct);
 
         spawn_maintenance_tasks(ctx, transaction_pool.clone(), &pool_config)?;
 
@@ -1297,6 +1322,12 @@ mod tests {
         );
         let paced = Args::try_parse_from(["tempo", "--builder.quitter"]).unwrap();
         assert!(!paced.node.bench_lagged_blockhash);
+        assert!(!paced.node.pool_builder().bench_direct_gossip);
+        assert!(Args::try_parse_from(["tempo", "--txpool.bench-direct-gossip"]).is_err());
+        let direct =
+            Args::try_parse_from(["tempo", "--builder.quitter", "--txpool.bench-direct-gossip"])
+                .unwrap();
+        assert!(direct.node.pool_builder().bench_direct_gossip);
         assert!(!paced.node.payload_builder_builder().quitter_handoff);
         let missing = Args::try_parse_from(["tempo", "--builder.quitter-handoff"])
             .err()
