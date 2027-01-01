@@ -17,13 +17,14 @@ use alloy::{
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_provider::{Provider as _, ProviderBuilder};
+use alloy_provider::{PendingTransactionBuilder, Provider as _, ProviderBuilder};
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
 use futures::{SinkExt, StreamExt};
 use p256::{ecdsa::SigningKey as P256SigningKey, elliptic_curve::rand_core::OsRng};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
+use tempo_alloy::TempoNetwork;
 use tempo_chainspec::spec::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE};
 use tempo_contracts::{
     precompiles::{
@@ -489,6 +490,85 @@ async fn test_send_raw_transaction_redacts_fee_payer_insufficient_funds() -> eyr
             response["error"].get("data").is_none(),
             "{method} should not return error data: {response}",
         );
+    }
+
+    Ok(())
+}
+
+/// A fee payer reads the transactions it sponsors by hash, receipt and block, with only its own
+/// logs in the receipt. Other callers don't see them.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fee_payer_reads_sponsored_transactions() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let sender = PrivateKeySigner::random();
+    let fee_payer = PrivateKeySigner::random();
+    let outsider = PrivateKeySigner::random();
+    ctx.inject_deposit(
+        PATH_USD_ADDRESS,
+        fee_payer.address(),
+        fee_payer.address(),
+        1_000_000,
+    )
+    .await?;
+
+    let raw = signed_sponsored_raw_transaction(&sender, &fee_payer, ctx.config.chain_id)?;
+    let response = ctx
+        .call_as_user("eth_sendRawTransaction", json!([raw]), &sender)
+        .await?;
+    let hash: B256 = serde_json::from_value(response["result"].clone())?;
+    ctx.fixture.inject_empty_block(ctx.zone.deposit_queue());
+    let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+        .connect_http(ctx.zone.http_url().clone());
+    let block_hash = PendingTransactionBuilder::new(provider.root().clone(), hash)
+        .with_timeout(Some(DEFAULT_TIMEOUT))
+        .get_receipt()
+        .await?
+        .block_hash
+        .expect("receipt should name its block");
+
+    for (caller, readable, log_count) in [
+        (&sender, true, 0),
+        (&fee_payer, true, 1),
+        (&outsider, false, 0),
+    ] {
+        let address = caller.address();
+        let tx = ctx
+            .call_as_user("eth_getTransactionByHash", json!([hash]), caller)
+            .await?;
+        assert_eq!(tx["result"].is_object(), readable, "{address}: {tx}");
+
+        let receipt = ctx
+            .call_as_user("eth_getTransactionReceipt", json!([hash]), caller)
+            .await?;
+        assert_eq!(
+            receipt["result"].is_object(),
+            readable,
+            "{address}: {receipt}"
+        );
+        if readable {
+            assert_eq!(receipt["result"]["status"], "0x1");
+            let logs = receipt["result"]["logs"].as_array().expect("logs");
+            assert_eq!(logs.len(), log_count, "{address}: {receipt}");
+            for log in logs {
+                assert_eq!(log["topics"][1], address_topic(address));
+            }
+        }
+
+        for full in [true, false] {
+            let block = ctx
+                .call_as_user("eth_getBlockByHash", json!([block_hash, full]), caller)
+                .await?;
+            let view: zone_rpc::block_view::RpcBlock =
+                serde_json::from_value(block["result"].clone())?;
+            let expected = if readable { vec![hash] } else { vec![] };
+            assert_eq!(
+                view.transactions.hashes().collect::<Vec<_>>(),
+                expected,
+                "{address} full={full}"
+            );
+        }
     }
 
     Ok(())
@@ -1491,7 +1571,7 @@ async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
                 serde_json::from_value(resp["result"].clone())?;
             zone_rpc::block_view::test_utils::verify(
                 &source,
-                |sender| sender == owner,
+                |_, sender| sender == owner,
                 full,
                 &view,
             )?;

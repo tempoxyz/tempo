@@ -7,6 +7,7 @@ use alloy_rpc_types_eth::BlockTransactions;
 use serde::Serialize;
 use serde_json::Value;
 use tempo_alloy::rpc::TempoHeaderResponse;
+use tempo_primitives::TempoTxEnvelope;
 
 /// Serialized header fields a filtered block keeps as-is. The chain, the sequencer or the clock
 /// fix them, not the transactions in the block. Every other field, including any field added
@@ -51,9 +52,8 @@ pub enum Error {
     /// A public header field differs from the source block.
     #[error("header field `{0}` differs from the source block")]
     HeaderFieldChanged(String),
-    /// The transactions are not exactly the readable senders' transactions in block order, in
-    /// the requested form.
-    #[error("transactions are not exactly the readable senders' transactions")]
+    /// The transactions are not exactly the readable ones in block order, in the requested form.
+    #[error("transactions are not exactly the readable transactions")]
     TransactionSet,
     /// A transaction carries its position in the block.
     #[error("transaction {0} carries its block position")]
@@ -66,16 +66,16 @@ pub enum Error {
     BlockBody,
 }
 
-/// Checks `view` is exactly what a reader for whom `readable` accepts a sender sees of `source`,
+/// Checks `view` is exactly what a reader of the transactions `readable` accepts sees of `source`,
 /// which must hold full transactions, requested with `full`: every header field outside
-/// [`PUBLIC_HEADER_FIELDS`] is cleared, the view holds all of those senders' transactions and
+/// [`PUBLIC_HEADER_FIELDS`] is cleared, the view holds all of those transactions and
 /// nothing else, and no transaction carries its position in the block.
 ///
 /// It restates the rules apart from [`filter_block`](super::filter_block), so a change to either
 /// one fails the other's tests.
 pub fn verify(
     source: &RpcBlock,
-    readable: impl Fn(Address) -> bool,
+    readable: impl Fn(&TempoTxEnvelope, Address) -> bool,
     full: bool,
     view: &RpcBlock,
 ) -> Result<(), Error> {
@@ -86,7 +86,7 @@ pub fn verify(
 
     let mut expected = transactions
         .iter()
-        .filter(|transaction| readable(transaction.from()));
+        .filter(|transaction| readable(transaction.inner.inner(), transaction.from()));
     match &view.transactions {
         // An empty list carries no form: JSON `[]` decodes as `Full` either way.
         BlockTransactions::Full(viewed) if viewed.is_empty() => {}

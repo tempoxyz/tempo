@@ -41,6 +41,8 @@ pub struct AASigned {
     signature_hash: OnceLock<B256>,
     /// Cached sender-scoped replay hash for the first recovered sender.
     expiring_nonce_hash: OnceLock<(Address, B256)>,
+    /// Cached fee payer, with the sender it was recovered for.
+    fee_payer: OnceLock<(Address, Address)>,
 }
 
 impl AASigned {
@@ -56,6 +58,7 @@ impl AASigned {
             hash: value,
             signature_hash: OnceLock::new(),
             expiring_nonce_hash: OnceLock::new(),
+            fee_payer: OnceLock::new(),
         }
     }
 
@@ -68,6 +71,7 @@ impl AASigned {
             hash: OnceLock::new(),
             signature_hash: OnceLock::new(),
             expiring_nonce_hash: OnceLock::new(),
+            fee_payer: OnceLock::new(),
         }
     }
 
@@ -332,6 +336,23 @@ impl AASigned {
         let signature = TempoSignature::from_bytes(sig_bytes).map_err(alloy_rlp::Error::Custom)?;
 
         Ok(tx.into_signed(signature))
+    }
+
+    /// Recovers the fee payer like [`TempoTransaction::recover_fee_payer`] and caches it, so later
+    /// calls and clones reuse it. A failed recovery caches nothing.
+    pub fn fee_payer(
+        &self,
+        sender: Address,
+    ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
+        if let Some((cached_sender, fee_payer)) = self.fee_payer.get()
+            && *cached_sender == sender
+        {
+            return Ok(*fee_payer);
+        }
+        let fee_payer = self.tx.recover_fee_payer(sender)?;
+        #[allow(clippy::useless_conversion)]
+        let _ = self.fee_payer.set((sender, fee_payer).into());
+        Ok(fee_payer)
     }
 
     /// Recovers a secp256k1 keychain signature's access key ID and caches it on the signature, so
@@ -684,6 +705,7 @@ pub(crate) mod tests {
     };
     use alloy_consensus::transaction::SignerRecoverable;
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
+    use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use core::num::NonZeroU64;
     use proptest::prelude::*;
@@ -1020,6 +1042,36 @@ pub(crate) mod tests {
             signed.expiring_nonce_hash(sender),
             discriminated.expiring_nonce_hash(sender)
         );
+    }
+
+    #[test]
+    fn fee_payer_is_cached_per_sender() {
+        let fee_payer = PrivateKeySigner::random();
+        let sender = Address::repeat_byte(1);
+        let mut tx = make_tx();
+        assert_eq!(
+            tx.clone()
+                .into_signed(Signature::test_signature().into())
+                .fee_payer(sender)
+                .unwrap(),
+            sender
+        );
+
+        let signature = fee_payer
+            .sign_hash_sync(&tx.fee_payer_signature_hash(sender))
+            .unwrap();
+        tx.fee_payer_signature = Some(signature);
+        let signed = tx.into_signed(Signature::test_signature().into());
+        for _ in 0..2 {
+            assert_eq!(signed.fee_payer(sender).unwrap(), fee_payer.address());
+        }
+        // The signature commits to the sender, so another sender doesn't get the cached answer.
+        let other = Address::repeat_byte(2);
+        assert_eq!(
+            signed.fee_payer(other).ok(),
+            signed.tx().recover_fee_payer(other).ok()
+        );
+        assert_ne!(signed.fee_payer(other).ok(), Some(fee_payer.address()));
     }
 
     #[test]

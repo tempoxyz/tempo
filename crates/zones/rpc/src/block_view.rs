@@ -1,8 +1,8 @@
 //! Reader-filtered blocks for the redacted RPC's `eth_getBlockByNumber` and `eth_getBlockByHash`.
 //!
 //! A caller sees a block with every activity-derived header field cleared and only the
-//! transactions whose senders it may read, so the response reveals neither what else the block
-//! holds nor how much of it there is.
+//! transactions it may read, so the response reveals neither what else the block holds nor how much
+//! of it there is.
 
 use alloy_consensus::{
     BlockHeader as _, Sealable,
@@ -23,9 +23,10 @@ pub type RpcTransaction = Transaction<TempoTxEnvelope>;
 pub type RpcBlock = Block<RpcTransaction, TempoHeaderResponse>;
 
 /// Builds what a reader sees of the block with `header` and `body`, sent by `senders`: the header
-/// redacted by [`redact_header`], withdrawals emptied, and only the transactions whose sender
-/// `readable` accepts, in block order. They are objects built by `convert` when `full` is set, with
-/// `transactionIndex` `0` as `eth_getTransactionByHash` returns them, and hashes otherwise.
+/// redacted by [`redact_header`], withdrawals emptied, and only the transactions `readable`
+/// accepts, given each with its sender, in block order. They are objects built by `convert` when
+/// `full` is set, with `transactionIndex` `0` as `eth_getTransactionByHash` returns them, and hashes
+/// otherwise.
 /// `senders` holds one sender per transaction of `body`, in order.
 ///
 /// Only readable transactions are passed to `convert`, and none are for hashes.
@@ -33,7 +34,7 @@ pub fn filter_block<E>(
     mut header: TempoHeaderResponse,
     body: &BlockBody,
     senders: &[Address],
-    readable: impl Fn(Address) -> bool,
+    readable: impl Fn(&TempoTxEnvelope, Address) -> bool,
     full: bool,
     convert: impl Fn(Recovered<&TempoTxEnvelope>, TransactionInfo) -> Result<RpcTransaction, E>,
 ) -> Result<RpcBlock, E> {
@@ -41,7 +42,7 @@ pub fn filter_block<E>(
         .transactions
         .iter()
         .zip(senders)
-        .filter(|(_, sender)| readable(**sender));
+        .filter(|(transaction, sender)| readable(transaction, **sender));
     let transactions = if full {
         let info = TransactionInfo {
             hash: None,
@@ -211,7 +212,11 @@ mod tests {
     }
 
     /// [`filter_block`] on the consensus block behind `source`.
-    fn view(source: &RpcBlock, readable: impl Fn(Address) -> bool, full: bool) -> RpcBlock {
+    fn view(
+        source: &RpcBlock,
+        readable: impl Fn(&TempoTxEnvelope, Address) -> bool,
+        full: bool,
+    ) -> RpcBlock {
         let (transactions, senders) = source
             .transactions
             .txns()
@@ -265,8 +270,8 @@ mod tests {
         [VIEWER, DELEGATOR].into_iter().chain(OTHERS).collect()
     }
 
-    fn readable_by(accounts: &[Address]) -> impl Fn(Address) -> bool + '_ {
-        |sender| accounts.contains(&sender)
+    fn readable_by(accounts: &[Address]) -> impl Fn(&TempoTxEnvelope, Address) -> bool + '_ {
+        |_, sender| accounts.contains(&sender)
     }
 
     /// `base` with `noise` spliced in at `positions`, keeping each list's order.
