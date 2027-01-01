@@ -315,10 +315,7 @@ impl TempoPooledTransaction {
             address: self.sender(),
             nonce_key: self.nonce_key().unwrap_or_default(),
         };
-        AA2dTransactionId {
-            seq_id,
-            nonce: self.nonce(),
-        }
+        AA2dTransactionId::new(seq_id, self.nonce())
     }
 
     /// Computes the [`TempoTxEnv`] for this transaction.
@@ -526,12 +523,6 @@ impl TempoPooledTransaction {
 
         let aa_tx = self.inner().as_aa()?;
         Some(aa_tx.expiring_nonce_hash(self.sender()))
-    }
-
-    /// Returns the precomputed hash for transactions already classified as expiring nonce.
-    pub(crate) fn precomputed_expiring_nonce_hash(&self) -> B256 {
-        self.expiring_nonce_hash
-            .expect("expiring nonce hash must be precomputed")
     }
 
     /// Returns the cached `expiring_nonce_seen` storage slot for this transaction.

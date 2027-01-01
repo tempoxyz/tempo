@@ -29,9 +29,6 @@ pub struct AA2dPoolMetrics {
 
     /// Number of transactions promoted from queued to pending
     pub promoted_transactions: Counter,
-
-    /// Number of transactions demoted from pending to queued
-    pub demoted_transactions: Counter,
 }
 
 impl AA2dPoolMetrics {
@@ -65,12 +62,6 @@ impl AA2dPoolMetrics {
     #[inline]
     pub fn inc_promoted(&self, count: usize) {
         self.promoted_transactions.increment(count as u64);
-    }
-
-    /// Increment the demoted transactions counter
-    #[inline]
-    pub fn inc_demoted(&self, count: usize) {
-        self.demoted_transactions.increment(count as u64);
     }
 }
 

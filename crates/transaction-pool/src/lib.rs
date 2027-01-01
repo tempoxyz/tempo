@@ -31,7 +31,7 @@ pub use best::{StateAwareBestTransactions, StateAwarePoolTransaction};
 pub use maintain::TempoPoolUpdates;
 
 pub use metrics::{AA2dPoolMetrics, TempoPoolMaintenanceMetrics};
-pub use tt_2d_pool::{AA2dPool, AA2dPoolConfig, AASequenceId, DEFAULT_MAX_TXS_PER_AUTHORITY};
+pub use tt_2d_pool::{AA2dPool, AASequenceId, DEFAULT_MAX_TXS_PER_AUTHORITY};
 
 #[cfg(test)]
 pub(crate) mod test_utils;
