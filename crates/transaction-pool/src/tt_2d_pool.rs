@@ -834,6 +834,7 @@ impl AA2dPool {
             by_id: self.by_id.clone(),
             expiring_nonce_order,
             invalid: Default::default(),
+            yielded: Default::default(),
             new_transaction_receiver: Some(self.new_transaction_notifier.subscribe()),
             last_priority: None,
             base_fee,
@@ -2421,6 +2422,10 @@ pub(crate) struct BestAA2dTransactions {
 
     /// There might be the case where a yielded transactions is invalid, this will track it.
     invalid: HashSet<AASequenceId>,
+    /// Hashes of yielded transactions. A transaction evicted on insert is still sent to live
+    /// iterators, so resubmitting it delivers it again. Keyed by transaction hash, not expiring
+    /// nonce hash, so a sponsor variant is still yielded if an earlier one fails.
+    yielded: HashSet<TxHash>,
     /// Live feed of new pending transactions arriving after this iterator was created.
     new_transaction_receiver: Option<broadcast::Receiver<AA2dStoredTransaction>>,
     /// Priority of the most recently yielded transaction, used to maintain ordering invariant.
@@ -2595,6 +2600,10 @@ impl Iterator for BestAA2dTransactions {
                     best
                 }
             };
+            // Checked after the unlock above so a skipped copy still advances its lane.
+            if !self.yielded.insert(*best.transaction.hash()) {
+                continue;
+            }
             if self.new_transaction_receiver.is_some() {
                 self.last_priority = Some(best.priority);
             }
@@ -8721,6 +8730,117 @@ mod tests {
         let first = best.next();
         assert!(first.is_some(), "should yield the expiring nonce tx");
         assert_eq!(*first.unwrap().hash(), tx_hash);
+        assert!(best.next().is_none());
+    }
+
+    #[test]
+    fn best_transactions_live_resubmitted_expiring_nonce_yields_once() {
+        let mut pool = AA2dPool::new(AA2dPoolConfig {
+            pending_limit: SubPoolLimit {
+                max_txs: 1,
+                max_size: usize::MAX,
+            },
+            ..Default::default()
+        });
+        let filler = TxBuilder::aa(Address::random())
+            .nonce_key(U256::ONE)
+            .max_priority_fee(2_000_000_000)
+            .build();
+        let filler_hash = *filler.hash();
+        pool.add_transaction(
+            Arc::new(wrap_valid_tx(filler, TransactionOrigin::Local)),
+            0,
+            TempoHardfork::T1,
+        )
+        .unwrap();
+
+        let best = pool.best_transactions();
+
+        // A sponsor variant shares the expiring nonce hash but is a different transaction.
+        let unsponsored = TxBuilder::aa(Address::random())
+            .nonce_key(U256::MAX)
+            .build();
+        let tx = sponsor(unsponsored.clone(), &PrivateKeySigner::random());
+        let variant = sponsor(unsponsored, &PrivateKeySigner::random());
+        assert_eq!(
+            tx.precomputed_expiring_nonce_hash(),
+            variant.precomputed_expiring_nonce_hash()
+        );
+        let (tx_hash, variant_hash) = (*tx.hash(), *variant.hash());
+
+        // The full pool evicts each submission on insert, so the same tx can be added again.
+        for submitted in [&tx, &tx, &tx, &variant] {
+            let added = pool
+                .add_transaction(
+                    Arc::new(wrap_valid_tx(submitted.clone(), TransactionOrigin::Local)),
+                    0,
+                    TempoHardfork::T1,
+                )
+                .unwrap();
+            let AddedTransaction::Pending(added) = added else {
+                panic!("expected pending transaction")
+            };
+            let discarded = added
+                .discarded
+                .iter()
+                .map(|tx| *tx.hash())
+                .collect::<Vec<_>>();
+            assert_eq!(discarded, [*submitted.hash()]);
+        }
+
+        let yielded = best.map(|tx| *tx.hash()).collect::<Vec<_>>();
+        assert_eq!(yielded, [filler_hash, tx_hash, variant_hash]);
+    }
+
+    #[test]
+    fn best_transactions_live_resubmitted_regular_tx_yields_once() {
+        let mut pool = AA2dPool::new(AA2dPoolConfig {
+            pending_limit: SubPoolLimit {
+                max_txs: 1,
+                max_size: usize::MAX,
+            },
+            ..Default::default()
+        });
+        let filler = TxBuilder::aa(Address::random())
+            .nonce_key(U256::ONE)
+            .max_priority_fee(2_000_000_000)
+            .build();
+        pool.add_transaction(
+            Arc::new(wrap_valid_tx(filler, TransactionOrigin::Local)),
+            0,
+            TempoHardfork::T1,
+        )
+        .unwrap();
+
+        let mut best = pool.best_transactions();
+        let tx = TxBuilder::aa(Address::random())
+            .nonce_key(U256::from(2))
+            .build();
+        let tx_hash = *tx.hash();
+        let submit = |pool: &mut AA2dPool| {
+            let added = pool
+                .add_transaction(
+                    Arc::new(wrap_valid_tx(tx.clone(), TransactionOrigin::Local)),
+                    0,
+                    TempoHardfork::T1,
+                )
+                .unwrap();
+            let AddedTransaction::Pending(added) = added else {
+                panic!("expected pending transaction")
+            };
+            let discarded = added
+                .discarded
+                .iter()
+                .map(|tx| *tx.hash())
+                .collect::<Vec<_>>();
+            assert_eq!(discarded, [tx_hash]);
+        };
+
+        // Evicted on insert, yielded, then resubmitted after the iterator dropped its entry.
+        submit(&mut pool);
+        assert!(best.next().is_some());
+        assert_eq!(best.next().map(|tx| *tx.hash()), Some(tx_hash));
+        submit(&mut pool);
         assert!(best.next().is_none());
     }
 }
