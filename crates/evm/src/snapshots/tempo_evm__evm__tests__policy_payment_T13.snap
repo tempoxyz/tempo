@@ -40,7 +40,7 @@ policy_payment:
   - "Sdec(FEE_TOKEN, balances[FeeManager], 1000, 443)"
   - "Sinc(FEE_TOKEN, balances[sender], 999000, 443)"
   - "Sload(TIP_FEE_MANAGER, validatorTokens[beneficiary], 0)"
-  - "FeeAmmSwap(TIP_FEE_MANAGER, pools[FEE_TOKEN][PATH_USD], 170141183460469231731687303715884105728000000, 557)"
+  - "FeeAmmSwap(TIP_FEE_MANAGER, pools[FEE_TOKEN][PATH_USD], 170141183460469231731687303715884105728000000, 557, 169952326746828110884465130808759474370642477)"
   - "Sload(TIP_FEE_MANAGER, collectedFees[beneficiary][PATH_USD], 0)"
   - "Sstore(TIP_FEE_MANAGER, collectedFees[beneficiary][PATH_USD], 0, 555)"
   - "FeeHook::End"

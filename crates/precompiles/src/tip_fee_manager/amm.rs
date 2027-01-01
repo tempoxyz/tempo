@@ -679,12 +679,14 @@ impl TipFeeManager {
             let mut pool = self.pools[pool_id].read()?;
             let pool_slot = pool.encode_to_slot()?;
             pool.apply_swap(amount_in, amount_out)?;
+            let new_pool_slot = pool.encode_to_slot()?;
             self.pools[pool_id].write(pool)?;
 
             actions.record_always(StorageAction::FeeAmmSwap(
                 pool_id.mapping_slot(self.pools.slot()),
                 pool_slot,
                 amount_in,
+                new_pool_slot,
             ));
 
             Ok(amount_out)

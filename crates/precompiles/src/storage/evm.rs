@@ -749,17 +749,20 @@ where
     #[inline]
     fn checkpoint(&mut self) -> StateCheckpoint {
         self.open_checkpoints += 1;
+        self.actions.checkpoint();
         self.evm.state_mut().checkpoint()
     }
 
     #[inline]
     fn checkpoint_commit(&mut self, _checkpoint: StateCheckpoint) {
         self.close_checkpoint();
+        self.actions.checkpoint_commit();
     }
 
     #[inline]
     fn checkpoint_revert(&mut self, checkpoint: StateCheckpoint) {
         self.close_checkpoint();
+        self.actions.checkpoint_revert();
         self.evm
             .state_mut()
             .rollback(checkpoint, self.version.features);

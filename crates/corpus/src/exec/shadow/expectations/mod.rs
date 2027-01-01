@@ -268,12 +268,15 @@ static FEE_STATE: Expectation = Expectation {
         let route = |fee: &PostTxFee<'_>| {
             let mut amount = fee.charged;
             let mut keys = Vec::new();
-            for action in fee.actions {
-                if let StorageAction::FeeAmmSwap(key, _, amount_in) = action {
-                    if *amount_in != amount || keys.len() == 2 {
+            for (action, rolled_back) in StorageAction::with_rollbacks(fee.actions) {
+                // Like `fee_wrote`, only committed swaps count.
+                if let StorageAction::FeeAmmSwap(key, _, amount_in, _) = action
+                    && !rolled_back
+                {
+                    if amount_in != amount || keys.len() == 2 {
                         return None;
                     }
-                    keys.push(*key);
+                    keys.push(key);
                     amount = compute_amount_out(amount).ok()?;
                 }
             }
