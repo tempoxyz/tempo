@@ -15,6 +15,7 @@ pub mod finalization_verifier;
 pub mod finalized_header_stream;
 pub mod follow;
 pub mod gossip;
+pub mod gossip_v2;
 pub mod metrics;
 mod network;
 pub(crate) mod network_identity;
@@ -41,7 +42,7 @@ pub use crate::config::{
     RESOLVER_CHANNEL_IDENT, RESOLVER_LIMIT, VOTES_CHANNEL_IDENT, VOTES_LIMIT,
 };
 
-pub use args::{Args, PositiveDuration};
+pub use args::{Args, GossipVersion, PositiveDuration};
 
 // Shared by both the consensus and follow engines such that
 // snapshots for overlapping archives can be reused.
@@ -58,6 +59,10 @@ pub const MINIMAL_PEER_SYNC_FINALIZED_BLOCKS: u64 = 3 * MAINNET_TESTNET_EPOCH_LE
 /// The estimator must be shared with the payload builder. Timing fields in
 /// `config` seed that estimator at the launch boundary; this function does not
 /// apply them again, so an explicit estimator override takes precedence.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "`tempo/1` and `tempo/2` each hand over a transport until `tempo/1` is removed"
+)]
 pub async fn run_consensus_stack(
     context: commonware_runtime::tokio::Context,
     config: Args,
@@ -65,6 +70,7 @@ pub async fn run_consensus_stack(
     executed_state: tempo_node::ExecutedState,
     feed_state: feed::FeedStateHandle,
     gossip_transport: Option<tempo_node::gossip::TransportHandle>,
+    gossip_v2_transport: Option<tempo_node::gossip_v2::TransportHandle>,
     estimator: tempo_payload_types::Estimator,
 ) -> eyre::Result<()> {
     config.validate_simplex_timing()?;
@@ -127,6 +133,10 @@ pub async fn run_consensus_stack(
             transport,
             verify_rate: config.gossip_verify_rate,
         }),
+        gossip_v2: gossip_v2_transport.map(|transport| gossip_v2::Config {
+            transport,
+            verify_rate: config.gossip_verify_rate,
+        }),
         blocker: oracle.clone(),
         peer_manager: oracle.clone(),
 
@@ -178,6 +188,10 @@ pub async fn run_consensus_stack(
 
 /// Run the follower stack. This uses RPC to sync consensus state and drive
 /// the execution layer from the upstream node.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "`tempo/1` and `tempo/2` each hand over a transport until `tempo/1` is removed"
+)]
 pub async fn run_follow_stack(
     context: commonware_runtime::tokio::Context,
     config: Args,
@@ -186,6 +200,7 @@ pub async fn run_follow_stack(
     execution_node: Arc<TempoFullNode>,
     feed_state: feed::FeedStateHandle,
     gossip_transport: Option<tempo_node::gossip::TransportHandle>,
+    gossip_v2_transport: Option<tempo_node::gossip_v2::TransportHandle>,
 ) -> eyre::Result<()> {
     let chain_spec = execution_node.chain_spec();
 
@@ -214,6 +229,10 @@ pub async fn run_follow_stack(
     let follow_engine = follow::Config {
         execution_node,
         gossip: gossip_transport.map(|transport| gossip::Config {
+            transport,
+            verify_rate: config.gossip_verify_rate,
+        }),
+        gossip_v2: gossip_v2_transport.map(|transport| gossip_v2::Config {
             transport,
             verify_rate: config.gossip_verify_rate,
         }),

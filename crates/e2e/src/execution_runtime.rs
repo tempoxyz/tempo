@@ -286,6 +286,8 @@ pub struct ExecutionNodeConfig {
     /// The protocol is registered before the network starts because `RLPx`
     /// negotiates capabilities during the handshake.
     pub gossip: Option<tempo_node::gossip::Config>,
+    /// `tempo/2` transport settings. `None` leaves the subprotocol unannounced.
+    pub gossip_v2: Option<tempo_node::gossip_v2::Config>,
     /// Proposal budget estimator the payload builder paces builds with, or
     /// `None` for a private one seeded from the default multiplier.
     pub estimator: Option<tempo_node::Estimator>,
@@ -304,6 +306,7 @@ impl ExecutionNodeConfig {
             feed_state: None,
             share_sparse_trie_with_payload_builder: false,
             gossip: None,
+            gossip_v2: None,
             estimator: None,
         }
     }
@@ -315,6 +318,20 @@ impl ExecutionNodeConfig {
 /// its driver, which is the only component able to verify them.
 pub fn gossip_config(ingest: bool) -> tempo_node::gossip::Config {
     tempo_node::gossip::Config {
+        ingest,
+        peer_frame_rate: commonware_utils::NZU32!(8),
+        frame_queue: 256,
+        route_queue: 256,
+    }
+}
+
+/// `tempo/2` transport settings for nodes launched by tests.
+///
+/// Validators answer requests and ingest nothing. A follower ingests so
+/// gossiped certificates reach its driver, which is the only component able
+/// to verify them.
+pub fn gossip_v2_config(ingest: bool) -> tempo_node::gossip_v2::Config {
+    tempo_node::gossip_v2::Config {
         ingest,
         peer_frame_rate: commonware_utils::NZU32!(8),
         frame_queue: 256,
@@ -849,6 +866,10 @@ pub struct ExecutionNode {
     /// The consensus layer takes this when it starts. It carries receivers, so
     /// only one consensus instance can own it.
     pub gossip: Option<tempo_node::gossip::TransportHandle>,
+    /// The consensus-facing end of the `tempo/2` transport, if announced.
+    ///
+    /// The consensus layer takes this when it starts, like [`Self::gossip`].
+    pub gossip_v2: Option<tempo_node::gossip_v2::TransportHandle>,
     /// Reads the state of blocks that this node's engine has executed.
     pub executed_state: tempo_node::ExecutedState,
 }
@@ -962,6 +983,7 @@ pub async fn launch_execution_node<P: AsRef<Path>>(
         feed_state,
         share_sparse_trie_with_payload_builder,
         gossip,
+        gossip_v2,
         estimator,
     } = config;
     let node_config = NodeConfig::new(Arc::new(chain_spec))
@@ -1006,6 +1028,13 @@ pub async fn launch_execution_node<P: AsRef<Path>>(
         }
         None => (None, None),
     };
+    let (gossip_v2_protocol, gossip_v2_transport) = match gossip_v2 {
+        Some(gossip_v2) => {
+            let (protocol, transport) = tempo_node::gossip_v2::init(gossip_v2, &runtime);
+            (Some(protocol), Some(transport))
+        }
+        None => (None, None),
+    };
 
     let tempo_node = TempoNode::default().with_validator_key(validator_key);
     let tempo_node = match estimator {
@@ -1014,6 +1043,10 @@ pub async fn launch_execution_node<P: AsRef<Path>>(
     };
     let tempo_node = match gossip_protocol {
         Some(protocol) => tempo_node.with_finalization_cert_gossip(protocol),
+        None => tempo_node,
+    };
+    let tempo_node = match gossip_v2_protocol {
+        Some(protocol) => tempo_node.with_finalization_cert_gossip_v2(protocol),
         None => tempo_node,
     };
     let executed_state = tempo_node.executed_state();
@@ -1049,6 +1082,7 @@ pub async fn launch_execution_node<P: AsRef<Path>>(
         runtime,
         exit_fut: node_handle.node_exit_future,
         gossip: gossip_transport,
+        gossip_v2: gossip_v2_transport,
         executed_state,
     })
 }

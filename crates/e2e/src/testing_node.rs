@@ -323,6 +323,16 @@ where
                 transport,
                 verify_rate: GOSSIP_VERIFY_RATE,
             });
+        let gossip_v2 = self
+            .execution_node
+            .as_mut()
+            .expect("execution node must be running before consensus")
+            .gossip_v2
+            .take()
+            .map(|transport| tempo_consensus::gossip_v2::Config {
+                transport,
+                verify_rate: GOSSIP_VERIFY_RATE,
+            });
         let running = self
             .execution_node
             .as_ref()
@@ -334,6 +344,7 @@ where
             executed_state,
             network_identity: self.network_identity.clone(),
             gossip,
+            gossip_v2,
             blocker: self.oracle.control(self.public_key()),
             peer_manager: self.oracle.socket_manager(),
             partition_prefix: self.partition_prefix.clone(),
