@@ -298,8 +298,8 @@ pub(crate) struct AllowlistCoordinator<B, R = CommonwareReceiver> {
 
 impl<B, R> AllowlistCoordinator<B, R>
 where
-    B: commonware_p2p::Blocker<PublicKey = PublicKey>,
-    R: commonware_p2p::Receiver<PublicKey = PublicKey>,
+    B: commonware_p2p::Blocker<Name = PublicKey>,
+    R: commonware_p2p::Receiver<Name = PublicKey>,
 {
     pub(crate) fn new(
         local: PublicKey,

@@ -1,8 +1,8 @@
 use alloy_consensus::BlockHeader as _;
 use commonware_codec::ReadExt as _;
 use commonware_consensus::{
-    Epochable as _, Heightable as _, marshal,
-    simplex::types::Activity,
+    Epochable as _, Heightable as _,
+    simplex::{marshal, types::CertificateActivity},
     types::{Epoch, Epocher as _, Height, Round},
 };
 use commonware_cryptography::Digested;
@@ -400,7 +400,7 @@ where
         let _ = self.config.marshal.certified(round, consensus_block).await;
         self.config
             .marshal
-            .report(Activity::Finalization(finalization))
+            .report(CertificateActivity::Finalization(finalization))
             .await;
 
         Ok(())
@@ -466,7 +466,7 @@ where
         // does it emit a tip update that moves the execution layer's forkchoice.
         self.config
             .marshal
-            .report(Activity::Finalization(certificate))
+            .report(CertificateActivity::Finalization(certificate))
             .await;
 
         Ok(())

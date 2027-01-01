@@ -1,10 +1,9 @@
 //! Authenticate the startup tip and register its trusted identity before actors start.
 
 use commonware_consensus::{
-    simplex::scheme::bls12381_threshold::vrf::Scheme,
+    simplex::scheme::bls12381_threshold::vrf::CertificateVerifier,
     types::{Epoch, Height},
 };
-use commonware_cryptography::ed25519::PublicKey;
 use commonware_parallel::Sequential;
 use eyre::ensure;
 use rand_core::CryptoRng;
@@ -47,7 +46,7 @@ pub(crate) fn verify_finalized_tip(
         }
     }
 
-    let scheme = Scheme::<PublicKey, _>::certificate_verifier(NAMESPACE, trusted.identity);
+    let scheme = CertificateVerifier::new(NAMESPACE, trusted.identity);
     if let Some((height, certificate)) = tip {
         ensure!(!height.is_zero(), "genesis must not have a certificate");
         ensure!(height >= finalized_floor, "tip is below the floor");

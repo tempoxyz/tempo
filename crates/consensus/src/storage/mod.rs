@@ -9,18 +9,18 @@ use std::time::Instant;
 use alloy_consensus::Sealable as _;
 use commonware_consensus::{
     Epochable as _,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
+    simplex::{scheme::bls12381_threshold::vrf::CertificateVerifier, types::Finalization},
     types::{Epocher as _, FixedEpocher, Height},
 };
 use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig, certificate::Verifier as _, ed25519::PublicKey,
+    bls12381::primitives::variant::MinSig, certificate::UnboundedCodec as _,
 };
 use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::{
     archive::{Archive as _, Identifier, immutable, prunable},
     translator::TwoCap,
 };
-use commonware_utils::{NZU16, NZU64, NZUsize};
+use commonware_utils::{NZU8, NZU16, NZU32, NZU64, NZUsize};
 use eyre::{OptionExt as _, WrapErr as _, ensure, eyre};
 use reth_provider::{BlockIdReader, BlockReader};
 use tracing::{info, instrument, warn};
@@ -41,8 +41,9 @@ const FINALIZATIONS_BY_HEIGHT: &str = "finalizations-by-height";
 const PRUNABLE_FINALIZED_BLOCKS: &str = "finalized-blocks-prunable";
 
 pub(in crate::storage) const IMMUTABLE_ITEMS_PER_SECTION: std::num::NonZeroU64 = NZU64!(262_144);
-pub(in crate::storage) const FREEZER_TABLE_RESIZE_FREQUENCY: u8 = 4;
-pub(in crate::storage) const FREEZER_TABLE_RESIZE_CHUNK_SIZE: u32 = 2u32.pow(16); // 64KB chunks
+pub(in crate::storage) const FREEZER_TABLE_RESIZE_FREQUENCY: std::num::NonZeroU8 = NZU8!(4);
+pub(in crate::storage) const FREEZER_TABLE_RESIZE_CHUNK_SIZE: std::num::NonZeroU32 =
+    NZU32!(2u32.pow(16)); // 64KB chunks
 pub(in crate::storage) const FREEZER_VALUE_TARGET_SIZE: u64 = 1024 * 1024 * 1024; // 1GB
 pub(in crate::storage) const FREEZER_VALUE_COMPRESSION: Option<u8> = Some(3);
 
@@ -60,7 +61,7 @@ pub(crate) async fn init_finalizations_archive<TContext>(
     page_cache: CacheRef,
     epoch_strategy: &FixedEpocher,
 ) -> eyre::Result<
-    immutable::Archive<TContext, Digest, Finalization<Scheme<PublicKey, MinSig>, Digest>>,
+    immutable::Archive<TContext, Digest, Finalization<CertificateVerifier<MinSig>, Digest>>,
 >
 where
     TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
@@ -87,7 +88,7 @@ where
             freezer_value_compression: FREEZER_VALUE_COMPRESSION,
             ordinal_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-ordinal"),
             items_per_section: IMMUTABLE_ITEMS_PER_SECTION,
-            codec_config: Scheme::<PublicKey, MinSig>::certificate_codec_config_unbounded(),
+            codec_config: CertificateVerifier::<MinSig>::certificate_codec_config_unbounded(),
             replay_buffer: REPLAY_BUFFER,
             freezer_key_write_buffer: WRITE_BUFFER,
             freezer_value_write_buffer: WRITE_BUFFER,
@@ -97,7 +98,7 @@ where
     .await?;
 
     if let Some(height) = archive.last_index() {
-        let certificate: Finalization<Scheme<PublicKey, MinSig>, Digest> = archive
+        let certificate: Finalization<CertificateVerifier<MinSig>, Digest> = archive
             .get(Identifier::Index(height))
             .await
             .wrap_err("failed reading finalized tip certificate")?
@@ -145,7 +146,7 @@ where
             retention_blocks,
             items_per_section = PRUNABLE_ITEMS_PER_SECTION.get(),
             "finalized blocks retention is below two prunable archive sections; the cache \
-             evicts whole sections and can hold up to `items_per_section - 1` more blocks \
+             frees whole sections and can store up to `items_per_section - 1` more blocks \
              than requested",
         );
     }
@@ -228,7 +229,7 @@ pub async fn find_last_finalized_marker<TContext, P>(
     execution_provider: &P,
     max_depth: u64,
     epoch_strategy: &FixedEpocher,
-) -> eyre::Result<Option<(u64, Finalization<Scheme<PublicKey, MinSig>, Digest>)>>
+) -> eyre::Result<Option<(u64, Finalization<CertificateVerifier<MinSig>, Digest>)>>
 where
     TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
     P: BlockIdReader + BlockReader<Block = tempo_primitives::Block> + ?Sized,

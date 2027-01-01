@@ -4,7 +4,7 @@ use std::{
 };
 
 use commonware_codec::Encode as _;
-use commonware_consensus::{marshal::resolver::handler, types::Height};
+use commonware_consensus::{simplex::marshal::resolver::handler, types::Height};
 use commonware_macros::test_traced;
 use commonware_resolver::opaque::Fetcher as _;
 use commonware_runtime::{Metrics as _, Runner as _, deterministic};

@@ -401,7 +401,7 @@ fn run(
 ) -> eyre::Result<()> {
     let mut runtime_config = commonware_runtime::tokio::Config::default()
         .with_tcp_nodelay(Some(true))
-        .with_worker_threads(2)
+        .with_worker_threads(commonware_utils::NZUsize!(2))
         .with_catch_panics(true);
     if let Some(directory) = &config.storage_directory {
         runtime_config = runtime_config.with_storage_directory(directory.clone());
@@ -729,8 +729,8 @@ async fn run_receivers<R, B>(
     events: mpsc::Sender<P2pEvent>,
 ) -> eyre::Result<()>
 where
-    R: commonware_p2p::Receiver<PublicKey = PublicKey>,
-    B: commonware_p2p::Blocker<PublicKey = PublicKey>,
+    R: commonware_p2p::Receiver<Name = PublicKey>,
+    B: commonware_p2p::Blocker<Name = PublicKey>,
 {
     let P2pReceivers {
         mut blocks,
@@ -889,9 +889,9 @@ mod tests {
 
     impl commonware_p2p::Receiver for MockReceiver {
         type Error = io::Error;
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
-        async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
+        async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
             self.receiver
                 .recv()
                 .await
@@ -909,14 +909,14 @@ mod tests {
     }
 
     impl commonware_p2p::Blocker for RecordingBlocker {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
-        fn block(&mut self, peer: Self::PublicKey) -> Feedback {
+        fn block(&mut self, peer: Self::Name) -> Feedback {
             self.blocked.lock().unwrap().push(peer);
             Feedback::Ok
         }
 
-        fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
+        fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
             panic!("receiver tests do not subscribe to blocked peers")
         }
     }
@@ -1202,7 +1202,7 @@ mod tests {
         // advertisements below simulates upgrading this peer without changing its identity.
         let legacy_thread = std::thread::spawn(move || {
             commonware_runtime::tokio::Runner::new(
-                commonware_runtime::tokio::Config::default().with_worker_threads(2),
+                commonware_runtime::tokio::Config::default().with_worker_threads(commonware_utils::NZUsize!(2)),
             ).start(|context| async move {
                 let (mut network, mut oracle, peers) = network::instantiate(
                     &context, &legacy_config.manifest, legacy_config.zone_id,

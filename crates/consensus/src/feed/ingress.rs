@@ -3,7 +3,7 @@
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Reporter,
-    marshal::Update,
+    simplex::marshal::Update,
     types::{Height, Round},
 };
 use commonware_utils::Acknowledgement as _;
@@ -64,7 +64,7 @@ mod tests {
     use alloy_consensus::Header;
     use commonware_consensus::{
         Heightable as _, Reporter as _,
-        marshal::Update,
+        simplex::marshal::Update,
         types::{Epoch, Round, View},
     };
     use commonware_utils::{Acknowledgement as _, acknowledgement::Exact};

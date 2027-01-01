@@ -15,13 +15,13 @@ use commonware_codec::{Encode as _, FixedSize, types::lazy::Lazy};
 use commonware_consensus::{
     simplex::{
         scheme::bls12381_threshold::vrf::{
-            Certificate as VrfCertificate, Scheme, Signature as VrfSignature,
+            Certificate as VrfCertificate, CertificateVerifier, Signature as VrfSignature,
         },
         types::{Finalization, Proposal},
     },
     types::{Epoch, Height, Round, View},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
+use commonware_cryptography::bls12381::primitives::variant::MinSig;
 use parking_lot::Mutex;
 use reth_node_core::primitives::SealedBlock;
 use tempo_node::rpc::consensus::CertifiedBlock;
@@ -50,7 +50,7 @@ pub(super) fn make_certified_block(height: Height) -> (CertifiedBlock, Bytes) {
     let block = make_block(height.get());
     let digest = block.digest();
     let signature_bytes = [0u8; <VrfSignature<MinSig> as FixedSize>::SIZE];
-    let finalization = Finalization::<Scheme<PublicKey, MinSig>, Digest> {
+    let finalization = Finalization::<CertificateVerifier<MinSig>, Digest> {
         proposal: Proposal::new(
             Round::new(Epoch::zero(), View::new(height.get())),
             View::zero(),

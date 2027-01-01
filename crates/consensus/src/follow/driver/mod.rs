@@ -10,7 +10,7 @@
 use std::{future::Future, sync::LazyLock};
 
 use commonware_consensus::{
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Activity},
+    simplex::{scheme::bls12381_threshold::vrf::CertificateVerifier, types::CertificateActivity},
     types::{FixedEpocher, Height, Round},
 };
 use commonware_cryptography::{
@@ -45,7 +45,7 @@ mod test;
 pub(super) use actor::Driver;
 pub(super) use ingress::Mailbox;
 
-type ConsensusActivity = Activity<Scheme<PublicKey, MinSig>, Digest>;
+type ConsensusActivity = CertificateActivity<CertificateVerifier<MinSig>, Digest>;
 
 // Follow mode uses an opaque resolver that ignores peer targets, but Commonware
 // requires a non-empty target list. Reusing one placeholder lets overflow
@@ -133,7 +133,7 @@ impl Marshal for crate::alias::marshal::Mailbox {
     fn report(&self, activity: ConsensusActivity) -> impl Future<Output = ()> + Send {
         let mut mailbox = self.clone();
         async move {
-            let _ = commonware_consensus::Reporter::report(&mut mailbox, activity);
+            let _ = mailbox.report_certificate(activity);
         }
     }
 }

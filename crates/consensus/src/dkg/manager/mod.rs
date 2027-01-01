@@ -1,7 +1,7 @@
 use std::{future::Future, sync::Arc};
 
 use commonware_consensus::{
-    marshal::core::DigestFallback,
+    simplex::marshal::core::DigestFallback,
     types::{Epoch, FixedEpocher, Height},
 };
 use commonware_cryptography::{
@@ -47,7 +47,7 @@ where
     TContext: Clock + CryptoRng + Metrics + Spawner + Storage,
     TExecutionLayer: ExecutionLayer,
     TMarshal: Marshal,
-    TBlocker: Blocker<PublicKey = PublicKey> + Sync,
+    TBlocker: Blocker<Name = PublicKey> + Sync,
 {
     let (tx, rx) = mpsc::unbounded();
 

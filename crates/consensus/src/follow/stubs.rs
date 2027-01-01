@@ -34,7 +34,7 @@ pub(super) fn null_broadcast<E: Clock + Spawner + Metrics>(
     let public_key = private_key.public_key();
 
     let config = buffered::Config {
-        public_key,
+        name: public_key,
         mailbox_size,
         deque_size: 0,
         priority: false,
@@ -53,13 +53,13 @@ pub(super) fn null_broadcast<E: Clock + Spawner + Metrics>(
 struct NullBlocker;
 
 impl Blocker for NullBlocker {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    fn block(&mut self, _peer: Self::PublicKey) -> Feedback {
+    fn block(&mut self, _peer: Self::Name) -> Feedback {
         Feedback::Ok
     }
 
-    fn blocked(&mut self) -> BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> BlockedSubscription<Self::Name> {
         let (_, receiver) = ring::channel(NZUsize!(1));
         receiver
     }

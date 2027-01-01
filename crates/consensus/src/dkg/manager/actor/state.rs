@@ -10,7 +10,7 @@ use commonware_consensus::{
     types::{Epoch, Height},
 };
 use commonware_cryptography::{
-    Signer as _,
+    Blake3, Signer as _,
     bls12381::{
         dkg::feldman_desmedt::{
             self as dkg, DealerPrivMsg, DealerPubMsg, Info, Output, PlayerAck, Reveal,
@@ -405,7 +405,7 @@ where
         };
 
         let (mut dealer, pub_msg, priv_msgs) = dkg::Dealer::start::<N3f1>(
-            Transcript::resume(seed, Version::V0).noise(b"dealer-rng"),
+            Transcript::<Blake3>::resume(seed, Version::V0).noise(b"dealer-rng"),
             round.info.clone(),
             me.clone(),
             share,
@@ -1376,14 +1376,14 @@ mod tests {
                 .await
                 .unwrap();
             let state = make_test_state(&mut context, 1);
-            let faults = context.storage_fault_config();
+            let faults = context.storage();
             let write = async {
                 if operation == "initialize" {
-                    faults.write().sync_rate = Some(probability!(1.0));
+                    faults.set_sync_rate(Some(probability!(1.0)));
                     unverified.init_verified(state).await;
                 } else {
                     let mut storage = unverified.init_verified(state.clone()).await;
-                    faults.write().sync_rate = Some(probability!(1.0));
+                    faults.set_sync_rate(Some(probability!(1.0)));
                     if operation == "set_state" {
                         storage
                             .set_state(State {

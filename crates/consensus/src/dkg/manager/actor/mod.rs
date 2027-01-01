@@ -6,7 +6,7 @@ use bytes::BufMut;
 use commonware_codec::{Decode as _, Encode as _, EncodeSize, Read, ReadExt as _, Write};
 use commonware_consensus::{
     CertifiableBlock as _, Heightable as _,
-    marshal::{Update, core::DigestFallback},
+    simplex::marshal::{Update, core::DigestFallback},
     types::{Epoch, EpochPhase, Epocher as _, FixedEpocher, Height},
 };
 use commonware_cryptography::{
@@ -162,7 +162,7 @@ where
     TContext: Clock + CryptoRng + commonware_runtime::Metrics + Spawner + Storage,
     TExecutionLayer: ExecutionLayer,
     TMarshal: Marshal,
-    TBlocker: Blocker<PublicKey = PublicKey> + Sync,
+    TBlocker: Blocker<Name = PublicKey> + Sync,
 {
     pub(super) async fn new(
         config: super::Config<TExecutionLayer, TMarshal, TBlocker>,
@@ -210,8 +210,8 @@ where
         mut self,
         epoch_manager: impl EpochManager,
         dkg_channel: (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(epoch_manager, dkg_channel))
@@ -221,8 +221,8 @@ where
         mut self,
         mut epoch_manager: impl EpochManager,
         (sender, receiver): (
-            impl Sender<PublicKey = PublicKey>,
-            impl Receiver<PublicKey = PublicKey>,
+            impl Sender<Name = PublicKey>,
+            impl Receiver<Name = PublicKey>,
         ),
     ) {
         // NOTE: The instrumented fns emits on error events
@@ -305,7 +305,7 @@ where
     ) -> eyre::Result<()>
     where
         TStorageContext: commonware_runtime::Metrics + Clock + Storage,
-        TSender: Sender<PublicKey = PublicKey>,
+        TSender: Sender<Name = PublicKey>,
     {
         let state = storage.current();
 
@@ -805,7 +805,7 @@ where
     ) -> eyre::Result<Option<State>>
     where
         TStorageContext: commonware_runtime::Metrics + Clock + Storage,
-        TSender: Sender<PublicKey = PublicKey>,
+        TSender: Sender<Name = PublicKey>,
     {
         let height = Height::new(header.number());
         let parent_digest = Digest(header.parent_hash());
@@ -938,7 +938,7 @@ where
         round_channel: &mut TSender,
     ) where
         TStorageContext: commonware_runtime::Metrics + Clock + Storage,
-        TSender: Sender<PublicKey = PublicKey>,
+        TSender: Sender<Name = PublicKey>,
     {
         let me = self.config.me.public_key();
         for (player, pub_msg, priv_msg) in dealer_state.shares_to_distribute().collect::<Vec<_>>() {
@@ -994,7 +994,7 @@ where
     async fn handle_network_msg<TStorageContext>(
         &mut self,
         round: &Round,
-        round_channel: &mut impl Sender<PublicKey = PublicKey>,
+        round_channel: &mut impl Sender<Name = PublicKey>,
         storage: &mut state::Storage<TStorageContext>,
         dealer_state: Option<&mut Dealer>,
         player_state: Option<&mut Player>,

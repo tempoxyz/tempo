@@ -5,6 +5,7 @@ use futures::channel::{mpsc, oneshot};
 use tracing::{Span, error};
 
 use commonware_cryptography::ed25519::PublicKey;
+use commonware_utils::ordered::Set;
 
 use crate::executor;
 
@@ -36,7 +37,7 @@ impl MessageWithCause {
 pub(super) enum Message {
     PeerSet {
         id: u64,
-        response: oneshot::Sender<Option<TrackedPeers<PublicKey>>>,
+        response: oneshot::Sender<Option<TrackedPeers<Set<PublicKey>>>>,
     },
     Subscribe {
         response: oneshot::Sender<PeerSetSubscription<PublicKey>>,
@@ -51,9 +52,9 @@ impl From<executor::Finalized> for Message {
 }
 
 impl Provider for Mailbox {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         let (tx, rx) = oneshot::channel();
         if let Err(error) =
             self.inner
@@ -68,7 +69,7 @@ impl Provider for Mailbox {
         rx.await.ok().flatten()
     }
 
-    async fn subscribe(&mut self) -> PeerSetSubscription<Self::PublicKey> {
+    async fn subscribe(&mut self) -> PeerSetSubscription<Self::Name> {
         let (tx, rx) = oneshot::channel();
 
         let (_, fallback_rx) = commonware_utils::channel::mpsc::unbounded_channel();

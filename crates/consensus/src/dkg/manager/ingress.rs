@@ -2,7 +2,7 @@ use commonware_cryptography::Digested;
 
 use alloy_primitives::Bytes;
 use commonware_actor::Feedback;
-use commonware_consensus::{Reporter, marshal::Update, types::Epoch};
+use commonware_consensus::{Reporter, simplex::marshal::Update, types::Epoch};
 use commonware_cryptography::{
     bls12381::{
         dkg::feldman_desmedt::{Output, SignedDealerLog},

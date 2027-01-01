@@ -104,7 +104,7 @@ pub async fn run_consensus_stack(
     let backfill_quota = commonware_runtime::Quota::per_second(config.backfill_frequency);
     let max_message_size = network::max_message_size(config.max_peers_per_set);
 
-    let (mut network, oracle) = network::instantiate(
+    let (mut network, oracle, peer_entry) = network::instantiate(
         &context,
         &config,
         signing_key.clone().into_inner(),
@@ -129,6 +129,7 @@ pub async fn run_consensus_stack(
         }),
         blocker: oracle.clone(),
         peer_manager: oracle.clone(),
+        peer_entry,
 
         // TODO: Set this through config?
         partition_prefix: PARTITION_PREFIX.into(),

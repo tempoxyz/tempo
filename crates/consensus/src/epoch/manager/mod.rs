@@ -1,4 +1,5 @@
 mod actor;
+mod certificate_reporter;
 pub(super) mod ingress;
 
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
@@ -41,9 +42,8 @@ pub(crate) fn init<TContext, TBlocker>(
     config: Config<TContext, TBlocker>,
 ) -> (Actor<TContext, TBlocker>, Mailbox)
 where
-    TBlocker: Blocker<PublicKey = PublicKey>,
-    TContext:
-        Spawner + Metrics + Rng + CryptoRng + Clock + governor::clock::Clock + Storage + Network,
+    TBlocker: Blocker<Name = PublicKey>,
+    TContext: Spawner + Metrics + Rng + CryptoRng + Clock + Storage + Network,
 {
     let (tx, rx) = futures::channel::mpsc::unbounded();
     let actor = Actor::new(config, context, rx);

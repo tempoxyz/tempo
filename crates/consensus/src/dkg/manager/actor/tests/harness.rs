@@ -22,7 +22,7 @@ use commonware_actor::{Feedback, Unreliable};
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     Heightable as _, Reporter as _,
-    marshal::{Update, core::DigestFallback},
+    simplex::marshal::{Update, core::DigestFallback},
     types::{Epoch, Epocher as _, FixedEpocher, Height, Round as ConsensusRound},
 };
 use commonware_cryptography::{
@@ -403,7 +403,7 @@ impl RecordingBlocker {
 }
 
 impl Blocker for RecordingBlocker {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
     fn block(&mut self, peer: PublicKey) -> Feedback {
         self.peers.lock().unwrap().push(peer);
@@ -424,9 +424,9 @@ pub(super) struct InertReceiver;
 
 impl Receiver for InertReceiver {
     type Error = io::Error;
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
         std::future::pending().await
     }
 
@@ -487,18 +487,23 @@ pub(super) struct NetworkCheckedSender {
 }
 
 impl LimitedSender for NetworkSender {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Checked<'a> = NetworkCheckedSender;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         let routes = self.state.routes.lock().unwrap();
         let recipients = match recipients {
             Recipients::One(recipient) => vec![recipient],
             Recipients::Some(recipients) => recipients,
             Recipients::All => routes.keys().cloned().collect(),
+            Recipients::AllBut(excluded) => routes
+                .keys()
+                .filter(|name| **name != excluded)
+                .cloned()
+                .collect(),
         }
         .into_iter()
         .filter(|recipient| routes.contains_key(recipient))
@@ -514,9 +519,9 @@ impl LimitedSender for NetworkSender {
 }
 
 impl CheckedSender for NetworkCheckedSender {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.recipients.clone()
     }
 
@@ -547,9 +552,9 @@ pub(super) struct NetworkReceiver {
 
 impl Receiver for NetworkReceiver {
     type Error = io::Error;
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
         self.receiver
             .next()
             .await
@@ -578,17 +583,17 @@ pub(super) struct RecordingCheckedSender {
 }
 
 impl LimitedSender for RecordingSender {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Checked<'a> = RecordingCheckedSender;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         let recipients = match recipients {
             Recipients::One(recipient) => vec![recipient],
             Recipients::Some(recipients) => recipients,
-            Recipients::All => Vec::new(),
+            Recipients::All | Recipients::AllBut(_) => Vec::new(),
         };
         Ok(RecordingCheckedSender {
             sends: self.sends.clone(),
@@ -598,9 +603,9 @@ impl LimitedSender for RecordingSender {
 }
 
 impl CheckedSender for RecordingCheckedSender {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.recipients.clone()
     }
 

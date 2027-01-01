@@ -15,6 +15,7 @@ use std::{
 
 use crate::network_identity::NetworkIdentity;
 use commonware_cryptography::ed25519::PublicKey;
+use commonware_utils::NZUsize;
 use eyre::Context;
 use tempo_consensus_config::{SigningKey, SigningKeyPassphrase};
 use tempo_payload_types::estimator::{DEFAULT_NETWORK_BUDGET, DEFAULT_TARGET_BLOCK_TIME};
@@ -99,8 +100,8 @@ pub struct Args {
     pub max_message_size_bytes: Option<u32>,
 
     /// The number of worker threads assigned to consensus.
-    #[arg(long = "consensus.worker-threads", default_value_t = 3)]
-    pub worker_threads: usize,
+    #[arg(long = "consensus.worker-threads", default_value_t = NZUsize!(3))]
+    pub worker_threads: NonZeroUsize,
 
     /// Deprecated compatibility flag. P2P queue capacities are derived from
     /// peer-set limits and channel quotas, so this value is ignored.

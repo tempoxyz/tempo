@@ -11,8 +11,8 @@
 
 use std::num::{NonZeroU32, NonZeroUsize};
 
+use commonware_runtime::Quota;
 use commonware_utils::NZUsize;
-use governor::Quota;
 
 // Hardcoded values to configure commonware's alto toy chain. These could be made into
 // configuration variables at some point.
