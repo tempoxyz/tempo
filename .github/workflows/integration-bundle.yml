@@ -59,7 +59,7 @@ jobs:
                 --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/attest-images.yml" \
                 --source-digest "$SHA" --signer-digest "$SHA" --format json |
                 jq -e --arg repo "$repo" --arg digest "${digest#sha256:}" 'any(.[].verificationResult;
-                  (.signature.certificate.buildConfigURI | test("^https://github[.]com/tempoxyz/tempo/[.]github/workflows/docker[.]yml@refs/(heads/(main|(rc|pre-release)/.+)|tags/tempo/v.+)$")) and
+                  (.signature.certificate.buildConfigURI | test("^https://github[.]com/tempoxyz/tempo/[.]github/workflows/docker[.]yml@refs/(heads/(main|(rc|release)/.+)|tags/tempo/v.+)$")) and
                   any(.statement.subject[]; .name == $repo and .digest.sha256 == $digest))' >/dev/null || return 1
             fi
             echo "$repo@$digest"

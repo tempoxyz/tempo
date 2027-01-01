@@ -27,12 +27,12 @@ env:
 
 jobs:
   prepare:
-    name: Prepare pre-release/v${{ inputs.version }}
+    name: Prepare release/v${{ inputs.version }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release-pr
     permissions:
-      contents: write
+      contents: read
       id-token: write
 
     steps:
@@ -63,7 +63,7 @@ jobs:
             exit 1
           fi
 
-          echo "release_branch=pre-release/v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_branch=release/v${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Check out the requested source commit
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -273,11 +273,17 @@ jobs:
           echo "release_commit=${release_commit}" >> "$GITHUB_OUTPUT"
           echo "image_tag=sha-${release_commit:0:7}" >> "$GITHUB_OUTPUT"
 
+      - name: Fetch GitHub token via STS
+        id: app-token
+        uses: tempoxyz/gh-actions/actions/github-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          policy: release-pr
+
       - name: Push release branch
         if: steps.publish.outputs.reused == 'false'
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_BRANCH: ${{ steps.release.outputs.release_branch }}
         run: |
           set -euo pipefail
@@ -327,12 +333,6 @@ jobs:
             echo "| Expected image tag | \`${IMAGE_TAG}\` |"
             echo "| Existing branch reused | \`${REUSED}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Fetch GitHub token via STS
-        id: app-token
-        uses: tempoxyz/gh-actions/actions/github-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
-        with:
-          policy: release-pr
 
       - name: Open draft pull request
         shell: bash

@@ -5,7 +5,7 @@ name: Zones Docker Build (Fuzz)
 # production image, so it is built here rather than in zones-docker.yml. Tagged as
 # docker.yml tags tempo-fuzz: every build gets sha-<short>-fuzz, and the floating fuzz
 # tag moves only with the nightly, once its digest is attested. Prepare Zones Release
-# dispatches this on each zone release candidate (pre-release/zones-v*) for the release
+# dispatches this on each zone release candidate (release/zones-v*) for the release
 # gate's corpus replay.
 on:
   schedule:

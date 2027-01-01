@@ -70,7 +70,7 @@ target "tempo-xtask" {
 }
 
 # tempo with the corpus and fuzz features, for corpus replay and fuzzing jobs. Built only
-# with the nightly (pushed as tempo:fuzz) and for pre-release/* candidates (pushed as
+# with the nightly (pushed as tempo:fuzz) and for release/* candidates (pushed as
 # sha-<short>-fuzz only), so production images keep their features.
 target "tempo-fuzz" {
   inherits = ["_common", "docker-metadata"]

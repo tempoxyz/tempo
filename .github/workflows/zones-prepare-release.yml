@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Full commit SHA from main
+        description: Full commit SHA from main or a protected release/* branch
         required: true
         type: string
       version:
@@ -27,12 +27,12 @@ env:
 
 jobs:
   prepare:
-    name: Prepare pre-release/zones-v${{ inputs.version }}
+    name: Prepare release/zones-v${{ inputs.version }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release-pr
     permissions:
-      contents: write
+      contents: read
       id-token: write
     outputs:
       release_branch: ${{ steps.release.outputs.release_branch }}
@@ -65,7 +65,7 @@ jobs:
             exit 1
           fi
 
-          echo "release_branch=pre-release/zones-v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_branch=release/zones-v${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Check out the requested source commit
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -90,16 +90,24 @@ jobs:
           fi
 
           # Zones Release and Zones Docker Build only publish commits on main or a
-          # protected release/* branch, or a single version-bump commit on top of one.
+          # protected release/* branch. A release branch is cut from its source, so a
+          # source can be on several: use the one it is the head of, and never the
+          # branch this run creates, which a retry finds already there.
           git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" \
             "+refs/heads/release/*:refs/remotes/origin/release/*"
           if git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main; then
             pr_base=main
           else
-            mapfile -t release_bases < <(git for-each-ref --contains "$SOURCE_SHA" \
-              --format='%(refname:lstrip=3)' 'refs/remotes/origin/release/*')
+            release_branches() {
+              git for-each-ref "$@" --format='%(refname:lstrip=3)' 'refs/remotes/origin/release/*' |
+                grep -Fxv "$RELEASE_BRANCH" || true
+            }
+            mapfile -t release_bases < <(release_branches --contains "$SOURCE_SHA")
+            if [[ "${#release_bases[@]}" -gt 1 ]]; then
+              mapfile -t release_bases < <(release_branches --points-at "$SOURCE_SHA")
+            fi
             if [[ "${#release_bases[@]}" -ne 1 ]]; then
-              echo "::error::source_sha must be on main or exactly one release/* branch"
+              echo "::error::source_sha must be on main, on exactly one release/* branch, or the head of one"
               exit 1
             fi
             pr_base="${release_bases[0]}"
@@ -288,11 +296,17 @@ jobs:
           echo "release_commit=${release_commit}" >> "$GITHUB_OUTPUT"
           echo "image_tag=sha-${release_commit:0:7}" >> "$GITHUB_OUTPUT"
 
+      - name: Fetch GitHub token via STS
+        id: app-token
+        uses: tempoxyz/gh-actions/actions/github-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+        with:
+          policy: release-pr
+
       - name: Push release branch
         if: steps.publish.outputs.reused == 'false'
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_BRANCH: ${{ steps.release.outputs.release_branch }}
         run: |
           set -euo pipefail
@@ -343,12 +357,6 @@ jobs:
             echo "| Existing branch reused | \`${REUSED}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Fetch GitHub token via STS
-        id: app-token
-        uses: tempoxyz/gh-actions/actions/github-sts@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
-        with:
-          policy: release-pr
-
       - name: Open draft pull request
         shell: bash
         env:
@@ -384,11 +392,11 @@ jobs:
 
           echo "Draft pull request: ${pr_url}" >> "$GITHUB_STEP_SUMMARY"
 
-  # The branch push above uses GITHUB_TOKEN, which starts no push workflows, so the
-  # candidate's sha-<short>-fuzz image for the release gate's corpus replay is dispatched
-  # here. Runs on reuse too, so a rerun rebuilds a missing image.
+  # No workflow runs on release/* pushes, so the candidate's sha-<short>-fuzz image for
+  # the release gate's corpus replay is dispatched here. Runs on reuse too, so a rerun
+  # rebuilds a missing image.
   fuzz-image:
-    name: Build fuzz image for pre-release/zones-v${{ inputs.version }}
+    name: Build fuzz image for release/zones-v${{ inputs.version }}
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 5
