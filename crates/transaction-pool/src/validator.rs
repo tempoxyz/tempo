@@ -669,6 +669,7 @@ where
 
         // Cache the resolved fee token from EVM validation for pool maintenance.
         transaction.set_resolved_fee_token(fee_token);
+        transaction.set_oversized_general(spec);
 
         // Execution debits this token even when it is resolved from state and the transaction
         // does not name it.
