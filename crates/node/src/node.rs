@@ -1185,8 +1185,8 @@ where
             "BAL building requires a benchmark chain",
         );
         eyre::ensure!(
-            !self.quitter_handoff || (self.quitter && ctx.config().tree_config().skip_state_root()),
-            "quitter handoff requires --builder.quitter and --debug.skip-state-root",
+            !self.quitter_handoff || self.quitter,
+            "quitter handoff requires --builder.quitter",
         );
         let desired_gas_limit = conf.gas_limit().or_else(|| match chain.kind() {
             ChainKind::Named(NamedChain::Tempo | NamedChain::TempoModerato) => {

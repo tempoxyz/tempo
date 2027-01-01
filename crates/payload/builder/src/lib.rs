@@ -604,8 +604,9 @@ where
         };
         let mut selection = None;
         let (roots_tx, roots_rx) = if let Some(mut draft) = prepared.take() {
+            // Only pool selection overlaps the trie work. The child still
+            // starts from the sealed block, including its final state root.
             if self.config.quitter_handoff
-                && self.config.skip_state_root
                 && BENCHMARK_CHAIN_IDS.contains(&chain_spec.chain_id())
                 && let Some(&proposer) = attributes.proposer_public_key()
                 && let Some(now) = observed_millis()
@@ -1058,8 +1059,7 @@ where
         };
         // The last system call completes the BAL. Its conversion, encoding and hash can run
         // alongside the nonce commitment, bundle conversion and persistent state hashing.
-        let overlap = self.config.skip_state_root
-            && hardfork.is_t16()
+        let overlap = hardfork.is_t16()
             && executor.receipts().len() >= 1024
             && executor.evm().state().bal_builder().is_some();
         let (execution_output, finish_evm_elapsed, (bal, bal_encode_elapsed), state) = if overlap {
