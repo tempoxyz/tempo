@@ -53,8 +53,22 @@ fn gen_storable_layout_impl(type_path: &TokenStream, byte_count: usize) -> Token
 }
 
 /// Generate a `StorageKey` implementation based on the conversion strategy
-fn gen_storage_key_impl(type_path: &TokenStream, strategy: &StorageKeyStrategy) -> TokenStream {
-    let conversion = match strategy {
+fn gen_storage_key_impl(config: &TypeConfig) -> TokenStream {
+    let type_path = &config.type_path;
+    let bytes = u8::try_from(config.byte_count).expect("a storage key fits in 32 bytes");
+    let encoding = match config.storable_strategy {
+        _ if bytes == 32 => quote!(crate::storage::slot_keys::KeyEncoding::Word),
+        StorableConversionStrategy::SignedRust(_) | StorableConversionStrategy::SignedAlloy(_) => {
+            quote!(crate::storage::slot_keys::KeyEncoding::SignedBytes(#bytes))
+        }
+        StorableConversionStrategy::FixedBytes(_) => {
+            quote!(crate::storage::slot_keys::KeyEncoding::FixedBytes(#bytes))
+        }
+        StorableConversionStrategy::UnsignedRust | StorableConversionStrategy::UnsignedAlloy(_) => {
+            quote!(crate::storage::slot_keys::KeyEncoding::Word)
+        }
+    };
+    let conversion = match &config.storage_key_strategy {
         StorageKeyStrategy::Simple => quote! { self.to_be_bytes() },
         StorageKeyStrategy::WithSize(size) => quote! { self.to_be_bytes::<#size>() },
         StorageKeyStrategy::SignedRaw(size) => quote! { self.into_raw().to_be_bytes::<#size>() },
@@ -63,6 +77,8 @@ fn gen_storage_key_impl(type_path: &TokenStream, strategy: &StorageKeyStrategy) 
 
     quote! {
         impl StorageKey for #type_path {
+            const KEY_ENCODING: crate::storage::slot_keys::KeyEncoding = #encoding;
+
             #[inline]
             fn as_storage_bytes(&self) -> impl AsRef<[u8]> {
                 #conversion
@@ -176,7 +192,7 @@ fn gen_to_word_impl(type_path: &TokenStream, strategy: &StorableConversionStrate
 fn gen_complete_impl_set(config: &TypeConfig) -> TokenStream {
     let type_path = &config.type_path;
     let storable_type_impl = gen_storable_layout_impl(type_path, config.byte_count);
-    let storage_key_impl = gen_storage_key_impl(type_path, &config.storage_key_strategy);
+    let storage_key_impl = gen_storage_key_impl(config);
     let to_word_impl = gen_to_word_impl(type_path, &config.storable_strategy);
 
     let full_word_storable_impl = if config.byte_count < 32 {

@@ -127,6 +127,10 @@ impl<T> Slot<T> {
 }
 
 impl<T> StorageOps for Slot<T> {
+    fn persistent_address(&self) -> Option<Address> {
+        Some(self.address)
+    }
+
     fn load(&self, slot: U256) -> Result<U256> {
         let storage = StorageCtx;
         storage.sload(self.address, slot)

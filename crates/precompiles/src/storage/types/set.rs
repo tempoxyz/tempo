@@ -53,7 +53,7 @@ use crate::{
     error::{Result, TempoPrecompileError},
     storage::{
         Handler, Layout, LayoutCtx, Storable, StorableType, StorageKey, StorageOps,
-        types::{Mapping, Slot, vec::VecHandler},
+        types::{Mapping, Slot, mapping::entry_slot, vec::VecHandler},
     },
 };
 
@@ -226,7 +226,12 @@ where
         let values: Vec<T> = Vec::load(storage, slot, LayoutCtx::FULL)?;
 
         for value in values {
-            let pos_slot = value.mapping_slot(slot + U256::ONE);
+            let pos_slot = entry_slot(
+                &value,
+                slot + U256::ONE,
+                storage.persistent_address(),
+                Some(u32::LAYOUT),
+            );
             <U256 as Storable>::delete(storage, pos_slot, LayoutCtx::FULL)?;
         }
 

@@ -368,6 +368,9 @@ impl<T: Packable> Storable for T {
 /// tools that reconstruct storage slots using Solidity's `abi.encode` rules will compute
 /// different locations for the divergent types. View functions should be used instead.
 pub trait StorageKey: sealed::OnlyPrimitives {
+    /// How to normalize the key recorded by a mapping handler.
+    const KEY_ENCODING: slot_keys::KeyEncoding;
+
     /// Returns key bytes for storage slot computation.
     fn as_storage_bytes(&self) -> impl AsRef<[u8]>;
 
@@ -393,4 +396,12 @@ pub trait StorageKey: sealed::OnlyPrimitives {
         );
         derived
     }
+}
+
+/// Vectors, long strings and long bytes all start their data at `keccak256(base)`.
+#[inline]
+pub(super) fn calc_data_slot(base: U256) -> U256 {
+    let slot = keccak256(base.to_be_bytes::<32>()).into();
+    slot_keys::track(slot, Derivation::Dynamic { base });
+    slot
 }
