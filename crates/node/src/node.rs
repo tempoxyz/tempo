@@ -163,6 +163,12 @@ pub struct TempoNodeArgs {
     #[arg(long = "builder.quitter-handoff", requires = "builder_quitter")]
     pub builder_quitter_handoff: bool,
 
+    /// Start with a soft limit on encoded transaction bytes in a prepared proposal.
+    /// Each locally sealed prefix raises the limit by its own size. The transaction
+    /// that crosses the limit stays in the block. By default there is no ramp.
+    #[arg(long = "builder.quitter-initial-bytes", requires = "builder_quitter")]
+    pub builder_quitter_initial_bytes: Option<NonZeroUsize>,
+
     /// Return zero for BLOCKHASH of the immediate parent on T16 benchmark chains.
     /// All nodes on the disposable network must agree on this setting.
     #[arg(long = "builder.bench-lagged-blockhash")]
@@ -203,6 +209,7 @@ impl Default for TempoNodeArgs {
             bench_direct_gossip: false,
             builder_quitter_immediate: false,
             builder_quitter_handoff: false,
+            builder_quitter_initial_bytes: None,
             bench_lagged_blockhash: false,
             engine_disable_execution_cache_sharing_with_builder: false,
             builder_build_time_multiplier: BuildTimeMultiplier::default(),
@@ -238,6 +245,7 @@ impl TempoNodeArgs {
             quitter: self.builder_quitter,
             quitter_immediate: self.builder_quitter_immediate,
             quitter_handoff: self.builder_quitter_handoff,
+            quitter_initial_bytes: self.builder_quitter_initial_bytes,
             build_time_multiplier: self.builder_build_time_multiplier,
             estimator: None,
         }
@@ -1144,6 +1152,8 @@ pub struct TempoPayloadBuilderBuilder {
     pub quitter_immediate: bool,
     /// Overlap pool selection with sealing for adjacent local views.
     pub quitter_handoff: bool,
+    /// Initial transaction budget for prepared prefixes, in bytes. None disables the limit.
+    pub quitter_initial_bytes: Option<NonZeroUsize>,
     /// Initial estimate of total replayable payload build work divided by work
     /// at transaction cutoff.
     ///
@@ -1165,6 +1175,7 @@ impl Default for TempoPayloadBuilderBuilder {
             quitter: false,
             quitter_immediate: false,
             quitter_handoff: false,
+            quitter_initial_bytes: None,
             build_time_multiplier: BuildTimeMultiplier::default(),
             estimator: None,
         }
@@ -1241,6 +1252,7 @@ where
                 quitter: self.quitter,
                 quitter_immediate: self.quitter_immediate,
                 quitter_handoff: self.quitter_handoff,
+                quitter_initial_bytes: self.quitter_initial_bytes,
             },
             estimator,
         ))
@@ -1304,6 +1316,38 @@ mod tests {
         assert!(!cache.is_empty());
 
         Ok(())
+    }
+
+    #[test]
+    fn initial_byte_budget_requires_quitter() {
+        #[derive(Parser)]
+        struct Args {
+            #[command(flatten)]
+            node: TempoNodeArgs,
+        }
+        let flag = "--builder.quitter-initial-bytes";
+        let missing = Args::try_parse_from(["tempo", flag, "1024"]).err().unwrap();
+        assert_eq!(
+            missing.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let zero = Args::try_parse_from(["tempo", "--builder.quitter", flag, "0"])
+            .err()
+            .unwrap();
+        assert_eq!(zero.kind(), clap::error::ErrorKind::ValueValidation);
+
+        let off = Args::try_parse_from(["tempo", "--builder.quitter"]).unwrap();
+        assert_eq!(
+            off.node.payload_builder_builder().quitter_initial_bytes,
+            None
+        );
+
+        let limited = Args::try_parse_from(["tempo", "--builder.quitter", flag, "1024"]).unwrap();
+        assert_eq!(
+            limited.node.payload_builder_builder().quitter_initial_bytes,
+            NonZeroUsize::new(1024)
+        );
     }
 
     #[test]

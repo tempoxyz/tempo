@@ -53,7 +53,7 @@ use reth_transaction_pool::{
     error::InvalidPoolTransactionError,
 };
 use std::{
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -176,6 +176,8 @@ pub struct TempoPayloadBuilderConfig {
     pub quitter_immediate: bool,
     /// Overlap pool selection for adjacent local benchmark views with block sealing.
     pub quitter_handoff: bool,
+    /// Initial soft limit on transaction bytes per prepared prefix. None disables the limit.
+    pub quitter_initial_bytes: Option<NonZeroUsize>,
 }
 
 impl TempoPayloadBuilderConfig {
@@ -595,6 +597,7 @@ where
         debug!("building new payload");
 
         let is_quitter = prepared.is_some();
+        let prefix_bytes = prepared.as_ref().map_or(0, |draft| draft.tx_bytes);
         if queue.is_some() && !is_quitter {
             ::metrics::counter!("tempo_quitter_fallback_total").increment(1);
         }
@@ -1367,6 +1370,7 @@ where
             let handoff = selection.is_some();
             queue.remember(
                 block.hash(),
+                prefix_bytes,
                 execution_output.clone(),
                 selection,
                 &self.executor,

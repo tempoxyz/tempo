@@ -46,6 +46,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     hash::BuildHasher,
     mem,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -103,6 +104,8 @@ struct QueueState {
 #[derive(Debug)]
 struct LocalBlock {
     hash: B256,
+    /// Total transaction bytes sealed from local prefixes, up to the block size limit.
+    prefix_bytes: usize,
     output: Arc<BlockExecutionOutput<TempoReceipt>>,
     selection: Option<Receiver<Selection>>,
 }
@@ -267,18 +270,42 @@ impl Queue {
     pub(super) fn remember(
         &self,
         hash: B256,
+        prefix_bytes: usize,
         output: Arc<BlockExecutionOutput<TempoReceipt>>,
         selection: Option<Receiver<Selection>>,
         runtime: &TaskExecutor,
     ) {
-        let old = self.0.local.lock().replace(LocalBlock {
+        let mut local = self.0.local.lock();
+        let previous = local.as_ref().map_or(0, |block| block.prefix_bytes);
+        let total = if local.as_ref().is_some_and(|block| block.hash == hash) {
+            previous
+        } else {
+            previous
+                .saturating_add(prefix_bytes)
+                .min(MAX_RLP_BLOCK_SIZE)
+        };
+        let old = local.replace(LocalBlock {
             hash,
+            prefix_bytes: total,
             output,
             selection,
         });
+        drop(local);
         if let Some(old) = old {
             runtime.spawn_drop(old);
         }
+    }
+
+    // A leader can queue several full proposals before a new connection
+    // has carried even one. Grow with bytes sealed here, not with empty
+    // views, speculative work or traffic from the preceding leader.
+    fn prefix_limit(&self, initial: Option<NonZeroUsize>) -> usize {
+        let Some(initial) = initial else {
+            return MAX_RLP_BLOCK_SIZE;
+        };
+        let local = self.0.local.lock();
+        let sealed = local.as_ref().map_or(0, |block| block.prefix_bytes);
+        initial.get().saturating_add(sealed).min(MAX_RLP_BLOCK_SIZE)
     }
 
     fn local_output(&self, hash: B256) -> Option<Arc<BlockExecutionOutput<TempoReceipt>>> {
@@ -361,12 +388,17 @@ impl Queue {
                 break;
             }
             if current.count == delivered {
-                if delivered == 0
-                    || current.closed.load(Ordering::Relaxed)
-                    || quiet(
-                        last_progress.elapsed(),
-                        current.in_flight.load(Ordering::Relaxed),
-                    )
+                if delivered == 0 {
+                    break;
+                }
+                // Reaching the byte limit is not an idle pool. Keep the
+                // ordinary pacing deadline so short prefixes don't burst.
+                if current.tx_bytes < current.prefix_limit
+                    && (current.closed.load(Ordering::Relaxed)
+                        || quiet(
+                            last_progress.elapsed(),
+                            current.in_flight.load(Ordering::Relaxed),
+                        ))
                 {
                     break;
                 }
@@ -538,6 +570,8 @@ pub(super) struct Draft {
     pub(super) fees: U256,
     /// Encoded block body bytes, excluding the outer headers.
     pub(super) tx_bytes: usize,
+    /// Stop after the first transaction that reaches this size.
+    prefix_limit: usize,
     slh: usize,
     bal_budget: usize,
     reused: usize,
@@ -1175,7 +1209,9 @@ where
         let pre_execution = ordered.evm().state().bal_builder().cloned();
         let execution = ordered.prepare_execution();
         let active_batches = Arc::<AtomicBool>::default();
+        let prefix_limit = self.target.prefix_limit(self.config.quitter_initial_bytes);
         let old = self.target.0.draft.lock().replace(Draft {
+            prefix_limit,
             claimed: false,
             in_flight: active_batches.clone(),
             parent: head,
@@ -1255,8 +1291,15 @@ where
                     break;
                 }
                 let count = current.count;
+                let bytes = current.tx_bytes;
                 drop(slot);
                 work += tick.elapsed();
+                if bytes >= prefix_limit {
+                    metrics::counter!("tempo_quitter_prefix_limited_total").increment(1);
+                    debug!(target: "payload_builder::quitter", %head, bytes, count, prefix_limit,
+                        "reached initial proposal byte limit");
+                    break;
+                }
                 if count == 1 || count.is_multiple_of(1024) {
                     debug!(target: "payload_builder::quitter", %head, count, age_us=origin.elapsed().as_micros(),
                         writer_us=work.as_micros(), "published speculative milestone");
@@ -2496,14 +2539,14 @@ mod tests {
         let runtime = TaskExecutor::test();
         let hash = B256::repeat_byte(2);
         let (send, receive) = bounded(1);
-        queue.remember(hash, Arc::default(), Some(receive), &runtime);
+        queue.remember(hash, 0, Arc::default(), Some(receive), &runtime);
         send.try_send(selection()).unwrap();
         assert!(queue.take_selection(B256::ZERO).is_none());
         assert!(queue.take_selection(hash).is_some());
         assert!(queue.take_selection(hash).is_none());
 
         let (send, receive) = bounded(0);
-        queue.remember(hash, Arc::default(), Some(receive), &runtime);
+        queue.remember(hash, 0, Arc::default(), Some(receive), &runtime);
         assert!(queue.take_selection(hash).is_none());
         assert!(matches!(
             send.try_send(selection()),
@@ -2774,18 +2817,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initial_budget_grows_only_with_new_local_prefixes() {
+        let runtime = TaskExecutor::test();
+        let queue = Queue::default();
+        let seed = NonZeroUsize::new(1024);
+        assert_eq!(queue.prefix_limit(None), MAX_RLP_BLOCK_SIZE);
+        assert_eq!(queue.prefix_limit(seed), 1024);
+
+        let first = B256::repeat_byte(1);
+        queue.remember(first, 1100, Arc::default(), None, &runtime);
+        assert_eq!(queue.prefix_limit(seed), 2124);
+        queue.remember(first, 1100, Arc::default(), None, &runtime);
+        assert_eq!(queue.prefix_limit(seed), 2124);
+        queue.remember(B256::repeat_byte(2), 0, Arc::default(), None, &runtime);
+        assert_eq!(queue.prefix_limit(seed), 2124);
+        queue.remember(B256::repeat_byte(3), 2124, Arc::default(), None, &runtime);
+        assert_eq!(queue.prefix_limit(seed), 4248);
+        assert_eq!(
+            queue.prefix_limit(Some(NonZeroUsize::MAX)),
+            MAX_RLP_BLOCK_SIZE
+        );
+
+        queue.remember(
+            B256::repeat_byte(4),
+            MAX_RLP_BLOCK_SIZE,
+            Arc::default(),
+            None,
+            &runtime,
+        );
+        assert_eq!(queue.prefix_limit(seed), MAX_RLP_BLOCK_SIZE);
+    }
+
+    #[tokio::test]
     async fn local_output_is_shared_only_with_the_matching_child() {
         let runtime = TaskExecutor::test();
         let queue = Queue::default();
         let first = B256::repeat_byte(1);
         let second = B256::repeat_byte(2);
         let output = Arc::new(BlockExecutionOutput::default());
-        queue.remember(first, output.clone(), None, &runtime);
+        queue.remember(first, 0, output.clone(), None, &runtime);
         assert!(queue.local_output(second).is_none());
         let held = queue.local_output(first).unwrap();
         assert!(Arc::ptr_eq(&held, &output));
 
-        queue.remember(second, Arc::default(), None, &runtime);
+        queue.remember(second, 0, Arc::default(), None, &runtime);
         assert!(queue.local_output(first).is_none());
         assert!(!Arc::ptr_eq(&held, &queue.local_output(second).unwrap()));
     }

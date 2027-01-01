@@ -578,8 +578,10 @@ mod tests {
         assert_eq!(sets.staged_root(key), Some(root));
     }
 
+    #[test_case(false)]
+    #[test_case(true)]
     #[tokio::test]
-    async fn replay_cut_at_second_rollover_matches_serial_tail() {
+    async fn replay_cut_at_second_rollover_matches_serial_tail(limited: bool) {
         let (config, parent, initial, [funding, sponsored, observer]) = fee_fixture();
         let mut history = InMemoryDB::default();
         history.cache = initial;
@@ -596,6 +598,7 @@ mod tests {
         let closed = Arc::new(AtomicBool::new(false));
         let mut draft = Draft {
             claimed: false,
+            prefix_limit: crate::MAX_RLP_BLOCK_SIZE,
             parent: parent.base,
             environment: *scratch.evm().block(),
             pre_execution: scratch.evm().state().bal_builder().cloned(),
@@ -661,6 +664,9 @@ mod tests {
             .original;
         assert!(dirty > draft.execution.overlay().storage[&PATH_USD_ADDRESS].slots[&custody]);
         drop(speculative_observer);
+        if limited {
+            draft.prefix_limit = draft.tx_bytes;
+        }
         let queue = Queue::default();
         *queue.0.draft.lock() = Some(draft);
         let timestamp = parent.attrs.timestamp;
@@ -671,9 +677,9 @@ mod tests {
                 header,
                 &mut attrs,
                 &DEV,
-                |_, _| false,
+                |current, elapsed| limited && current.is_some() && elapsed.is_zero(),
                 &mut pacing,
-                |_| panic!("rootless build"),
+                |updates| assert!(limited && updates.is_empty()),
             )
         };
         let sibling = SealedHeader::seal_slow(TempoHeader {
@@ -685,9 +691,12 @@ mod tests {
         });
         assert!(take(&sibling).is_none());
         assert!(!closed.load(Ordering::Relaxed));
+        // At the byte limit the writer may have stopped before the proposal request.
+        closed.store(limited, Ordering::Relaxed);
         let mut frozen = take(&parent.header).unwrap();
         assert!(closed.load(Ordering::Relaxed));
         assert!(take(&parent.header).is_none());
+        assert_eq!(!pacing.is_zero(), limited);
         assert_eq!(attrs.timestamp_millis(), timestamp * 1000 + 999);
         assert_eq!(frozen.count, 2);
         assert_eq!(frozen.hashes.take().unwrap(), prefix.map(|tx| *tx.hash()));
