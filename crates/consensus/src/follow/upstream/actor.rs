@@ -15,6 +15,7 @@ use alloy_rpc_types_eth::{Block as RpcBlock, Transaction};
 use alloy_transport::{TransportErrorKind, TransportResult};
 use commonware_consensus::{Reporter, types::Height};
 use commonware_runtime::{Clock, ContextCell, Metrics, Spawner, spawn_cell};
+use commonware_utils::SystemTimeExt as _;
 use eyre::{Report, WrapErr as _, ensure};
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture};
 use rand_08::Rng as _;
@@ -54,6 +55,9 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// alloy only pings after a quiet interval with no outbound frames, so steady requests to a
 /// half-open connection would hide it; the heartbeat needs an answer from the upstream.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the event stream may go without a finalization before the upstream node is asked for its
+/// finalized tip. This tells a halted chain from a lost upstream.
+pub(super) const TIP_POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// How long connecting to the upstream node, including the websocket handshake, may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the upstream node may take to answer `consensus_subscribe`.
@@ -80,6 +84,9 @@ where
         OptionFuture<BoxFuture<'static, (u64, eyre::Result<TConnector::Client>)>>,
     pub(super) pending_stream: OptionFuture<BoxFuture<'static, eyre::Result<EventStream>>>,
     pub(super) event_stream: Option<EventStream>,
+    /// Fetches the upstream's finalized tip, right after subscribing and when no finalization arrives
+    /// for [`TIP_POLL_INTERVAL`].
+    pub(super) pending_tip: OptionFuture<BoxFuture<'static, eyre::Result<CertifiedBlock>>>,
     pub(super) reconnect_jitter: fn() -> Duration,
     pub(super) retry_attempt: u64,
     /// Requests waiting for the actor to establish a connection.
@@ -103,6 +110,7 @@ where
         pending_connect: OptionFuture::none(),
         pending_stream: OptionFuture::none(),
         event_stream: None,
+        pending_tip: OptionFuture::none(),
         reconnect_jitter,
         retry_attempt: 1,
         waiters: Vec::new(),
@@ -156,6 +164,7 @@ where
                         debug_span!("consensus_event_subscription")
                             .in_scope(|| debug!("subscription for consensus events established"));
                             self.event_stream = Some(stream);
+                            self.poll_tip_after(Duration::ZERO);
                         }
                         Err(error) => {
                             self.connection.take();
@@ -175,6 +184,10 @@ where
                         Some(Ok(event)) => {
                             // A handshake and subscription response alone do not prove recovery.
                             self.retry_attempt = 0;
+                            // Other events do not tell the finalized tip.
+                            if matches!(event, Event::Finalized { .. }) {
+                                self.poll_tip_after(TIP_POLL_INTERVAL);
+                            }
                             debug_span!("consensus_event").in_scope(|| debug!(
                                 ?event, "received consensus event, forwarding to reporter"
                             ));
@@ -197,6 +210,22 @@ where
                             ));
                         }
                     }
+                }
+
+                tip = &mut self.pending_tip => {
+                    match tip {
+                        Ok(block) => {
+                            let seen = self.context.current().epoch_millis();
+                            let _ = reporter.report(Event::Finalized { block, seen });
+                        }
+                        Err(error) => {
+                            debug_span!("finalized_tip").in_scope(|| debug!(
+                                %error,
+                                "failed getting the finalized tip of the upstream node",
+                            ));
+                        }
+                    }
+                    self.poll_tip_after(TIP_POLL_INTERVAL);
                 }
 
                 request = self.mailbox.recv() => {
@@ -239,8 +268,24 @@ where
         }
     }
 
+    /// Schedules a fetch of the upstream's finalized tip, replacing any pending one.
+    fn poll_tip_after(&mut self, delay: Duration) {
+        let Some(client) = self.connection.clone() else {
+            return;
+        };
+        let sleep = self.context.sleep(delay);
+        self.pending_tip.replace(
+            async move {
+                sleep.await;
+                client.get_latest().await
+            }
+            .boxed(),
+        );
+    }
+
     fn retry_event_stream(&mut self) -> Duration {
         self.event_stream = None;
+        self.pending_tip.take();
         let Some(client) = self.connection.clone() else {
             return self.retry_connection();
         };
@@ -463,6 +508,20 @@ impl UpstreamClient for WsClient {
                 .take_while(|item| futures::future::ready(item.is_some()))
                 .filter_map(futures::future::ready)
                 .boxed())
+        }
+        .boxed()
+    }
+
+    fn get_latest(&self) -> BoxFuture<'static, eyre::Result<CertifiedBlock>> {
+        let client = self.provider.clone();
+        async move {
+            tokio::time::timeout(
+                HEARTBEAT_TIMEOUT,
+                TempoConsensusApiClient::get_finalization(&client, Query::Latest).into_future(),
+            )
+            .await
+            .map_err(|_| eyre::eyre!("timed out getting the latest finalization"))?
+            .wrap_err("failed getting the latest finalization")
         }
         .boxed()
     }
