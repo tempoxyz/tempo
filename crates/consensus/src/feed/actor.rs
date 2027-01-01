@@ -66,16 +66,24 @@ impl<TContext: Spawner> Actor<TContext> {
             warn!("finalized tip without a persisted certificate");
             return;
         };
-        let Some(block) = self.marshal.get_block(tip.height).await else {
-            warn!("finalized tip without a persisted block");
-            return;
+        // The certificate still comes from marshal. Reuse the matching body
+        // so the marshal actor need not decode a second copy for every RPC tip.
+        let block = if let Some(block) = self.state.proposal(tip.height, tip.digest) {
+            debug!(target: "tempo_consensus::wire", hash=?tip.digest, "reused proposal for certified feed");
+            block.execution_block()
+        } else {
+            let Some(block) = self.marshal.get_block(tip.height).await else {
+                warn!("finalized tip without a persisted block");
+                return;
+            };
+            block.inner().execution_block()
         };
 
         let certified = CertifiedBlock {
             epoch: tip.round.epoch().get(),
             view: tip.round.view().get(),
             digest: tip.digest.0,
-            block: block.inner().execution_block(),
+            block,
             certificate: hex::encode(finalization.encode()),
         };
 

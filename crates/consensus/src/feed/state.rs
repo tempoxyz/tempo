@@ -1,11 +1,15 @@
 //! Shared state for the feed module.
 
-use crate::alias::marshal;
+use crate::{
+    alias::marshal,
+    consensus::{Block, Digest},
+};
 use alloy_primitives::hex;
 use commonware_codec::Encode;
-use commonware_consensus::types::Height;
+use commonware_consensus::{Heightable as _, types::Height};
+use commonware_cryptography::Digested;
 use parking_lot::RwLock;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use tempo_node::rpc::consensus::{
     CertifiedBlock, ConsensusFeed, ConsensusState, Event, Query, SharedEvent, types::Response,
 };
@@ -26,6 +30,8 @@ const BROADCAST_CHANNEL_SIZE: usize = 128;
 pub(super) struct FeedState {
     /// Latest finalized block.
     pub(super) latest_finalized: Option<CertifiedBlock>,
+    /// The feed must not keep a proposal or its access list alive.
+    proposals: [Weak<Block>; 8],
 }
 
 /// Handle to shared feed state.
@@ -50,6 +56,7 @@ impl FeedStateHandle {
         Self {
             state: Arc::new(RwLock::new(FeedState {
                 latest_finalized: None,
+                proposals: Default::default(),
             })),
             marshal: Arc::new(OnceLock::new()),
             events_tx,
@@ -59,6 +66,26 @@ impl FeedStateHandle {
     /// Set the marshal mailbox for historical finalization lookups. Should only be called once.
     pub(crate) fn set_marshal(&self, marshal: marshal::Mailbox) {
         let _ = self.marshal.set(marshal);
+    }
+
+    /// Remember a benchmark proposal while consensus still holds the body.
+    /// Never wait for an RPC reader on the proposal path.
+    pub(crate) fn remember_proposal(&self, block: &Digested<Block>) {
+        if let Some(mut state) = self.state.try_write() {
+            state.proposals.rotate_right(1);
+            state.proposals[0] = Arc::downgrade(&block.inner_shared());
+        }
+    }
+
+    /// Only reuse the exact block named by the tip. The same height can have
+    /// siblings, and a certificate can arrive after the proposal was dropped.
+    pub(super) fn proposal(&self, height: Height, digest: Digest) -> Option<Arc<Block>> {
+        self.state
+            .read()
+            .proposals
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|block| block.digest() == digest && block.height() == height)
     }
 
     /// Update the latest finalized block and broadcast it to RPC subscribers.
@@ -141,5 +168,73 @@ impl ConsensusFeed for FeedStateHandle {
 
     async fn subscribe(&self) -> Option<broadcast::Receiver<Arc<SharedEvent>>> {
         Some(self.events_tx.subscribe())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::Header;
+    use reth_primitives_traits::SealedBlock;
+    use tempo_primitives::{BlockBody, TempoHeader};
+
+    fn proposal(number: u64, tag: u8) -> Digested<Block> {
+        let sealed = SealedBlock::seal_slow(tempo_primitives::Block {
+            header: TempoHeader {
+                inner: Header {
+                    number,
+                    extra_data: vec![tag].into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            body: BlockBody::default(),
+        });
+        Block::try_from_execution_block(sealed).unwrap().into()
+    }
+
+    #[test]
+    fn a_tip_selects_the_right_sibling_without_retaining_the_body() {
+        let feed = FeedStateHandle::new();
+        let a = proposal(123, 1);
+        let b = proposal(123, 2);
+        let height = a.inner().height();
+        let digest = a.inner().digest();
+        feed.remember_proposal(&b);
+        assert!(feed.proposal(height, digest).is_none());
+        feed.remember_proposal(&a);
+        assert!(feed.proposal(height.next(), digest).is_none());
+        assert!(Arc::ptr_eq(
+            &feed.proposal(height, digest).unwrap(),
+            &a.inner_shared()
+        ));
+        assert!(Arc::ptr_eq(
+            &feed.proposal(height, b.inner().digest()).unwrap(),
+            &b.inner_shared()
+        ));
+
+        drop(a);
+        assert!(feed.proposal(height, digest).is_none());
+    }
+
+    #[test]
+    fn readers_and_eviction_leave_the_archive_as_the_fallback() {
+        let feed = FeedStateHandle::new();
+        let first = proposal(1, 0);
+        let height = first.inner().height();
+        let digest = first.inner().digest();
+        let reader = feed.state.read();
+        feed.remember_proposal(&first);
+        drop(reader);
+        assert!(feed.proposal(height, digest).is_none());
+
+        feed.remember_proposal(&first);
+        let capacity = feed.state.read().proposals.len();
+        for _ in 1..capacity {
+            feed.remember_proposal(&proposal(2, 1));
+        }
+        assert!(feed.proposal(height, digest).is_some());
+        feed.remember_proposal(&proposal(3, 2));
+        assert!(feed.proposal(height, digest).is_none());
     }
 }

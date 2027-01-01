@@ -239,7 +239,7 @@ where
         let (feed, feed_mailbox) = crate::feed::init(
             context.child("feed"),
             marshal_mailbox.clone(),
-            self.feed_state,
+            self.feed_state.clone(),
         );
 
         // Validator gossip is publish-only. Marshal sends durable tips to the
@@ -297,6 +297,7 @@ where
             .map(|terms| terms.elector(self.time_to_collect_notarizations));
         let inner = application::Inner::new(application::Config {
             round_robin: round_robin.clone(),
+            benchmark_feed: round_robin.as_ref().map(|_| self.feed_state),
             scheme_provider: scheme_provider.clone(),
             context: context.child("application"),
             public_key: self.signer.public_key(),

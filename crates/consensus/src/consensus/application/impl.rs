@@ -42,6 +42,7 @@ use crate::{
     consensus::{Digest, block::Block},
     epoch::SchemeProvider,
     executor::DeferredCeremonyOutput,
+    feed::FeedStateHandle,
 };
 
 pub(in crate::consensus) struct Config<TContext> {
@@ -54,6 +55,9 @@ pub(in crate::consensus) struct Config<TContext> {
 
     /// The benchmark schedule, if the next leader is known before notarization.
     pub(in crate::consensus) round_robin: Option<RoundRobin>,
+
+    /// Lets the certified feed reuse benchmark proposals by digest.
+    pub(in crate::consensus) benchmark_feed: Option<FeedStateHandle>,
 
     /// Local signing shares and committee order for each active epoch.
     pub(in crate::consensus) scheme_provider: SchemeProvider,
@@ -81,6 +85,7 @@ pub(in crate::consensus) struct Config<TContext> {
 pub(crate) struct Inner {
     public_key: PublicKey,
     round_robin: Option<RoundRobin>,
+    benchmark_feed: Option<FeedStateHandle>,
     scheme_provider: SchemeProvider,
     epoch_strategy: FixedEpocher,
     /// Shared proposal pacing and execution feedback.
@@ -101,6 +106,7 @@ impl Inner {
         Self {
             public_key: config.public_key,
             round_robin: config.round_robin,
+            benchmark_feed: config.benchmark_feed,
             scheme_provider: config.scheme_provider,
             epoch_strategy: config.epoch_strategy,
             estimator: config.estimator,
@@ -524,7 +530,11 @@ where
             Ok(block) => {
                 let digest = block.digest();
                 info!(proposal.digest = %digest, "constructed proposal");
-                Some(Digested::precomputed(block, digest))
+                let proposal = Digested::precomputed(block, digest);
+                if let Some(feed) = &self.benchmark_feed {
+                    feed.remember_proposal(&proposal);
+                }
+                Some(proposal)
             }
             Err(_logged) => None,
         }
@@ -624,7 +634,7 @@ where
         // Only a boundary block carries a DKG outcome. Compare it after
         // `verify_block`: our outcome reads the parent's state, which the
         // engine has only once it has executed the block.
-        match proposed_outcome {
+        let verified = match proposed_outcome {
             None => true,
             Some(outcome) => {
                 let (parent, ceremony) =
@@ -641,7 +651,11 @@ where
                         .is_ok()
                 }
             }
+        };
+        if verified && let Some(feed) = &self.benchmark_feed {
+            feed.remember_proposal(&block);
         }
+        verified
     }
 }
 
