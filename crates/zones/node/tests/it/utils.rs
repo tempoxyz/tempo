@@ -42,12 +42,13 @@ use tempo_chainspec::{
 };
 use tempo_contracts::{
     precompiles::{
-        ACCOUNT_KEYCHAIN_ADDRESS, IStablecoinDEX, ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS,
-        ZONE_PORTAL_IMPL_ADDRESS, ZONE_VERIFIER_ADDRESS,
+        ACCOUNT_KEYCHAIN_ADDRESS, IStablecoinDEX, ITIP20, ITIP403Registry,
+        InitialZoneFactoryAccount, TIP403_REGISTRY_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS,
+        ZONE_VERIFIER_ADDRESS,
         account_keychain::IAccountKeychain::{
             IAccountKeychainInstance, KeyRestrictions, SignatureType as KeyInfoSignatureType,
         },
-        t15_zone_factory_state,
+        t15_zone_factory_state, t16_zone_factory_state,
     },
     zones::{
         DepositPayload, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, ZONE_OUTBOX_ADDRESS,
@@ -297,8 +298,11 @@ pub(crate) fn forge_bytecode(contract: &str) -> eyre::Result<alloy_primitives::B
     ))
 }
 
-fn install_native_zone_factory(genesis: &mut Genesis, owner: Address) -> eyre::Result<()> {
-    for account in t15_zone_factory_state(owner) {
+fn install_native_zone_factory(
+    genesis: &mut Genesis,
+    accounts: [InitialZoneFactoryAccount; 4],
+) -> eyre::Result<()> {
+    for account in accounts {
         let storage = account
             .storage
             .map(|(slot, value)| BTreeMap::from([(slot.into(), value.into())]));
@@ -2334,6 +2338,11 @@ impl L1TestNode {
         Self::launch(|_| {}, false, Some(TempoHardfork::T15)).await
     }
 
+    /// Start an L1 dev node with every hardfork through T16 active at genesis.
+    pub(crate) async fn start_at_t16() -> eyre::Result<Self> {
+        Self::launch(|_| {}, false, Some(TempoHardfork::T16)).await
+    }
+
     /// Start an L1 dev node, like [`Self::start_with`], whose RPC refuses every state proof
     /// (`eth_getProof` and `eth_getMultiProof`), including proofs at the tip.
     pub(crate) async fn start_without_state_proofs(
@@ -2356,7 +2365,13 @@ impl L1TestNode {
         if let Some(fork) = latest_fork {
             set_tempo_fork(&mut genesis, fork, 0);
         }
-        install_native_zone_factory(&mut genesis, l1_dev_signer().address())?;
+        let owner = l1_dev_signer().address();
+        let accounts = if latest_fork.is_some_and(|fork| fork.is_t16()) {
+            t16_zone_factory_state(owner)
+        } else {
+            t15_zone_factory_state(owner)
+        };
+        install_native_zone_factory(&mut genesis, accounts)?;
         let chain_spec = TempoChainSpec::from_genesis(genesis);
 
         let mut node_config = NodeConfig::new(Arc::new(chain_spec))
@@ -4983,7 +4998,10 @@ impl L1Fixture {
                         .expect("event recipient fixture seed must be admitted");
                 }
                 // The recipient is only known after zone-side decryption.
-                L1Deposit::ZoneVirtual(_) | L1Deposit::Symmetric(_) => {}
+                // A return's recipient is stored on the zone under its fallback nonce.
+                L1Deposit::ZoneVirtual(_)
+                | L1Deposit::Symmetric(_)
+                | L1Deposit::WithdrawalReturn(_) => {}
                 L1Deposit::Deposit(deposit) => {
                     if let Some(decrypted) = zone_precompiles::ecies::decrypt_deposit(
                         &Self::encryption_key(),

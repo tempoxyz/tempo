@@ -112,6 +112,14 @@ fn from_tempo_events<'a>(events: impl IntoIterator<Item = &'a L1PortalEvent>) ->
                     change: BalanceChange::Credit(amount),
                 });
             }
+            // TIP-1167: the withdrawal already left the Portal, so a return only adds a refund.
+            L1PortalEvent::WithdrawalReturned { token, net_amount } => {
+                effects.push(Effect::Liability {
+                    token,
+                    kind: LiabilityKind::ZoneRefund,
+                    change: BalanceChange::Credit(U256::from(net_amount)),
+                });
+            }
             L1PortalEvent::WithdrawalProcessed { .. } => {}
         }
     }
@@ -309,6 +317,57 @@ mod tests {
             state.account(AccountKey::new(token, recipient)),
             Some(amount)
         );
+    }
+
+    #[test]
+    fn withdrawal_return_is_a_zone_refund_until_minted() {
+        let token = Address::repeat_byte(1);
+        let recipient = Address::repeat_byte(2);
+        let mut state = state_with_token(token);
+        state
+            .apply(&[Effect::Liability {
+                token,
+                kind: LiabilityKind::Withdrawal,
+                change: BalanceChange::Credit(U256::from(10)),
+            }])
+            .unwrap();
+        let returned = L1PortalEvent::WithdrawalReturned {
+            token,
+            net_amount: 8,
+        };
+        let processed = L1PortalEvent::WithdrawalProcessed {
+            sender_tag: B256::ZERO,
+            token,
+            amount: 10,
+            callback_success: true,
+        };
+        state
+            .apply(&from_tempo_events([&returned, &processed]))
+            .unwrap();
+        let token_state = state.token(token).unwrap();
+        assert_eq!(token_state.pending_withdrawals, U256::ZERO);
+        assert_eq!(token_state.pending_zone_refunds, U256::from(8));
+
+        let minted = L2BridgeAction::WithdrawalBounceBack {
+            recipient,
+            token,
+            amount: U256::from(8),
+            status: WithdrawalBounceBackStatus::Processed,
+        };
+        state
+            .apply(&zone_effects(
+                &[TokenTransfer {
+                    token,
+                    from: Address::ZERO,
+                    to: recipient,
+                    amount: U256::from(8),
+                }],
+                &[minted],
+            ))
+            .unwrap();
+        let token_state = state.token(token).unwrap();
+        assert_eq!(token_state.pending_zone_refunds, U256::ZERO);
+        assert_eq!(token_state.account_total, U256::from(8));
     }
 
     #[test]

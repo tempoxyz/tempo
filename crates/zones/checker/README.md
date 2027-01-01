@@ -171,6 +171,7 @@ Operational warnings and errors retain their diagnostic fields.
 | `portal_token_enabled` | Authenticated Portal token entered accounting coverage. |
 | `portal_withdrawal_processed` | Authenticated Portal withdrawal and callback result. |
 | `portal_withdrawal_bounce_back` | Authenticated Portal withdrawal bounce-back entered accounting. |
+| `portal_withdrawal_return` | Authenticated Portal withdrawal return entered accounting. |
 | `portal_deposit_bounce_back` | Authenticated processed Portal deposit bounce-back entered accounting. |
 | `portal_deposit_bounce_back_pending` | Authenticated pending Portal deposit bounce-back entered accounting. |
 | `portal_refund_accounted` | Authenticated Portal refund entered accounting. |

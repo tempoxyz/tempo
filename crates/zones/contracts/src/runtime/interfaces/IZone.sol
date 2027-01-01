@@ -105,7 +105,8 @@ enum DepositType {
     WithdrawalBounceBack, // Internal withdrawal bounce-back entry
     Deposit, // User deposit with hidden recipient and memo
     ZoneVirtual, // TIP-1094 TIP-20 transfer to a zone deposit address (T15)
-    SymmetricDeposit // TIP-1196 deposit with a symmetric encrypted payload (T15)
+    SymmetricDeposit, // TIP-1196 deposit with a symmetric encrypted payload (T15)
+    WithdrawalReturn // TIP-1167 funds returned by a withdrawal callback's receiver (T16)
 }
 
 /// @notice TIP-1196 hidden payload: AES-256-CBC ciphertext of `salt || recipient || memo` and a
@@ -151,6 +152,14 @@ struct WithdrawalBounceBackDeposit {
     address token; // TIP-20 token being deposited
     address to;
     uint128 amount;
+}
+
+/// @notice TIP-1167 queue entry for funds a withdrawal callback's receiver returned to the zone
+/// @dev The zone credits the fallback recipient stored under `fallbackNonce` and keeps it stored.
+struct WithdrawalReturnDeposit {
+    address token; // TIP-20 token returned
+    uint64 fallbackNonce; // Resolves to the fallback recipient on the zone
+    uint128 amount; // Net of the deposit fee
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -604,6 +613,17 @@ interface IZonePortal {
         uint64 depositNumber
     );
 
+    /// @notice TIP-1167: a withdrawal callback's receiver returned funds to the zone
+    event WithdrawalReturned(
+        bytes32 indexed newCurrentDepositQueueHash,
+        uint64 indexed fallbackNonce,
+        address indexed receiver,
+        address token,
+        uint128 netAmount,
+        uint128 fee,
+        uint64 depositNumber
+    );
+
     /// @notice TIP-1094: the admin raised the minimum accepted address key version
     event AddressVersionsRetired(uint8 minimumVersion);
 
@@ -745,6 +765,8 @@ interface IZonePortal {
     error InvalidQuorumCertificate();
     error InvalidCallbackTarget();
     error CallbackDidNotReturnToZone();
+    /// @notice No callback is being relayed, or the caller is not its receiver.
+    error NoActiveCallback();
     error AccountNotAllowed(address account);
     error WithdrawalLimitTightened();
     error InvalidWithdrawalLimit();
@@ -834,6 +856,20 @@ interface IZonePortal {
         uint128 amount,
         SymmetricPayload calldata payload,
         address tempoRefundRecipient
+    )
+        external
+        returns (bytes32 newCurrentDepositQueueHash);
+
+    /// @notice TIP-1167: return funds to the source zone of the withdrawal being delivered. The
+    ///         zone credits the withdrawal's fallback recipient.
+    /// @dev Callable only by the receiver of the callback being relayed, any number of times.
+    ///      Charged like a deposit made at that point in the callback.
+    /// @param token TIP-20 token to return; must be enabled with deposits active.
+    /// @param amount Amount pulled from the caller, including the deposit fee.
+    /// @return newCurrentDepositQueueHash The deposit queue hash after the return.
+    function returnToZone(
+        address token,
+        uint128 amount
     )
         external
         returns (bytes32 newCurrentDepositQueueHash);
@@ -1348,6 +1384,23 @@ interface IZoneInbox {
 
     event WithdrawalBounceBackPending(
         address indexed zoneFallbackRecipient, address token, uint128 amount
+    );
+
+    /// @notice TIP-1167: a withdrawal return was credited to the withdrawal's fallback recipient.
+    event WithdrawalReturnProcessed(
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
+    );
+
+    /// @notice TIP-1167: a withdrawal return's mint failed, so it was added to the fallback
+    ///         recipient's refund, claimable with `claimRefund`.
+    event WithdrawalReturnPending(
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
     );
 
     event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);

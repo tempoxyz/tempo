@@ -6,7 +6,8 @@ import {
     DepositType,
     SymmetricDeposit,
     VirtualDeposit,
-    WithdrawalBounceBackDeposit
+    WithdrawalBounceBackDeposit,
+    WithdrawalReturnDeposit
 } from "../interfaces/IZone.sol";
 
 /// @title DepositQueueLib
@@ -19,6 +20,7 @@ import {
 ///      chain includes a type discriminator to distinguish between them:
 ///      - WithdrawalBounceBack: keccak256(abi.encode(DepositType.WithdrawalBounceBack, bounceBack, prevHash))
 ///      - Deposit:              keccak256(abi.encode(DepositType.Deposit, deposit, prevHash))
+///      - WithdrawalReturn:     keccak256(abi.encode(DepositType.WithdrawalReturn, withdrawalReturn, prevHash))
 library DepositQueueLib {
 
     /// @notice Enqueue an internal withdrawal bounce-back into the queue
@@ -77,6 +79,19 @@ library DepositQueueLib {
         returns (bytes32 newHash)
     {
         newHash = keccak256(abi.encode(DepositType.SymmetricDeposit, depositData, currentHash));
+    }
+
+    /// @notice Enqueue a TIP-1167 withdrawal return
+    /// @dev Hash chain: newHash = keccak256(abi.encode(DepositType.WithdrawalReturn, deposit, prevHash))
+    function enqueueWithdrawalReturn(
+        bytes32 currentHash,
+        WithdrawalReturnDeposit memory depositData
+    )
+        internal
+        pure
+        returns (bytes32 newHash)
+    {
+        newHash = keccak256(abi.encode(DepositType.WithdrawalReturn, depositData, currentHash));
     }
 
 }

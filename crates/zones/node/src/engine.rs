@@ -490,7 +490,8 @@ impl ZoneEngine {
                         // symmetric deposits by withholding their opening, both below.
                         L1Deposit::WithdrawalBounceBack(_)
                         | L1Deposit::ZoneVirtual(_)
-                        | L1Deposit::Symmetric(_) => None,
+                        | L1Deposit::Symmetric(_)
+                        | L1Deposit::WithdrawalReturn(_) => None,
                     })
                     .collect::<Vec<_>>()
             });

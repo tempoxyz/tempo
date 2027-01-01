@@ -17,11 +17,12 @@ use alloc::vec::Vec;
 
 use alloy_primitives::{Address, B256, FixedBytes, U256};
 use alloy_sol_types::{SolCall, SolValue, abi::AbiDecoderConfig};
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::zones::{
     DecryptionData, Deposit, DepositType, EnabledToken, IZoneInbox, IZoneOutbox,
     LegacyTempoAdvanced, QueuedDeposit, SymmetricDeposit, SymmetricOpening, TempoAdvanced,
-    VirtualDeposit, WithdrawalBounceBackDeposit, ZoneDepositAddress, ZoneInboxError,
-    ZoneInboxEvent,
+    VirtualDeposit, WithdrawalBounceBackDeposit, WithdrawalReturnDeposit, ZoneDepositAddress,
+    ZoneInboxError, ZoneInboxEvent,
 };
 use tempo_precompiles::{
     PATH_USD_ADDRESS,
@@ -94,7 +95,7 @@ impl ZoneInbox {
 
         let deposit_count = u64::try_from(call.deposits.len())
             .map_err(|_| TempoPrecompileError::under_overflow())?;
-        let deposits = decode_deposits(call.deposits, StorageCtx.spec().is_t15())?;
+        let deposits = decode_deposits(call.deposits, StorageCtx.spec())?;
 
         let mut tempo_state = TempoState::new();
 
@@ -224,6 +225,9 @@ impl ZoneInbox {
                         opening,
                         identity_enforced,
                     )
+                }
+                DecodedQueuedDeposit::WithdrawalReturn(deposit) => {
+                    self.process_withdrawal_return(&outbox, deposit)
                 }
             }?;
         }
@@ -662,6 +666,39 @@ impl ZoneInbox {
         Ok(())
     }
 
+    /// Credits a TIP-1167 withdrawal return to its withdrawal's fallback recipient, which stays
+    /// stored because a callback may return more than once.
+    fn process_withdrawal_return(
+        &mut self,
+        outbox: &ZoneOutbox,
+        deposit: WithdrawalReturnDeposit,
+    ) -> ZoneResult<()> {
+        let WithdrawalReturnDeposit {
+            token,
+            fallbackNonce,
+            amount,
+        } = deposit;
+        let recipient = outbox.resolve_fallback_recipient(fallbackNonce)?;
+        if self.try_mint(token, recipient, amount)? {
+            self.emit_event(ZoneInboxEvent::withdrawal_return_processed(
+                recipient,
+                fallbackNonce,
+                token,
+                amount,
+            ))?;
+        } else {
+            let slot = self.withdrawal_bounce_backs[token][recipient].slot();
+            Slot::<U256>::new(slot, self.address).sinc(U256::from(amount))?;
+            self.emit_event(ZoneInboxEvent::withdrawal_return_pending(
+                recipient,
+                fallbackNonce,
+                token,
+                amount,
+            ))?;
+        }
+        Ok(())
+    }
+
     /// Mint with Solidity `try/catch` semantics: ordinary reverts are caught while fatal and
     /// out-of-gas failures abort the outer Inbox call.
     fn try_mint(&mut self, token: Address, to: Address, amount: u128) -> ZoneResult<bool> {
@@ -805,6 +842,7 @@ enum DecodedQueuedDeposit {
     /// TIP-1196 deposit, opened by the sequencer. The queue entry's `rejected` flag is ignored:
     /// an unopened opening already bounces it.
     Symmetric(SymmetricDeposit),
+    WithdrawalReturn(WithdrawalReturnDeposit),
 }
 
 impl DecodedQueuedDeposit {
@@ -815,7 +853,7 @@ impl DecodedQueuedDeposit {
             Self::Deposit(_) | Self::Symmetric(_) => true,
             // A rejected virtual deposit is refunded without being resolved.
             Self::ZoneVirtual { rejected, .. } => !rejected,
-            Self::WithdrawalBounceBack(_) => false,
+            Self::WithdrawalBounceBack(_) | Self::WithdrawalReturn(_) => false,
         }
     }
 
@@ -833,15 +871,19 @@ impl DecodedQueuedDeposit {
             Self::Symmetric(deposit) => {
                 (DepositType::SymmetricDeposit, deposit.clone(), tail).abi_encode_params()
             }
+            Self::WithdrawalReturn(deposit) => {
+                (DepositType::WithdrawalReturn, deposit.clone(), tail).abi_encode_params()
+            }
         };
         StorageCtx::default().keccak256(&encoded)
     }
 }
 
-/// Decodes queued deposits. Zone virtual and symmetric deposits only exist from T15.
+/// Decodes queued deposits. Zone virtual and symmetric deposits only exist from T15, and
+/// withdrawal returns from T16.
 fn decode_deposits(
     deposits: Vec<QueuedDeposit>,
-    t15: bool,
+    spec: TempoHardfork,
 ) -> ZoneResult<Vec<DecodedQueuedDeposit>> {
     // Nested deposits must match their canonical L1 event encoding on every hardfork.
     let config = AbiDecoderConfig::new().strict(true);
@@ -859,13 +901,17 @@ fn decode_deposits(
                     Deposit::abi_decode_with_config(&queued.depositData, config)
                         .map(DecodedQueuedDeposit::Deposit)
                 }
-                DepositType::ZoneVirtual if t15 => {
+                DepositType::ZoneVirtual if spec.is_t15() => {
                     VirtualDeposit::abi_decode_with_config(&queued.depositData, config)
                         .map(|deposit| DecodedQueuedDeposit::ZoneVirtual { deposit, rejected })
                 }
-                DepositType::SymmetricDeposit if t15 => {
+                DepositType::SymmetricDeposit if spec.is_t15() => {
                     SymmetricDeposit::abi_decode_with_config(&queued.depositData, config)
                         .map(DecodedQueuedDeposit::Symmetric)
+                }
+                DepositType::WithdrawalReturn if spec.is_t16() => {
+                    WithdrawalReturnDeposit::abi_decode_with_config(&queued.depositData, config)
+                        .map(DecodedQueuedDeposit::WithdrawalReturn)
                 }
                 _ => return Err(ZonePrecompileError::MalformedCalldata),
             }

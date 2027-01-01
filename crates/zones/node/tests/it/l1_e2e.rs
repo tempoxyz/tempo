@@ -13,10 +13,12 @@ use crate::utils::{
     spawn_sequencer_with_config, start_real_p2p_cluster, wait_all_at,
 };
 use alloy::{
-    primitives::{Address, B256, Bytes, U256},
+    network::TransactionBuilder as _,
+    primitives::{Address, B256, Bytes, U256, hex},
     providers::Provider,
+    rpc::types::TransactionRequest,
     signers::SignerSync as _,
-    sol_types::{SolCall, SolStruct as _},
+    sol_types::{SolCall, SolError as _, SolStruct as _},
 };
 use alloy_consensus::Transaction;
 use eyre::WrapErr as _;
@@ -840,6 +842,100 @@ async fn test_open_mode_unlisted_account_roundtrip() -> eyre::Result<()> {
     )
     .await?;
 
+    Ok(())
+}
+
+/// TIP-1167: funds a callback's receiver returns with `returnToZone` are credited to the account that
+/// withdrew, which the receiver only knows by the withdrawal's fallback nonce.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_callback_return_credits_withdrawing_account() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let l1 = L1TestNode::start_at_t16().await?;
+    let portal_address = l1.deploy_zone().await?;
+    let zone = ZoneTestNode::start_from_l1(&l1, portal_address).await?;
+    zone.wait_for_l2_tempo_finalized(0, L1_TIMEOUT).await?;
+
+    let mut account = ZoneAccount::from_l1_and_zone(&l1, &zone, portal_address);
+    l1.fund_user(account.address(), 5_000_000).await?;
+    account.deposit(5_000_000, L1_TIMEOUT, &zone).await?;
+
+    // Approves the portal for the withdrawn amount and returns all of it, reverting on failure:
+    //   token.approve(portal, amount); portal.returnToZone(token, amount); return msg.sig;
+    let runtime = [
+        &hex!("63")[..],
+        &ITIP20::approveCall::SELECTOR,
+        &hex!("60e01b5f526024356004526084356024525f5f60445f5f6064355af15063"),
+        &ZonePortal::returnToZoneCall::SELECTOR,
+        &hex!("60e01b5f526064356004525f5f60445f5f6024355af1604357"),
+        &hex!("5f5ffd5b5f3560e01c60e01b5f5260205ff3"),
+    ]
+    .concat();
+    // Copies the runtime that follows these nine bytes to memory and returns it.
+    let mut deployment = vec![0x60, u8::try_from(runtime.len())?];
+    deployment.extend_from_slice(&hex!("8060095f395ff3"));
+    deployment.extend_from_slice(&runtime);
+    let receipt = l1
+        .dev_provider()
+        .send_transaction(TransactionRequest::default().with_deploy_code(deployment))
+        .await?
+        .get_receipt()
+        .await?;
+    eyre::ensure!(receipt.status(), "receiver deployment failed");
+    let receiver = receipt.contract_address.expect("deployment has an address");
+    zone.set_gateway(receiver, true).await?;
+
+    let amount = 1_000_000u128;
+    let mut args = WithdrawalArgs::new(amount);
+    args.to = Some(receiver);
+    args.gas_limit = 1_000_000;
+    args.zone_fallback_recipient = Some(receiver);
+    let error = account
+        .simulate_withdraw_with(args.clone())
+        .await
+        .expect_err("a callback withdrawal named another fallback recipient");
+    assert!(
+        format!("{error:?}").contains(&hex::encode(
+            IZoneOutbox::InvalidFallbackRecipient::SELECTOR
+        )),
+        "{error:?}"
+    );
+
+    args.zone_fallback_recipient = None;
+    account.withdraw_with(args).await?;
+    let balance = zone
+        .balance_of(ZONE_TOKEN_ADDRESS, account.address())
+        .await?;
+    let _sequencer = spawn_sequencer(&l1, &zone, portal_address, l1.dev_signer()).await;
+    assert!(
+        l1.wait_for_withdrawal_processed_status(
+            portal_address,
+            receiver,
+            PATH_USD_ADDRESS,
+            amount,
+            Duration::from_secs(60),
+        )
+        .await?,
+        "the returning callback bounced"
+    );
+
+    let returns = ZonePortal::new(portal_address, l1.provider())
+        .WithdrawalReturned_filter()
+        .from_block(0)
+        .query()
+        .await?;
+    let [(returned, _)] = returns.as_slice() else {
+        eyre::bail!("expected one return, got {returns:?}");
+    };
+    assert_eq!(returned.receiver, receiver);
+    assert_eq!(returned.netAmount + returned.fee, amount);
+    zone.wait_for_balance(
+        ZONE_TOKEN_ADDRESS,
+        account.address(),
+        balance + U256::from(returned.netAmount),
+        Duration::from_secs(60),
+    )
+    .await?;
     Ok(())
 }
 

@@ -167,8 +167,41 @@ impl SymmetricDeposit {
     }
 }
 
+/// TIP-1167 funds a withdrawal callback's receiver returned to the zone, extracted from L1.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WithdrawalReturnDeposit {
+    /// TIP-20 token being returned to the zone.
+    pub token: Address,
+    /// Fallback nonce of the withdrawal, which the zone resolves to its recipient.
+    pub fallback_nonce: u64,
+    /// Net amount queued (fee already deducted on L1).
+    pub amount: u128,
+    /// Fee paid on L1.
+    pub fee: u128,
+}
+
+impl WithdrawalReturnDeposit {
+    /// Create a withdrawal return from its portal event.
+    pub fn from_event(event: WithdrawalReturned) -> Self {
+        Self {
+            token: event.token,
+            fallback_nonce: event.fallbackNonce,
+            amount: event.netAmount,
+            fee: event.fee,
+        }
+    }
+
+    fn to_abi(&self) -> abi::WithdrawalReturnDeposit {
+        abi::WithdrawalReturnDeposit {
+            token: self.token,
+            fallbackNonce: self.fallback_nonce,
+            amount: self.amount,
+        }
+    }
+}
+
 /// A queue entry from L1: an internal withdrawal bounce-back, an encrypted user deposit, a
-/// TIP-1094 virtual deposit, or a TIP-1196 symmetric deposit.
+/// TIP-1094 virtual deposit, a TIP-1196 symmetric deposit, or a TIP-1167 withdrawal return.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum L1Deposit {
     /// An internal withdrawal bounce-back.
@@ -179,6 +212,8 @@ pub enum L1Deposit {
     ZoneVirtual(VirtualDeposit),
     /// A TIP-1196 deposit the sequencer opens with its symmetric key.
     Symmetric(SymmetricDeposit),
+    /// Funds a withdrawal callback's receiver returned. It needs no sequencer decryption.
+    WithdrawalReturn(WithdrawalReturnDeposit),
 }
 
 impl L1Deposit {
@@ -226,6 +261,11 @@ impl L1Deposit {
                 rejected: false,
                 depositData: d.to_abi().abi_encode().into(),
             },
+            Self::WithdrawalReturn(d) => abi::QueuedDeposit {
+                depositType: abi::DepositType::WithdrawalReturn,
+                rejected: false,
+                depositData: d.to_abi().abi_encode().into(),
+            },
         }
     }
 
@@ -270,6 +310,9 @@ impl L1Deposit {
             ),
             Self::Symmetric(d) => keccak256(
                 (abi::DepositType::SymmetricDeposit, d.to_abi(), prev_hash).abi_encode_params(),
+            ),
+            Self::WithdrawalReturn(d) => keccak256(
+                (abi::DepositType::WithdrawalReturn, d.to_abi(), prev_hash).abi_encode_params(),
             ),
         }
     }

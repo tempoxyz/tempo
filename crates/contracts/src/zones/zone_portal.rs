@@ -164,6 +164,16 @@ crate::sol! {
             bool hasMemo,
             bytes32 memo
         );
+        /// TIP-1167: a withdrawal callback's receiver returned funds to the zone.
+        event WithdrawalReturned(
+            bytes32 indexed newCurrentDepositQueueHash,
+            uint64 indexed fallbackNonce,
+            address indexed receiver,
+            address token,
+            uint128 netAmount,
+            uint128 fee,
+            uint64 depositNumber
+        );
         event AddressVersionsRetired(uint8 minimumVersion);
 
         /// TIP-1196: a deposit with a symmetric encrypted payload was queued.
@@ -336,6 +346,7 @@ crate::sol! {
         error SequencerConfigurationUnchanged();
         error InvalidQuorumCertificate();
         error CallbackDidNotReturnToZone();
+        error NoActiveCallback();
         error InvalidBouncebackRecipient();
         error AddressVersionRetired(uint8 version);
         error InvalidVersionRetirement(uint8 minimumVersion);
@@ -371,6 +382,9 @@ crate::sol! {
             bool hasMemo,
             bytes32 memo
         ) external returns (bytes32 newCurrentDepositQueueHash);
+        /// TIP-1167: return funds to the source zone of the withdrawal being delivered. Callable
+        /// only by the receiver of the callback being relayed. Active from T16.
+        function returnToZone(address token, uint128 amount) external returns (bytes32 newCurrentDepositQueueHash);
         function minimumAddressVersion() external view returns (uint8);
         function retireAddressVersionsBelow(uint8 minimumVersion) external;
         function hasRole(address account, Role role) external view returns (bool);

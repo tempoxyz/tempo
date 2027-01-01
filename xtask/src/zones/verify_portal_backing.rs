@@ -256,13 +256,30 @@ async fn pending_deposit_liability<P: Provider<TempoNetwork>>(
         .query()
         .await
         .wrap_err("failed scanning ZonePortal DepositMade events")?;
+    // TIP-1167: a withdrawal return escrows new backing like a deposit.
+    let returns = portal
+        .WithdrawalReturned_filter()
+        .select(from_block..=to_block)
+        .chunked()
+        .chunk_size(LOG_QUERY_BLOCK_CHUNK)
+        .query()
+        .await
+        .wrap_err("failed scanning ZonePortal WithdrawalReturned events")?;
 
     deposits
         .into_iter()
-        .filter(|(event, _)| event.token == token && event.depositNumber > zone_processed_deposits)
-        .try_fold(U256::ZERO, |total, (event, _)| {
+        .map(|(event, _)| (event.token, event.depositNumber, event.netAmount))
+        .chain(
+            returns
+                .into_iter()
+                .map(|(event, _)| (event.token, event.depositNumber, event.netAmount)),
+        )
+        .filter(|(event_token, number, _)| {
+            *event_token == token && *number > zone_processed_deposits
+        })
+        .try_fold(U256::ZERO, |total, (_, _, net_amount)| {
             total
-                .checked_add(U256::from(event.netAmount))
+                .checked_add(U256::from(net_amount))
                 .ok_or_else(|| eyre::eyre!("pending deposit total overflow"))
         })
 }
@@ -487,6 +504,15 @@ async fn inbox_refund_liability<P: Provider<TempoNetwork>>(
         .query()
         .await
         .wrap_err("failed scanning ZoneInbox WithdrawalBounceBackPending events")?;
+    // TIP-1167: a withdrawal return whose mint failed is parked in the same registry.
+    let pending_returns = inbox
+        .WithdrawalReturnPending_filter()
+        .select(from_block..=to_block)
+        .chunked()
+        .chunk_size(LOG_QUERY_BLOCK_CHUNK)
+        .query()
+        .await
+        .wrap_err("failed scanning ZoneInbox WithdrawalReturnPending events")?;
     let claimed = inbox
         .RefundClaimed_filter()
         .select(from_block..=to_block)
@@ -498,10 +524,16 @@ async fn inbox_refund_liability<P: Provider<TempoNetwork>>(
 
     let pending_total = pending
         .into_iter()
-        .filter(|(event, _)| event.token == token)
-        .try_fold(U256::ZERO, |total, (event, _)| {
+        .map(|(event, _)| (event.token, event.amount))
+        .chain(
+            pending_returns
+                .into_iter()
+                .map(|(event, _)| (event.token, event.amount)),
+        )
+        .filter(|(event_token, _)| *event_token == token)
+        .try_fold(U256::ZERO, |total, (_, amount)| {
             total
-                .checked_add(U256::from(event.amount))
+                .checked_add(U256::from(amount))
                 .ok_or_else(|| eyre::eyre!("Inbox pending refund total overflow"))
         })?;
     let claimed_total = claimed
