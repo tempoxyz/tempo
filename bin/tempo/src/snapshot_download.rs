@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use clap::{ArgMatches, FromArgMatches, Parser};
+use clap::{ArgMatches, FromArgMatches, Parser, parser::ValueSource};
 use eyre::{Context as _, OptionExt, bail, ensure};
 use futures::TryStreamExt;
 use reth_cli_commands::download::{
@@ -32,7 +32,8 @@ const ARCHIVE_READ_TIMEOUT: Duration = Duration::from_secs(60);
     about = "Downloads snapshot archives produced by `tempo snapshot-manifest`.",
     mut_arg("force", |arg| arg.help(
         "Overwrite existing snapshot data by removing db, rocksdb, static_files, reth.toml, and the consensus directory."
-    ))
+    )),
+    mut_arg("url", |arg| arg.hide(true))
 )]
 pub(crate) struct Args {
     #[command(flatten)]
@@ -60,6 +61,12 @@ pub(crate) fn run_with_runner(matches: &ArgMatches, runner: CliRunner) -> eyre::
 
     let force = matches.get_one::<bool>("force").copied().unwrap_or(false);
 
+    // Single-archive mode has no manifest, so its download can never include consensus state.
+    ensure!(
+        !matches.contains_id("url"),
+        "`--url` is not supported: consensus snapshots require --manifest-url or --manifest-path"
+    );
+
     // TODO: remove after snapshot callers stop passing `--skip-consensus`.
     // Stderr, so `--print-plan-json` keeps stdout to the plan JSON alone.
     if args.skip_consensus.is_some() {
@@ -81,6 +88,25 @@ pub(crate) fn run_with_runner(matches: &ArgMatches, runner: CliRunner) -> eyre::
 
             plan.write_json(io::stdout().lock())?;
             return Ok(());
+        }
+
+        // `--force` and `--prune-unlisted` remove data inside `execute`, before Tempo sees the
+        // manifest. Runs without `-y`, a preset, or a `--with-*` flag are not checked, because
+        // `plan` would open Reth's component selector a second time.
+        let removes_data = force || matches.get_flag("prune_unlisted");
+        let selects_components = matches.ids().any(|id| {
+            let id = id.as_str();
+            (matches!(id, "non_interactive" | "minimal" | "full" | "archive")
+                || id.starts_with("with_"))
+                && matches.value_source(id) == Some(ValueSource::CommandLine)
+        });
+        if removes_data && selects_components {
+            let (_, prepared) = args
+                .inner
+                .plan()
+                .await
+                .wrap_err("failed to plan execution layer download")?;
+            load_consensus_manifest(&prepared.manifest)?;
         }
 
         info!("running execution layer download...");
@@ -527,6 +553,7 @@ mod tests {
 
     use alloy_primitives::B256;
     use clap::CommandFactory;
+    use test_case::test_case;
 
     fn write_test_archive(bytes: &[u8]) -> tempfile::NamedTempFile {
         let archive_file = tempfile::NamedTempFile::new().unwrap();
@@ -658,6 +685,88 @@ mod tests {
 
         assert!(args.inner.prints_plan_json());
         assert_eq!(args.skip_consensus, Some(false));
+    }
+
+    #[test_case("--manifest-path", "--force", "-y", "missing consensus in manifest")]
+    #[test_case(
+        "--manifest-path",
+        "--force",
+        "--with-txs",
+        "missing consensus in manifest"
+    )]
+    #[test_case(
+        "--manifest-path",
+        "--prune-unlisted",
+        "--minimal",
+        "missing consensus in manifest"
+    )]
+    // `--url` is rejected with or without `--force`; this row checks it runs before the clear.
+    #[test_case("--url", "--force", "--minimal", "`--url` is not supported")]
+    fn download_fails_before_removing_datadir(
+        source_flag: &str,
+        removal_flag: &str,
+        selection_flag: &str,
+        expected_error: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().join("data");
+        let previous = datadir.join("db").join("previous");
+        fs::create_dir_all(previous.parent().unwrap()).unwrap();
+        fs::write(&previous, b"old").unwrap();
+        // Reth accepts this manifest, but it has no consensus extension.
+        let manifest = dir.path().join("manifest.json");
+        fs::write(
+            &manifest,
+            r#"{"block":0,"chain_id":4217,"storage_version":2,"timestamp":0,"components":{}}"#,
+        )
+        .unwrap();
+        let matches = Args::command()
+            .try_get_matches_from([
+                "download",
+                source_flag,
+                manifest.to_str().unwrap(),
+                "--datadir",
+                datadir.to_str().unwrap(),
+                removal_flag,
+                selection_flag,
+            ])
+            .unwrap();
+
+        let err = run_with_runner(&matches, CliRunner::try_default_runtime().unwrap()).unwrap_err();
+
+        assert_eq!(fs::read(&previous).unwrap(), b"old");
+        assert!(format!("{err:#}").contains(expected_error), "{err:#}");
+    }
+
+    #[test]
+    fn args_define_reth_flag_ids_read_by_run_with_runner() {
+        let command = Args::command();
+        for id in [
+            "url",
+            "force",
+            "prune_unlisted",
+            "non_interactive",
+            "minimal",
+            "full",
+            "archive",
+            "with_txs",
+            "with_receipts",
+            "with_state_history",
+            "with_senders",
+            "with_rocksdb",
+        ] {
+            assert!(
+                command.get_arguments().any(|arg| arg.get_id() == id),
+                "reth no longer defines `{id}`"
+            );
+        }
+    }
+
+    #[test]
+    fn help_hides_url() {
+        let help = Args::command().render_long_help().to_string();
+
+        assert!(!help.contains("--url"));
     }
 
     #[test]
