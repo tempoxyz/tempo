@@ -291,7 +291,7 @@ use std::{
     },
     time::Duration,
 };
-use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
+use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt, test_utils::CallBuilderExt};
 use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
     spec::{TEMPO_T1_BASE_FEE, TempoChainSpec},
@@ -304,6 +304,8 @@ use tempo_contracts::precompiles::{
 use tempo_node::{node::TempoNode, rpc::error::TempoEthApiError};
 use tempo_payload_types::{TempoBuiltPayload, TempoPayloadAttributes};
 use tempo_precompiles::{PATH_USD_ADDRESS, TIP20_FACTORY_ADDRESS, tip20::ISSUER_ROLE};
+
+mod exit;
 
 /// Creates a test TIP20 token with issuer role granted to the caller
 pub(crate) async fn setup_test_token<P>(
@@ -326,9 +328,7 @@ where
         )
         .from(caller)
         .gas(5_000_000)
-        .send()
-        .await?
-        .get_receipt()
+        .mined()
         .await?;
     let event = ITIP20Factory::TokenCreated::decode_log(&receipt.logs()[1].inner).unwrap();
 
@@ -340,9 +340,7 @@ where
         .grantRole(ISSUER_ROLE, caller)
         .from(caller)
         .gas(1_000_000)
-        .send()
-        .await?
-        .get_receipt()
+        .mined()
         .await?;
 
     Ok(token)
@@ -441,6 +439,7 @@ pub(crate) fn tempo_test_setup(
     num_nodes: usize,
     chain_spec: Arc<TempoChainSpec>,
 ) -> E2ETestSetupBuilder<TempoNode> {
+    exit::skip_static_destructors();
     E2ETestSetupBuilder::new_with_attributes_generator(num_nodes, chain_spec, |timestamp| {
         TempoPayloadAttributes::new(None, timestamp, 0, Bytes::new(), None)
     })
@@ -623,7 +622,6 @@ impl TestNodeBuilder {
         let hardfork = chain_spec.tempo_hardfork_at(0);
 
         let (node, _wallet) = tempo_test_setup(1, Arc::new(chain_spec))
-            .with_dev_mode(true)
             .build_single()
             .await?;
 
@@ -650,7 +648,6 @@ impl TestNodeBuilder {
         let chain_spec = self.build_chain_spec()?;
 
         let (nodes, _wallet) = tempo_test_setup(self.node_count, Arc::new(chain_spec))
-            .with_dev_mode(true)
             .build()
             .await?;
 

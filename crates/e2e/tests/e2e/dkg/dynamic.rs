@@ -24,7 +24,7 @@ fn validator_is_added_to_a_set_of_two() {
 fn validator_is_added_to_a_set_of_four() {
     AssertValidatorIsAdded {
         how_many_initial: 4,
-        epoch_length: 40,
+        epoch_length: 20,
     }
     .run();
 }
@@ -42,7 +42,7 @@ fn validator_is_removed_from_set_of_two() {
 fn validator_is_removed_from_set_of_four() {
     AssertValidatorIsRemoved {
         how_many_initial: 4,
-        epoch_length: 40,
+        epoch_length: 20,
     }
     .run();
 }

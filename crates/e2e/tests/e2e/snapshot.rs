@@ -199,19 +199,22 @@ fn can_restart_after_joining_from_snapshot() {
         );
 
         wait_for_metrics_with_interval(&context, SNAPSHOT_RESTART_POLL_INTERVAL, |metrics| {
+            // Since the snapshot does not include secret material, there's an epoch's
+            // worth of downtime before the replacement enters/participates.
+            let caught_up = metrics
+                .for_scope(&replacement)
+                .latest_consensus_epoch()
+                .is_some_and(|epoch| epoch > 0)
+                && metrics.consensus_at_epoch(last_epoch_before_stop + 2) == 4;
+
+            // One poll can observe both: on a loaded machine epochs pass between two polls.
             assert!(
-                metrics.consensus_before_epoch(last_epoch_before_stop + 4),
+                caught_up || metrics.consensus_before_epoch(last_epoch_before_stop + 4),
                 "network advanced 4 epochs before without the new \
                 validator catching up; there is likely a bug",
             );
 
-            // Since the snapshot does not include secret material, there's an epoch's
-            // worth of downtime before the replacement enters/participates.
-            metrics
-                .for_scope(&replacement)
-                .latest_consensus_epoch()
-                .is_some_and(|epoch| epoch > 0)
-                && metrics.consensus_at_epoch(last_epoch_before_stop + 2) == 4
+            caught_up
         })
         .await;
 

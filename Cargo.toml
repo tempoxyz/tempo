@@ -106,9 +106,32 @@ opt-level = 3
 [profile.dev.package.ml-dsa]
 opt-level = 3
 
-# SLH-DSA-SHAKE-128s's Keccak code is all #[inline], so it compiles at the opt-level of the crate
+# SLH-DSA-SHAKE-128s's Keccak permutation is generic, so it compiles at the opt-level of the crate
 # that instantiates SLH-DSA, which is tempo-primitives: unoptimized, one signature takes minutes.
 [profile.dev.package.tempo-primitives]
+opt-level = 3
+
+# The permutation's lane rotation is neither generic nor #[inline]: unoptimized, it is an
+# out-of-line call made 696 times per permutation.
+[profile.dev.package.keccak]
+opt-level = 3
+
+# Test accounts come from a mnemonic, whose word lookup compares all 2048 words in constant time:
+# unoptimized, deriving one key takes 75ms.
+[profile.dev.package.coins-bip39]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.k256]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+# The DKG signs its dealer logs and player acks with ed25519.
+[profile.dev.package.curve25519-dalek]
 opt-level = 3
 
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.

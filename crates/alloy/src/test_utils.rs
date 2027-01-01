@@ -14,6 +14,6 @@ pub trait CallBuilderExt<N: Network> {
 
 impl<P: Provider<N>, D: CallDecoder + Sync, N: Network> CallBuilderExt<N> for CallBuilder<P, D, N> {
     async fn mined(&self) -> alloy_contract::Result<N::ReceiptResponse> {
-        Ok(self.send().await?.get_receipt().await?)
+        self.send_sync().await
     }
 }

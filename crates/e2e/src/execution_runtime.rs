@@ -994,6 +994,9 @@ pub async fn launch_execution_node<P: AsRef<Path>>(
             c.engine.suppress_persistence_during_build = true;
             c.engine.share_sparse_trie_with_payload_builder =
                 share_sparse_trie_with_payload_builder;
+            // In MiB. Each node allocates the cache up front, 4 GiB by default.
+            c.engine.cross_block_cache_size = 1;
+            c.debug.lazy_kzg_settings = true;
             c
         });
 

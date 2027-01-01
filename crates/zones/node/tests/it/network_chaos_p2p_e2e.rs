@@ -1079,8 +1079,8 @@ async fn assert_isolation_recovers(
     };
     for index in lagging {
         eyre::ensure!(
-            cluster.nodes[*index].provider().get_block_number().await? < target,
-            "isolated node {index} reached block {target} without a P2P connection"
+            cluster.nodes[*index].provider().get_block_number().await? <= outage_start,
+            "isolated node {index} advanced past block {outage_start} without a P2P connection"
         );
     }
 
@@ -1230,6 +1230,9 @@ async fn test_follower_keeps_up_with_high_l1_latency() -> eyre::Result<()> {
     follower_l1.pause_upstream_to_client(true);
 
     cluster.nodes[0]
+        .wait_for_tempo_block_number(target_anchor, NETWORK_TIMEOUT)
+        .await?;
+    cluster.nodes[2]
         .wait_for_tempo_block_number(target_anchor, NETWORK_TIMEOUT)
         .await?;
     let target_head = cluster.nodes[0].provider().get_block_number().await?;
