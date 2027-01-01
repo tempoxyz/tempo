@@ -61,14 +61,14 @@ impl FeeSlots {
 /// The input cache includes reads on reverted paths and untracked protocol lookups.
 pub(super) fn import(
     cache: &mut Cache,
-    reads: super::Inputs,
+    reads: &mut super::Inputs,
     tx: &BestTransaction,
     result: Option<TempoTxResult>,
     actions: Option<&[StorageAction]>,
     reason: &mut usize,
 ) -> Option<TempoTxResult> {
     let mut valid = true;
-    for (address, info) in reads.accounts {
+    for (address, info) in reads.accounts.drain(..) {
         match cache.accounts.entry(address) {
             Entry::Vacant(entry) => {
                 entry.insert(info);
@@ -79,8 +79,9 @@ pub(super) fn import(
         }
     }
     let mut conflicts = Vec::new();
-    let mut slots = reads.slots.into_iter();
-    for (address, count) in reads.storage {
+    // Keep the slot keys and their original values for a possible worker retry.
+    let mut slots = reads.slots.iter().copied();
+    for &(address, count) in &reads.storage {
         let view = cache.storage.entry(address).or_default();
         for (key, observed) in slots.by_ref().take(count) {
             let current = if view.wiped {
@@ -100,8 +101,8 @@ pub(super) fn import(
     }
     // These are immutable within a parent: hashes name code, and the hash of the
     // parent fixes all headers in the BLOCKHASH window.
-    cache.contracts.extend(reads.contracts);
-    cache.block_hashes.extend(reads.block_hashes);
+    cache.contracts.extend(reads.contracts.drain(..));
+    cache.block_hashes.extend(reads.block_hashes.drain(..));
     *reason = if valid { 2 } else { 1 };
     if !valid || conflicts.len() > 8 {
         return None;
@@ -115,7 +116,7 @@ pub(super) fn import(
         *reason = 5;
         let actions = actions?;
         *reason = 6;
-        let FeeSlots { payer, fee_token, custody, balance, payout } = reads.fees?;
+        let FeeSlots { payer, fee_token, custody, balance, payout } = reads.fees.take()?;
         for slot in conflicts {
             let protocol = (slot.address == fee_token && slot.key == custody)
                 || (slot.address == TIP_FEE_MANAGER_ADDRESS && slot.key == payout);
@@ -429,8 +430,9 @@ mod tests {
         executor
     }
 
-    #[test]
-    fn fee_rebase_matches_serial_execution() {
+    #[test_case(false)]
+    #[test_case(true)]
+    fn fee_rebase_matches_serial_execution(redirect: bool) {
         let (config, parent, cache, [funding, sponsored, observer]) = fee_fixture();
         let provider = NoopProvider::<TempoChainSpec, TempoPrimitives>::new(DEV.clone());
         let env = config.next_evm_env(&parent.header, &parent.attrs).unwrap();
@@ -444,7 +446,12 @@ mod tests {
         let mut worker = crate::quitter::WorkerState::default();
         let mut speculate = |tx: &BestTransaction| {
             let mut work = None;
-            execute_batch(
+            let prediction = if redirect {
+                Prediction::Redirect(Queue::default(), snapshot.clone())
+            } else {
+                Prediction::Window(Queue::default(), snapshot.clone())
+            };
+            let mut buffered = execute_batch(
                 &mut worker,
                 &provider,
                 &parent,
@@ -452,29 +459,38 @@ mod tests {
                 &env,
                 vec![tx.clone()],
                 &AtomicBool::new(false),
-                Prediction::Independent {
-                    prefix: Queue::default(),
-                    snapshot: Some(snapshot.clone()),
-                },
+                prediction,
                 |item| {
                     work = Some(item);
                     true
                 },
             )
             .unwrap();
-            let work = work.unwrap();
+            let work = if redirect {
+                assert!(work.is_none());
+                assert_eq!(buffered.len(), 1);
+                buffered.pop().unwrap()
+            } else {
+                assert!(buffered.is_empty());
+                work.unwrap()
+            };
             assert!(work.result.as_ref().unwrap().result().status);
             work
         };
-        let try_import = |cache: &mut Cache, work: Work| {
+        let try_import = |cache: &mut Cache, mut work: Work| {
             let mut reason = 0;
             let result = import(
                 cache,
-                work.reads,
+                &mut work.reads,
                 &work.tx,
                 work.result,
                 work.actions.as_deref(),
                 &mut reason,
+            );
+            assert!(!work.reads.slots.is_empty());
+            assert_eq!(
+                work.reads.slots.len(),
+                work.reads.storage.iter().map(|(_, n)| n).sum::<usize>()
             );
             (result, reason)
         };

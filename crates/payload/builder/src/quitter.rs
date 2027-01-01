@@ -1274,7 +1274,7 @@ where
         // Order by eligibility, then FIFO. A repeatedly divergent transaction must
         // not pin a higher-tipped retry behind it just because it arrived first.
         let mut retries = BTreeMap::new();
-        let mut diverted = VecDeque::new();
+        let mut diverted = VecDeque::<(BestTransaction, Inputs)>::new();
         const WINDOW: usize = 24;
         let mut chain = VecDeque::<(BestTransaction, Inputs)>::new();
         let mut chain_busy = false;
@@ -1369,16 +1369,21 @@ where
                 let chained =
                     !chain_busy && !chain.is_empty() && (chain.len() >= WINDOW || inflight == 0);
                 let retry = !chained && !diverted.is_empty();
-                let mut snapshot = None;
                 let mut batch = Vec::new();
-                if chained {
-                    batch.reserve(WINDOW);
-                    chain_busy = true;
-                    chain_start = Instant::now();
-                    chain_windows += 1;
-                    let mut overlay = mem::take(&mut previous);
+                let prediction = if chained || retry {
+                    // A redirected batch already knows most of its read set. Copy those
+                    // slots from the ordered prefix once, not under the writer lock per SLOAD.
+                    let (pending, limit, mut overlay) = if chained {
+                        chain_busy = true;
+                        chain_start = Instant::now();
+                        chain_windows += 1;
+                        (&mut chain, WINDOW, mem::take(&mut previous))
+                    } else {
+                        (&mut diverted, BATCH, Cache::default())
+                    };
+                    batch.reserve(limit);
                     let live = &ordered.evm_mut().overlay_db_mut().cache;
-                    for (tx, inputs) in chain.drain(..chain.len().min(WINDOW)) {
+                    for (tx, inputs) in pending.drain(..pending.len().min(limit)) {
                         // Preserve unknown parent reads but never let a stale first pass
                         // override a previously committed write or a storage wipe.
                         for (address, info) in inputs.accounts {
@@ -1404,26 +1409,31 @@ where
                         }
                         batch.push(tx);
                     }
-                    snapshot = Some(overlay);
-                    chain_build += chain_start.elapsed();
-                } else if retry {
-                    batch.extend(diverted.drain(..diverted.len().min(BATCH)));
-                } else if chain.len() < 96 || chain_start.elapsed() > Duration::from_millis(12) {
-                    match candidates.try_recv() {
-                        Ok(next) => batch = next,
-                        Err(crossbeam_channel::TryRecvError::Empty) => {}
-                        Err(crossbeam_channel::TryRecvError::Disconnected) => exhausted = true,
+                    if chained {
+                        chain_build += chain_start.elapsed();
+                        Prediction::Window(self.target.clone(), overlay)
+                    } else {
+                        Prediction::Redirect(self.target.clone(), overlay)
                     }
-                    submitted += batch.len();
-                    if successor {
-                        for tx in &batch {
-                            if let Some(payment) = prior.ready.get(tx.hash()) {
-                                repeat += 1;
-                                repeat_pay += usize::from(*payment);
+                } else {
+                    if chain.len() < 96 || chain_start.elapsed() > Duration::from_millis(12) {
+                        match candidates.try_recv() {
+                            Ok(next) => batch = next,
+                            Err(crossbeam_channel::TryRecvError::Empty) => {}
+                            Err(crossbeam_channel::TryRecvError::Disconnected) => exhausted = true,
+                        }
+                        submitted += batch.len();
+                        if successor {
+                            for tx in &batch {
+                                if let Some(payment) = prior.ready.get(tx.hash()) {
+                                    repeat += 1;
+                                    repeat_pay += usize::from(*payment);
+                                }
                             }
                         }
                     }
-                }
+                    Prediction::Independent(self.target.clone())
+                };
                 if batch.is_empty() {
                     if !chain_busy && !chain.is_empty() && (chain.len() >= WINDOW || inflight == 0)
                     {
@@ -1445,14 +1455,6 @@ where
                     done.clone()
                 };
                 let closed = self.closed.clone();
-                let prediction = if retry {
-                    Prediction::Redirect(self.target.clone())
-                } else {
-                    Prediction::Independent {
-                        prefix: self.target.clone(),
-                        snapshot,
-                    }
-                };
                 let span = Span::current();
                 let execute: BatchJob = Box::new(move |worker| {
                     let _entered = span.enter();
@@ -1608,7 +1610,7 @@ where
             };
             let phase = Instant::now();
             let empty = batch.is_empty();
-            for work in batch.drain(..) {
+            for mut work in batch.drain(..) {
                 worker_time += work.execution_time;
                 if from_chain {
                     chain_count += 1;
@@ -1634,7 +1636,7 @@ where
                 }
                 let result = rebase::import(
                     &mut ordered.evm_mut().overlay_db_mut().cache,
-                    work.reads,
+                    &mut work.reads,
                     &work.tx,
                     work.result,
                     work.actions.as_deref(),
@@ -1715,7 +1717,7 @@ where
                     // Shared contracts often branch on a changed slot. Run their
                     // second pass in parallel on the live prefix, before spending
                     // ordered time on a retry that can only discover a new key.
-                    diverted.push_back(work.tx);
+                    diverted.push_back((work.tx, work.reads));
                     metrics::counter!("tempo_quitter_diverted_total").increment(1);
                 } else {
                     // Never retry in the worker that encountered the conflict. Unrelated
@@ -1778,7 +1780,7 @@ where
                         if missing.0.swap(false, Ordering::Relaxed) {
                             divergent += 1;
                             if fetched.insert(hash) {
-                                diverted.push_back(tx);
+                                diverted.push_back((tx, Inputs::default()));
                                 metrics::counter!("tempo_quitter_diverted_total").increment(1);
                             } else if stragglers.len() < MAX_IDLE_TRANSACTIONS {
                                 stragglers.push_back(tx);
@@ -2011,6 +2013,7 @@ impl<D: DynDatabase> DynDatabase for ParentDb<D> {
 
 /// Keep the read set contiguous across the worker boundary. The producer frees
 /// its own per-account hash tables instead of passing them to the serial consumer.
+#[derive(Default)]
 struct Inputs {
     /// Fee keys for conflict resolution on this exact worker result.
     fees: Option<rebase::FeeSlots>,
@@ -2122,11 +2125,9 @@ impl<D: DynDatabase> DynDatabase for PrefixDb<D> {
 }
 
 enum Prediction {
-    Independent {
-        prefix: Queue,
-        snapshot: Option<Cache>,
-    },
-    Redirect(Queue),
+    Independent(Queue),
+    Redirect(Queue, Cache),
+    Window(Queue, Cache),
 }
 
 type ParentSnapshot = ParentDb<Db<StateProviderDatabase<EvmStateProviderBox>>>;
@@ -2212,31 +2213,21 @@ fn execute_batch(
         return Ok(out);
     }
     let source = worker.snapshot(provider, parent)?;
-    let retry = matches!(
-        prediction,
-        Prediction::Redirect(_)
-            | Prediction::Independent {
-                snapshot: Some(_),
-                ..
-            }
-    );
-    // The first pass consults the published overlay opportunistically. A
-    // busy publisher falls through to the parent, never blocking an I/O worker.
+    // Only an ordered window streams each result. A redirected batch gets a snapshot too,
+    // but delivers its results together on the independent worker channel.
+    let redirect = matches!(prediction, Prediction::Redirect(..));
+    let streaming = matches!(prediction, Prediction::Window(..));
+    let retry = redirect || streaming;
     let (queue, predicted) = match prediction {
-        Prediction::Redirect(queue) => (queue, None),
-        Prediction::Independent {
-            prefix: queue,
-            snapshot,
-            ..
-        } => (
+        Prediction::Independent(queue) => (queue, None),
+        Prediction::Redirect(queue, cache) | Prediction::Window(queue, cache) => (
             queue,
-            snapshot.map(|cache| std::rc::Rc::new(std::cell::RefCell::new(cache))),
+            Some(std::rc::Rc::new(std::cell::RefCell::new(cache))),
         ),
     };
-    let streaming = predicted.is_some();
     let db = PrefixDb {
         spending: parent.spending.clone(),
-        redirect: retry && !streaming,
+        redirect,
         predicted: predicted.clone(),
         queue,
         parent: parent.header.hash(),
