@@ -518,7 +518,7 @@ mod tests {
     };
     use tempo_contracts::zones::IZoneInbox;
     use tempo_precompiles::{
-        TIP403_REGISTRY_ADDRESS,
+        PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS,
         storage::StorageKey,
         tip20::{self, ITIP20},
         tip403_registry::{ITIP403Registry, tip403_registry_slots},
@@ -527,11 +527,15 @@ mod tests {
     use tempo_primitives::transaction::envelope::{
         TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE,
     };
+    use test_case::test_case;
     use zone_precompiles::{
         tempo_state::{TEMPO_BLOCK_NUMBER_SLOT, slots::TEMPO_BLOCK_HASH},
         test_utils::MockL1Reader,
     };
     use zone_primitives::constants::{TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, zone_chain_id};
+
+    /// A token without an account on the Zone.
+    const NEW_TOKEN: Address = address!("0x20C00000000000000000000000000000000000AA");
 
     #[test]
     fn l1_storage_recorder_deduplicates_successful_reads() {
@@ -635,7 +639,7 @@ mod tests {
         );
         let child = child_header(TempoHeader::default().hash_slow(), CHILD);
         // T9 initializes tokens through the registry, which `enable_tokens` then restores.
-        let mut evm = genesis_zone_evm(&reader, portal, token, TempoHardfork::T9);
+        let mut evm = genesis_zone_evm(&reader, portal, TempoHardfork::T9);
         let counter_tx = system_tx_env(
             TIP403_REGISTRY_ADDRESS,
             ITIP403Registry::policyIdCounterCall {}.abi_encode().into(),
@@ -731,11 +735,62 @@ mod tests {
             ITIP20::pausedCall::abi_decode_returns(&result.output).unwrap()
         };
         for (spec, paused_at_child) in [(TempoHardfork::T14, false), (TempoHardfork::T15, true)] {
-            let mut evm = genesis_zone_evm(&reader, portal, token, spec);
+            let mut evm = genesis_zone_evm(&reader, portal, spec);
             let tx = advance_tempo_tx(&child, vec![enabled_token.clone()]);
             assert!(evm.transact(&tx).unwrap().commit().status);
             assert_eq!(paused(&mut evm), paused_at_child, "{spec:?}");
         }
+    }
+
+    /// From T16, enabling a token renamed on Tempo after `enableToken` neither stores the old name
+    /// and symbol, which would fail with `L1Write`, nor hides the new ones.
+    ///
+    /// While it is enabled, a new token still reads as empty, but pathUSD, which exists since the
+    /// Zone's genesis, already reads its values from Tempo.
+    #[test_case(NEW_TOKEN, TempoHardfork::T15, "Old Dollar", "OLD")]
+    #[test_case(NEW_TOKEN, TempoHardfork::T16, "New Dollar", "NEW")]
+    #[test_case(PATH_USD_ADDRESS, TempoHardfork::T16, "New Dollar", "NEW")]
+    fn enabled_token_has_its_tempo_name_and_symbol_from_t16(
+        token: Address,
+        spec: TempoHardfork,
+        name: &str,
+        symbol: &str,
+    ) {
+        const CHILD: u64 = 1;
+        let portal = Address::repeat_byte(0x42);
+        let enabled_token = IZoneInbox::EnabledToken {
+            token,
+            name: "Old Dollar".into(),
+            symbol: "OLD".into(),
+            currency: "USD".into(),
+        };
+        let reader = MockL1Reader::default();
+        reader.insert(
+            portal,
+            ZonePortalStorage::new(portal).token_enablement_hash.slot(),
+            CHILD,
+            enabled_token.hash_with_previous(B256::ZERO).into(),
+        );
+        reader.insert_token_name_and_symbol(token, CHILD, "New Dollar", "NEW");
+
+        let mut evm = genesis_zone_evm(&reader, portal, spec);
+        let child = child_header(TempoHeader::default().hash_slow(), CHILD);
+        let tx = advance_tempo_tx(&child, vec![enabled_token]);
+        let result = evm.transact(&tx).unwrap().commit();
+        assert!(result.status, "advanceTempo reverted: {result:?}");
+
+        let name_tx = system_tx_env(token, ITIP20::nameCall {}.abi_encode().into());
+        let result = evm.transact(&name_tx).unwrap().discard();
+        assert_eq!(
+            ITIP20::nameCall::abi_decode_returns(&result.output).unwrap(),
+            name
+        );
+        let symbol_tx = system_tx_env(token, ITIP20::symbolCall {}.abi_encode().into());
+        let result = evm.transact(&symbol_tx).unwrap().discard();
+        assert_eq!(
+            ITIP20::symbolCall::abi_decode_returns(&result.output).unwrap(),
+            symbol
+        );
     }
 
     /// Returns a Tempo header for checkpoint `number` whose parent hashes to `parent_hash`.
@@ -750,24 +805,21 @@ mod tests {
         }
     }
 
-    /// Returns a Zone EVM at `spec` anchored to the default Tempo genesis header, with `token`
-    /// and the TIP-403 registry deployed.
+    /// Returns a Zone EVM at `spec` anchored to the default Tempo genesis header, with pathUSD and
+    /// the TIP-403 registry deployed and no token enabled.
     fn genesis_zone_evm(
         reader: &MockL1Reader,
         portal: Address,
-        token: Address,
         spec: TempoHardfork,
     ) -> ZoneEvm<'static> {
         let mut db = InMemoryDB::default();
         db.insert_account_info(&TEMPO_STATE_ADDRESS, Default::default());
-        db.insert_account_info(
-            &token,
-            AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
-        );
-        db.insert_account_info(
-            &TIP403_REGISTRY_ADDRESS,
-            AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
-        );
+        for precompile in [PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS] {
+            db.insert_account_info(
+                &precompile,
+                AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
+            );
+        }
         db.insert_account_storage(
             &TEMPO_STATE_ADDRESS,
             &TEMPO_BLOCK_HASH,

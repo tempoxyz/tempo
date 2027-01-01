@@ -7,7 +7,6 @@ use alloy_rpc_types_eth::simulate::{
     RawSimulatePayload, RawSimulatePayloadError, SimulatePayloadLimitExceeded, SimulatedBlock,
 };
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use parking_lot::Mutex;
 use reth_evm::database::StateProviderDatabase;
 use reth_primitives_traits::AlloyBlockHeader as _;
 use reth_provider::{ChainSpecProvider, StateProvider as _};
@@ -17,12 +16,8 @@ use reth_rpc_eth_api::{
 };
 use reth_rpc_eth_types::{EthApiError, simulate::EthSimulateError};
 use reth_tracing::tracing;
-use schnellru::{ByLength, LruMap};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 use tempo_alloy::TempoNetwork;
 use tempo_chainspec::hardfork::TempoHardforks;
 use tempo_evm::TempoStateAccess;
@@ -34,12 +29,13 @@ use tempo_primitives::TempoAddressExt;
 
 pub use tempo_precompiles::tip20::Tip20TokenMetadata;
 
-/// Maximum number of TIP-20 tokens kept in the metadata cache.
-const TOKEN_METADATA_CACHE_SIZE: u32 = 1024;
-
 /// Maximum number of calls accepted in one `tempo_simulateV1` request, matching reth's
 /// `eth_simulateV1`.
 const MAX_SIMULATE_CALLS: usize = 4096;
+
+/// Maximum length in bytes of a token's name, symbol and currency. Token creation does not limit
+/// them, so tokens with a longer one are left out of the response.
+const MAX_TOKEN_METADATA_FIELD_LEN: usize = 256;
 
 /// Response for `tempo_simulateV1`.
 ///
@@ -51,7 +47,11 @@ pub struct TempoSimulateV1Response<B> {
     /// Standard simulation results (one per simulated block).
     pub blocks: Vec<SimulatedBlock<B>>,
     /// Token metadata for deployed TIP-20 tokens that are called, used as fee token, or
-    /// appear in Transfer logs.
+    /// appear in Transfer logs. Tokens whose name, symbol or currency is longer than 256 bytes
+    /// are left out.
+    ///
+    /// Read at the block the simulation starts from, so it does not reflect a rename by a
+    /// simulated call.
     pub token_metadata: BTreeMap<Address, Tip20TokenMetadata>,
 }
 
@@ -74,21 +74,11 @@ pub trait TempoSimulateApi {
 #[derive(Debug, Clone)]
 pub struct TempoSimulate<EthApi> {
     eth_api: EthApi,
-    /// Metadata of deployed TIP-20 tokens.
-    ///
-    /// Name, symbol and currency are only written when a token is created, so cached entries
-    /// never go stale.
-    token_metadata_cache: Arc<Mutex<LruMap<Address, Tip20TokenMetadata>>>,
 }
 
 impl<EthApi> TempoSimulate<EthApi> {
     pub fn new(eth_api: EthApi) -> Self {
-        Self {
-            eth_api,
-            token_metadata_cache: Arc::new(Mutex::new(LruMap::new(ByLength::new(
-                TOKEN_METADATA_CACHE_SIZE,
-            )))),
-        }
+        Self { eth_api }
     }
 }
 
@@ -201,38 +191,24 @@ where
     EthApi: EthCall,
     EthApi::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
-    /// Resolves TIP-20 token metadata for the given addresses, reading tokens missing from the
-    /// cache from state at the target block.
+    /// Resolves TIP-20 token metadata for the given addresses from state at the target block.
     ///
-    /// Addresses without a deployed token are skipped.
+    /// Addresses without a deployed token and tokens with a string longer than
+    /// [`MAX_TOKEN_METADATA_FIELD_LEN`] are skipped.
     async fn resolve_token_metadata(
         &self,
         tokens: BTreeSet<Address>,
         block: BlockId,
         timestamp: u64,
     ) -> BTreeMap<Address, Tip20TokenMetadata> {
-        let mut metadata = BTreeMap::new();
-        let mut missing = Vec::new();
-        {
-            let mut cache = self.token_metadata_cache.lock();
-            for token in tokens {
-                match cache.get(&token) {
-                    Some(cached) => {
-                        metadata.insert(token, cached.clone());
-                    }
-                    None => missing.push(token),
-                }
-            }
-        }
-
-        if missing.is_empty() {
-            return metadata;
+        if tokens.is_empty() {
+            return BTreeMap::new();
         }
 
         // Like `eth_simulateV1` itself, take a blocking IO permit so concurrent requests can't
         // spawn an unbounded number of blocking tasks.
         let Ok(permit) = self.eth_api.acquire_owned_blocking_io().await else {
-            return metadata;
+            return BTreeMap::new();
         };
 
         let result = self
@@ -245,13 +221,19 @@ where
 
                 let resolved =
                     db.with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
-                        missing
+                        tokens
                             .into_iter()
                             .filter_map(|address| {
                                 let token = TIP20Token::from_address_unchecked(address);
-                                let result = match token.is_initialized() {
+                                // The lengths take one storage read each.
+                                let is_included = || {
+                                    Ok(token.is_initialized()?
+                                        && token.name.len()? <= MAX_TOKEN_METADATA_FIELD_LEN
+                                        && token.symbol.len()? <= MAX_TOKEN_METADATA_FIELD_LEN
+                                        && token.currency.len()? <= MAX_TOKEN_METADATA_FIELD_LEN)
+                                };
+                                let result = match is_included() {
                                     Ok(true) => token.metadata(),
-                                    // Skip addresses without a deployed token.
                                     Ok(false) => return None,
                                     Err(e) => Err(e),
                                 };
@@ -268,26 +250,16 @@ where
                                     }
                                 }
                             })
-                            .collect::<Vec<_>>()
+                            .collect()
                     });
 
                 Ok(resolved)
             })
             .await;
 
-        match result {
-            Ok(resolved) => {
-                let mut cache = self.token_metadata_cache.lock();
-                for (token, token_metadata) in resolved {
-                    cache.insert(token, token_metadata.clone());
-                    metadata.insert(token, token_metadata);
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = ?e, "failed to resolve token metadata");
-            }
-        }
-
-        metadata
+        result.unwrap_or_else(|e| {
+            tracing::warn!(error = ?e, "failed to resolve token metadata");
+            BTreeMap::new()
+        })
     }
 }

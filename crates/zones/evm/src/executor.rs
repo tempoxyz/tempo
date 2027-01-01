@@ -376,8 +376,11 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
             .execute_transaction_without_commit((tx_env, recovered));
 
         let inner = result?;
-        validate_pending_state(&inner.result().pending_state)
-            .map_err(BlockExecutionError::other)?;
+        validate_pending_state(
+            &inner.result().pending_state,
+            self.inner.evm().config_spec_id(),
+        )
+        .map_err(BlockExecutionError::other)?;
 
         Ok(ZoneTxResult { inner, next_phase })
     }

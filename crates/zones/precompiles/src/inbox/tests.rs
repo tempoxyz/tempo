@@ -1,6 +1,6 @@
 use super::*;
 
-use alloy_primitives::{B256, Bytes, U256, address, keccak256};
+use alloy_primitives::{B256, Bytes, IntoLogData, U256, address, keccak256};
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface, SolValue};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
@@ -444,6 +444,50 @@ fn enabled_token_is_initialized_before_deposit_processing() -> eyre::Result<()> 
         );
         Ok(())
     })?;
+    Ok(())
+}
+
+/// From T16 a token's name and symbol slots mirror Tempo (TIP-1203), so enabling it keeps what they
+/// read. The token here was renamed on Tempo after `enableToken`.
+#[test_case(TempoHardfork::T15, "Old Dollar", "OLD")]
+#[test_case(TempoHardfork::T16, "New Dollar", "NEW")]
+fn enabled_token_keeps_its_mirrored_name_and_symbol_from_t16(
+    hardfork: TempoHardfork,
+    name: &str,
+    symbol: &str,
+) -> eyre::Result<()> {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply()?;
+    let token = address!("0x20c00000000000000000000000000000000000aa");
+    // Stands in for the values the Zone's database overlay reads from Tempo.
+    env.with_storage(|| -> eyre::Result<()> {
+        Slot::<String>::new(tip20::slots::NAME, token).write("New Dollar".into())?;
+        Slot::<String>::new(tip20::slots::SYMBOL, token).write("NEW".into())?;
+        Ok(())
+    })?;
+    let enabled = EnabledToken {
+        token,
+        name: "Old Dollar".into(),
+        symbol: "OLD".into(),
+        currency: "USD".into(),
+    };
+    env.queue_token_enablement(&enabled);
+
+    let output = env.advance_tempo(Vec::new(), Vec::new(), vec![enabled.clone()])?;
+    assert!(output.is_success(), "{output:?}");
+
+    env.with_storage(|| -> eyre::Result<()> {
+        let token = TIP20Token::from_address(token)?;
+        assert_eq!(token.name()?, name);
+        assert_eq!(token.symbol()?, symbol);
+        assert_eq!(token.currency()?, "USD");
+        Ok(())
+    })?;
+    // The event still carries the metadata that the portal committed to.
+    let logs = env.ctx.logs();
+    assert!(logs.iter().any(|log| {
+        log.address == ZONE_INBOX_ADDRESS
+            && log.data == enabled.clone().enabled_event().into_log_data()
+    }));
     Ok(())
 }
 

@@ -331,10 +331,18 @@ impl ZoneInbox {
             let l1_policy = policy_registry.token_transfer_policies[enabled.token].read()?;
 
             let mut token = TIP20Token::from_address(enabled.token)?;
+            // +T16: The name and symbol are L1-mirrored too (TIP-1203), and `enabled` may predate a
+            // rename. Initialize them with what their slots read here, which is empty for a token
+            // that is new to the zone, so that nothing is persisted.
+            let (name, symbol) = if self.storage.spec().is_t16() {
+                (token.name()?, token.symbol()?)
+            } else {
+                (enabled.name.clone(), enabled.symbol.clone())
+            };
             token.initialize(
                 ZONE_INBOX_ADDRESS,
-                &enabled.name,
-                &enabled.symbol,
+                &name,
+                &symbol,
                 &enabled.currency,
                 PATH_USD_ADDRESS,
                 ZONE_INBOX_ADDRESS,

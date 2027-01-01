@@ -10,6 +10,7 @@ use tempo_precompiles::{
         Handler, PrecompileStorageProvider, Slot, Storable, StorageCtx,
         hashmap::HashMapStorageProvider,
     },
+    tip20,
     zone_factory::ZonePortalStorage,
 };
 
@@ -56,6 +57,21 @@ impl MockL1Reader {
     pub fn insert(&self, address: Address, slot: U256, block_number: u64, value: U256) {
         self.with_storage(block_number, || {
             StorageCtx::default().sstore(address, slot, value)
+        })
+        .unwrap();
+    }
+
+    /// Sets the name and symbol of the TIP-20 `token` at `block_number`.
+    pub fn insert_token_name_and_symbol(
+        &self,
+        token: Address,
+        block_number: u64,
+        name: &str,
+        symbol: &str,
+    ) {
+        self.with_storage(block_number, || {
+            Slot::<String>::new(tip20::slots::NAME, token).write(name.into())?;
+            Slot::<String>::new(tip20::slots::SYMBOL, token).write(symbol.into())
         })
         .unwrap();
     }

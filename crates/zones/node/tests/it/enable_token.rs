@@ -15,11 +15,20 @@ use crate::utils::{
 
 // Imports for real-L1 tests
 use crate::utils::{L1_TIMEOUT, Network};
-use alloy::primitives::B256;
-use tempo_alloy::rpc::TempoCallBuilderExt;
+use alloy::{
+    primitives::B256,
+    providers::{Provider, ProviderBuilder},
+    sol_types::{SolCall, eip712_domain},
+};
+use eyre::OptionExt as _;
+use tempo_alloy::{
+    TempoNetwork,
+    rpc::{TempoCallBuilderExt, TempoTransactionRequest},
+};
 use tempo_chainspec::spec::TEMPO_T0_BASE_FEE;
-use tempo_contracts::precompiles::ITIP20;
+use tempo_contracts::{precompiles::ITIP20, zones::ZonePortal};
 use tempo_precompiles::test_util::TIP20Setup;
+use tempo_primitives::transaction::Call;
 
 /// Enable a new token (AlphaUSD) via a `TokenEnabled` event, then deposit it
 /// and verify the recipient receives the minted balance.
@@ -255,6 +264,76 @@ async fn test_enable_token_via_real_l1() -> eyre::Result<()> {
         final_alpha <= U256::from(alpha_deposit_amount - alpha_withdrawal),
         "L2 AlphaUSD balance should decrease by at least the withdrawal amount (got {final_alpha})"
     );
+
+    Ok(())
+}
+
+/// Renaming a token on Tempo renames it on the zone, whether the zone imports the rename together
+/// with the enablement or after it already read the previous name.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_token_renames_via_real_l1() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (l1, [zone], []) = &Network::default().start().await?;
+    let token = TIP20Setup::create("Old Dollar", "OLD", l1.admin_address())
+        .with_salt(B256::with_last_byte(0x64))
+        .apply_rpc(&l1.admin_provider())
+        .await?;
+    let l1_provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+        .wallet(l1.admin_signer())
+        .connect_http(l1.http_url().clone());
+    let zone_token = ITIP20::new(token, zone.provider());
+    let zone_chain_id = zone.provider().get_chain_id().await?;
+
+    let enable = Call::new(
+        zone.portal_address(),
+        ZonePortal::enableTokenCall { token }.abi_encode(),
+    );
+    let set_name = |name: &str| {
+        let call = ITIP20::setNameCall {
+            newName: name.to_string(),
+        };
+        Call::new(token, call.abi_encode())
+    };
+    let set_symbol = |symbol: &str| {
+        let call = ITIP20::setSymbolCall {
+            newSymbol: symbol.to_string(),
+        };
+        Call::new(token, call.abi_encode())
+    };
+    for (calls, name, symbol) in [
+        // One transaction, so the zone cannot enable the token before it imports the rename.
+        (
+            vec![enable, set_name("New Dollar"), set_symbol("NEW")],
+            "New Dollar",
+            "NEW",
+        ),
+        // One change at a time, so each has to invalidate what the zone read before.
+        (vec![set_name("Newer Dollar")], "Newer Dollar", "NEW"),
+        (vec![set_symbol("NEWER")], "Newer Dollar", "NEWER"),
+    ] {
+        let receipt = l1_provider
+            .send_transaction(TempoTransactionRequest::default().with_calls(calls))
+            .await?
+            .get_receipt()
+            .await?;
+        assert!(receipt.status());
+        let block = receipt.block_number().ok_or_eyre("rename not mined")?;
+        zone.wait_for_tempo_block_number(block, L1_TIMEOUT).await?;
+
+        assert_eq!(zone_token.name().call().await?, name);
+        assert_eq!(zone_token.symbol().call().await?, symbol);
+        let domain = eip712_domain! {
+            name: name,
+            version: "1",
+            chain_id: zone_chain_id,
+            verifying_contract: token,
+        };
+        assert_eq!(
+            zone_token.DOMAIN_SEPARATOR().call().await?,
+            domain.separator()
+        );
+    }
 
     Ok(())
 }
