@@ -110,13 +110,14 @@ impl AddressFilter {
     /// account. The access key is the recovered primitive key or, for a configurable account
     /// acting as an access key, that account's address.
     ///
-    /// Called once validation has cached the transaction environment and recovered the
-    /// authorities, so these signatures are not recovered again. A signer that fails to recover
-    /// was already rejected by validation.
+    /// Called once validation has cached the transaction environment, so the transaction's own
+    /// signatures are not recovered again. A signer that fails to recover was already rejected by
+    /// validation. `authorities` is not iterated when the filter is empty, so callers can recover
+    /// them lazily.
     pub fn check_recovered(
         &self,
         transaction: &TempoPooledTransaction,
-        authorities: &[Address],
+        authorities: impl IntoIterator<Item = Address>,
     ) -> Result<(), TempoPoolTransactionError> {
         if self.is_empty() {
             return Ok(());
@@ -127,7 +128,7 @@ impl AddressFilter {
                 .authorities()
                 .into_iter()
                 .flatten()
-                .chain(authorities.iter().copied()),
+                .chain(authorities),
         )
     }
 
@@ -198,6 +199,7 @@ mod tests {
     use alloy_signer_local::PrivateKeySigner;
     use reth_primitives_traits::Recovered;
     use reth_transaction_pool::PoolTransaction;
+    use std::iter;
     use tempo_primitives::{
         TempoTxEnvelope,
         transaction::{
@@ -256,7 +258,11 @@ mod tests {
     fn empty_filter_allows_transactions() {
         let transaction = TxBuilder::eip1559(Address::with_last_byte(1)).build_eip1559();
 
-        assert!(AddressFilter::default().check(&transaction).is_ok());
+        let filter = AddressFilter::default();
+        let unread = iter::from_fn(|| panic!("an empty filter must not recover authorities"));
+
+        assert!(filter.check(&transaction).is_ok());
+        assert!(filter.check_recovered(&transaction, unread).is_ok());
     }
 
     #[test]
@@ -316,7 +322,7 @@ mod tests {
 
         assert!(filter.check(&transaction).is_ok());
         assert_address_check(
-            filter.check_recovered(&transaction, &[]),
+            filter.check_recovered(&transaction, []),
             fee_payer.address(),
         );
     }
@@ -328,7 +334,7 @@ mod tests {
         let filter = AddressFilter::new([authority]);
 
         assert_address_check(
-            filter.check_recovered(&transaction, &[Address::with_last_byte(15), authority]),
+            filter.check_recovered(&transaction, [Address::with_last_byte(15), authority]),
             authority,
         );
     }
@@ -380,7 +386,7 @@ mod tests {
         let unrelated = AddressFilter::new([Address::with_last_byte(27)]);
         for transaction in [direct, keychain, granting] {
             assert_address_check(filter.check(&transaction), owner);
-            assert!(filter.check_recovered(&transaction, &[]).is_ok());
+            assert!(filter.check_recovered(&transaction, []).is_ok());
             assert!(unrelated.check(&transaction).is_ok());
         }
     }
@@ -394,7 +400,7 @@ mod tests {
 
         assert!(filter.check(&transaction).is_ok());
         assert_address_check(
-            filter.check_recovered(&transaction, &[]),
+            filter.check_recovered(&transaction, []),
             access_key.address(),
         );
     }
@@ -428,7 +434,7 @@ mod tests {
         let filter = AddressFilter::new([access_key]);
 
         assert!(filter.check(&transaction).is_ok());
-        assert_address_check(filter.check_recovered(&transaction, &[]), access_key);
+        assert_address_check(filter.check_recovered(&transaction, []), access_key);
     }
 
     #[test_case(SignatureType::Secp256k1)]
@@ -464,7 +470,7 @@ mod tests {
         let filter = AddressFilter::new([signer.address()]);
 
         assert!(filter.check(&transaction).is_ok());
-        assert_address_check(filter.check_recovered(&transaction, &[]), signer.address());
+        assert_address_check(filter.check_recovered(&transaction, []), signer.address());
     }
 
     #[test]
@@ -483,7 +489,7 @@ mod tests {
             .build();
 
         assert_address_check(
-            AddressFilter::new([account]).check_recovered(&transaction, &[]),
+            AddressFilter::new([account]).check_recovered(&transaction, []),
             account,
         );
     }

@@ -778,32 +778,26 @@ where
                 let bytecode_hash = configurable_sender
                     .map(|_| CONFIGURABLE_ACCOUNT_CODE_HASH)
                     .or(bytecode_hash);
-                let mut authorities = authorities;
-                if let Some(aa_tx) = transaction.transaction().inner().as_aa() {
-                    let mut recovered_aa_authorities = aa_tx
-                        .tx()
-                        .tempo_authorization_list
-                        .iter()
-                        // Execution skips these from T0 (`apply_authorization_list`).
-                        .filter(|authorization| {
-                            !(spec.is_t0() && authorization.signature().is_keychain())
-                        })
-                        .filter_map(|authorization| authorization.recover_authority().ok())
-                        .collect::<Vec<_>>();
-
-                    if !recovered_aa_authorities.is_empty() {
-                        match authorities.as_mut() {
-                            Some(existing_authorities) => {
-                                existing_authorities.append(&mut recovered_aa_authorities)
-                            }
-                            None => authorities = Some(recovered_aa_authorities),
-                        }
-                    }
-                }
+                // Recovered lazily: only a configured filter reads these.
+                let tempo_authorities = transaction
+                    .transaction()
+                    .inner()
+                    .tempo_authorization_list()
+                    .unwrap_or_default()
+                    .iter()
+                    // Execution skips these from T0 (`apply_authorization_list`).
+                    .filter(|authorization| {
+                        !(spec.is_t0() && authorization.signature().is_keychain())
+                    })
+                    .filter_map(|authorization| authorization.recover_authority().ok());
 
                 if let Err(err) = self.address_filter.check_recovered(
                     transaction.transaction(),
-                    authorities.as_deref().unwrap_or_default(),
+                    authorities
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .chain(tempo_authorities),
                 ) {
                     return TransactionValidationOutcome::Invalid(
                         transaction.into_transaction(),
@@ -1510,14 +1504,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_aa_authorization_list_authorities_tracked() {
+    async fn aa_authorities_not_recovered_without_filter() {
         let current_time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
 
         let authority_signer = PrivateKeySigner::random();
-        let expected_authority = authority_signer.address();
         let authorization = Authorization {
             chain_id: U256::ONE,
             nonce: 0,
@@ -1539,17 +1532,12 @@ mod tests {
             .validate_transaction(TransactionOrigin::External, transaction)
             .await;
 
+        // The pool drops this field, so filling it would only repeat the EVM's recovery.
         match outcome {
             TransactionValidationOutcome::Valid { authorities, .. } => {
-                let authorities = authorities.expect(
-                    "AA transactions with tempo_authorization_list should return authorities",
-                );
-                assert!(
-                    authorities.contains(&expected_authority),
-                    "AA authority recovered from tempo_authorization_list must be tracked"
-                );
+                assert_eq!(authorities, None);
             }
-            other => panic!("Expected Valid outcome with recovered authorities, got: {other:?}"),
+            other => panic!("Expected Valid outcome, got: {other:?}"),
         }
     }
 
