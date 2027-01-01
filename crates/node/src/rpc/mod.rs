@@ -8,8 +8,8 @@ pub mod simulate;
 pub mod token;
 
 pub use admin::{TempoAdminApi, TempoAdminApiServer};
-use alloy::consensus::Transaction;
-use alloy_eips::BlockId;
+use alloy::consensus::{BlockHeader, Transaction};
+use alloy_eips::{BlockId, eip2718::Encodable2718};
 use alloy_primitives::{
     Address, B256,
     map::{HashMap, HashSet},
@@ -21,9 +21,9 @@ pub use fork_schedule::{TempoForkScheduleApiServer, TempoForkScheduleRpc};
 use futures::TryFutureExt;
 pub use operator::{TempoOperatorApiServer, TempoOperatorRpc};
 use reth_primitives_traits::{
-    HeaderTy, Recovered, RecoveredBlock, SealedHeaderFor, TransactionMeta, WithEncoded,
+    HeaderTy, Recovered, RecoveredBlock, SealedHeaderFor, TransactionMeta, TxTy, WithEncoded,
 };
-use reth_rpc_eth_api::{FromEthApiError, IntoEthApiError, RpcBlock, RpcTxReq};
+use reth_rpc_eth_api::{FromEthApiError, IntoEthApiError, RpcBlock, RpcConvert, RpcTxReq};
 use reth_transaction_pool::{PoolTransaction, PoolTx, TransactionOrigin};
 pub use simulate::{TempoSimulate, TempoSimulateApiServer, TempoSimulateV1Response};
 use std::{borrow::Cow, fmt::Debug, marker::PhantomData, sync::Arc};
@@ -49,8 +49,9 @@ use reth_evm::{BlockExecutorFactory, ConfigureEvm, Database, DynDatabase, EvmEnv
 use reth_node_api::{FullNodeComponents, FullNodeTypes, NodeTypes};
 use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx, RpcNodeCoreFor};
 use reth_provider::{
-    BlockReader, ChainSpecProvider, ProviderBlock, ProviderError, ReceiptProvider,
-    StateProvider as _, StateProviderBox, StateProviderFactory, TransactionVariant,
+    BlockReader, BlockReaderIdExt, ChainSpecProvider, ProviderBlock, ProviderError,
+    ReceiptProvider, StateProvider as _, StateProviderBox, StateProviderFactory,
+    TransactionVariant,
 };
 use reth_rpc::{DynRpcConverter, eth::EthApi};
 use reth_rpc_eth_api::{
@@ -67,8 +68,8 @@ use reth_rpc_eth_api::{
     transaction::{ConvertReceiptInput, ReceiptConverter},
 };
 use reth_rpc_eth_types::{
-    EthApiError, EthApiSettings, EthStateCache, FeeHistoryCache, GasPriceOracle, PendingBlock,
-    RpcInvalidTransactionError, SignError, builder::config::PendingBlockKind,
+    EthApiError, EthApiSettings, EthStateCache, FeeHistoryCache, FillTransaction, GasPriceOracle,
+    PendingBlock, RpcInvalidTransactionError, SignError, builder::config::PendingBlockKind,
     receipt::EthReceiptConverter,
 };
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
@@ -540,6 +541,73 @@ where
         self.inner
             .send_pool_transaction(origin, tx)
             .map_err(Into::into)
+    }
+
+    /// Fills the defaults on a given unsigned transaction, like the default implementation.
+    ///
+    /// Building the filled transaction verifies the owner approvals of a configurable account key
+    /// authorization, which can be post-quantum signatures, so it runs on the blocking pool instead
+    /// of the async worker. Tempo has no EIP-4844 transactions, so blob fields are not filled.
+    async fn fill_transaction(
+        &self,
+        mut request: RpcTxReq<Self::NetworkTypes>,
+    ) -> Result<FillTransaction<TxTy<Self::Primitives>>, Self::Error> {
+        if request.inner.gas_price.is_some() && request.inner.has_eip1559_fields() {
+            return Err(EthApiError::ConflictingFeeFieldsInRequest.into());
+        }
+
+        if request.inner.value.is_none() {
+            request.inner.value = Some(U256::ZERO);
+        }
+
+        if request.inner.nonce.is_none() {
+            let nonce = self.next_available_nonce_for(&request).await?;
+            request.inner.nonce = Some(nonce);
+        }
+
+        self.set_chain_id(&mut request.inner)?;
+
+        if request.inner.gas.is_none() {
+            let estimated_gas = EstimateCall::estimate_gas_at(
+                self,
+                request.clone(),
+                BlockId::pending(),
+                EvmOverrides::default(),
+            )
+            .await?;
+            request.inner.gas = Some(estimated_gas.to());
+        }
+
+        if request.inner.gas_price.is_none() {
+            let tip = match request.inner.max_priority_fee_per_gas {
+                Some(tip) => tip,
+                None => {
+                    let tip = LoadFee::suggested_priority_fee(self).await?.to::<u128>();
+                    request.inner.max_priority_fee_per_gas = Some(tip);
+                    tip
+                }
+            };
+            if request.inner.max_fee_per_gas.is_none() {
+                let header = self
+                    .provider()
+                    .latest_header()
+                    .map_err(Self::Error::from_eth_err)?;
+                let base_fee = header
+                    .and_then(|header| header.base_fee_per_gas())
+                    .unwrap_or_default();
+                // `2 * base_fee` headroom, matching go-ethereum's `setLondonFeeDefaults`.
+                request.inner.max_fee_per_gas = Some(u128::from(base_fee) * 2 + tip);
+            }
+        }
+
+        let tx = self
+            .spawn_tracing(move |this| {
+                Ok(this.converter().build_simulate_v1_transaction(request)?)
+            })
+            .await?;
+        let raw = tx.encoded_2718().into();
+
+        Ok(FillTransaction { raw, tx })
     }
 }
 
