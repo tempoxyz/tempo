@@ -10,12 +10,21 @@ use commonware_runtime::{Handle, Metrics as _, Spawner as _, tokio::Context};
 use eyre::WrapErr as _;
 use tokio::net::TcpListener;
 
+use crate::readiness::Readiness;
+
 /// Installs a metrics server so that commonware can publish its metrics.
+///
+/// It also serves `/readyz`, which answers 200 if `readiness` passes, and otherwise 503 with the
+/// reason.
 ///
 /// This is lifted straight from [`commonware_runtime::tokio::telemetry::init`],
 /// because it also wants to install a tracing subscriber, which clashes with
 /// reth ethereum cli doing the same thing.
-pub fn install(context: Context, listen_addr: SocketAddr) -> Handle<eyre::Result<()>> {
+pub fn install(
+    context: Context,
+    listen_addr: SocketAddr,
+    readiness: Readiness,
+) -> Handle<eyre::Result<()>> {
     context.spawn(move |context| async move {
         // Create a tokio listener for the metrics server.
         //
@@ -28,6 +37,7 @@ pub fn install(context: Context, listen_addr: SocketAddr) -> Handle<eyre::Result
 
         // Create a router for the metrics server
         let context = Arc::new(context);
+        let readiness = Arc::new(readiness);
         let app = Router::new()
             .route(
                 "/metrics",
@@ -37,6 +47,15 @@ pub fn install(context: Context, listen_addr: SocketAddr) -> Handle<eyre::Result
                         .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
                         .body(Body::from(ctx.encode()))
                         .expect("Failed to create response")
+                }),
+            )
+            .route(
+                "/readyz",
+                get(|Extension(ctx): Extension<Arc<Context>>| async move {
+                    match readiness.check(&*ctx) {
+                        Ok(()) => (StatusCode::OK, "ready".to_string()),
+                        Err(reason) => (StatusCode::SERVICE_UNAVAILABLE, reason.to_string()),
+                    }
                 }),
             )
             .layer(Extension(context));

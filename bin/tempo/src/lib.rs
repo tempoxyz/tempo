@@ -71,7 +71,9 @@ use reth_network_api::Peers;
 use reth_node_builder::{NodeHandle, WithLaunchContext};
 use std::{sync::Arc, thread, time::Duration};
 use tempo_chainspec::spec::{DEV, TempoChainSpec};
-use tempo_consensus::{feed as consensus_feed, run_consensus_stack, run_follow_stack};
+use tempo_consensus::{
+    feed as consensus_feed, readiness::Readiness, run_consensus_stack, run_follow_stack,
+};
 use tempo_contracts::precompiles::{ZONE_FACTORY_ADDRESS, initial_zone_factory_config};
 use tempo_evm::consensus::TempoConsensus;
 use tempo_faucet::faucet::{TempoFaucetExt, TempoFaucetExtApiServer};
@@ -411,10 +413,16 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             .with_catch_panics(true);
 
         let runner = commonware_runtime::tokio::Runner::new(runtime_config);
+        let node = Arc::new(node);
         let ret = runner.start(async move |ctx| {
             let mut metrics_server = tempo_consensus::metrics::install(
                 ctx.child("metrics"),
                 args.consensus.metrics_address,
+                Readiness::new(
+                    node.clone(),
+                    cl_feed_state_clone.clone(),
+                    args.follow.is_none(),
+                ),
             )
             .fuse();
 
@@ -449,7 +457,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                     args.consensus,
                     follow_url,
                     args.follow_upstream_request_timeout.into_duration(),
-                    Arc::new(node),
+                    node,
                     cl_feed_state_clone,
                     gossip_transport,
                 ))
@@ -457,7 +465,7 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                 Either::Right(run_consensus_stack(
                     ctx.child("consensus"),
                     args.consensus,
-                    Arc::new(node),
+                    node,
                     executed_state,
                     cl_feed_state_clone,
                     gossip_transport,

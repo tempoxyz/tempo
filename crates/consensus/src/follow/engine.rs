@@ -12,9 +12,11 @@
 
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
+use alloy_consensus::BlockHeader as _;
+use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
 use commonware_consensus::{
-    Reporters,
+    Reporter, Reporters,
     simplex::scheme::bls12381_threshold::vrf::Scheme,
     types::{Epoch, FixedEpocher},
 };
@@ -33,7 +35,7 @@ use reth_node_builder::NodeTypesWithDBAdapter;
 use reth_provider::providers::BlockchainProvider;
 use tempo_chainspec::NetworkIdentity;
 use tempo_evm::consensus::TempoConsensus;
-use tempo_node::{TempoFullNode, TempoPayloadTypes, node::TempoNode};
+use tempo_node::{TempoFullNode, TempoPayloadTypes, node::TempoNode, rpc::consensus::Event};
 use tracing::{info, info_span};
 
 use super::{driver, executor, resolver, stubs};
@@ -167,7 +169,7 @@ impl<TUpstream> Config<TUpstream> {
         let (feed_actor, feed_mailbox) = feed::init(
             context.child("feed"),
             marshal_mailbox.clone(),
-            self.feed_state,
+            self.feed_state.clone(),
         );
 
         let (executor_actor, executor_mailbox) = executor::init(
@@ -236,6 +238,7 @@ impl<TUpstream> Config<TUpstream> {
             executor: executor_actor,
             executor_mailbox,
             feed: feed_actor,
+            feed_state: self.feed_state,
             feed_mailbox,
             broadcast,
             gossip_mailbox,
@@ -267,6 +270,7 @@ where
     >,
     executor_mailbox: executor::Mailbox,
     feed: feed::Actor<TContext>,
+    feed_state: FeedStateHandle,
     feed_mailbox: feed::Mailbox,
     broadcast: buffered::Mailbox<PublicKey, Block>,
     gossip_mailbox: Option<crate::gossip::Mailbox>,
@@ -296,6 +300,7 @@ where
             executor,
             executor_mailbox,
             feed,
+            feed_state,
             feed_mailbox,
             broadcast,
             gossip_mailbox,
@@ -324,7 +329,10 @@ where
                 broadcast,
                 (resolver_rx, resolver),
             ),
-            upstream.start(driver_mailbox.to_event_reporter()),
+            upstream.start(UpstreamReporter {
+                feed_state,
+                driver: driver_mailbox.to_event_reporter(),
+            }),
         ];
 
         if let Some(gossip_actor) = gossip_actor {
@@ -337,5 +345,29 @@ where
         }
 
         Ok(())
+    }
+}
+
+/// Records the upstream's finalized tip before forwarding its events to the driver.
+///
+/// The tip is recorded even if the driver cannot verify its certificate yet, because a follower
+/// that lacks the certificate's epoch is behind.
+#[derive(Clone)]
+struct UpstreamReporter<TDriver> {
+    feed_state: FeedStateHandle,
+    driver: TDriver,
+}
+
+impl<TDriver> Reporter for UpstreamReporter<TDriver>
+where
+    TDriver: Reporter<Activity = Event>,
+{
+    type Activity = Event;
+
+    fn report(&mut self, event: Event) -> Feedback {
+        if let Event::Finalized { block, .. } = &event {
+            self.feed_state.observe_upstream_tip(block.block.number());
+        }
+        self.driver.report(event)
     }
 }
