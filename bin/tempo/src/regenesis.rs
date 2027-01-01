@@ -16,7 +16,7 @@ use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_primitives::{Address, B256, U256, keccak256};
 use clap::Parser;
 use eyre::{ensure, eyre};
-use reth_chainspec::EthChainSpec;
+use reth_chainspec::{Chain, EthChainSpec};
 use reth_cli_commands::common::{CliNodeTypes, EnvironmentArgs};
 use reth_codecs::Compact;
 use reth_db::{
@@ -47,7 +47,10 @@ use reth_trie::{HashedPostState, HashedStorage, hashed_cursor::zero_destroyed_ac
 use reth_trie_common::bundle_state::{AccountStatus, BundleAccount};
 use reth_trie_db::DatabaseHashedCursorFactory;
 use tempo_chainspec::spec::TempoChainSpecParser;
-use tempo_contracts::precompiles::VALIDATOR_CONFIG_V2_ADDRESS;
+use tempo_contracts::{
+    precompiles::{VALIDATOR_CONFIG_V2_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS},
+    zones::T15_ZONE_PORTAL_RUNTIME,
+};
 use tracing::{info, warn};
 
 /// Patch a block-0 database to use a new genesis header.
@@ -61,6 +64,9 @@ pub struct Regenesis<C: reth_cli::chainspec::ChainSpecParser = TempoChainSpecPar
     /// Use this when the cached block-0 database was built with a different
     /// validator ingress/egress set. Generate a fresh genesis with the desired
     /// validator endpoints, then run regenesis with this flag.
+    ///
+    /// On chain 1337, this also replaces the ZonePortal implementation
+    /// account if the new genesis specifies the T15 runtime.
     #[arg(long)]
     sync_validator_config_v2: bool,
 
@@ -193,14 +199,33 @@ where
     }
 
     fn sync_accounts(&self) -> Vec<Address> {
-        sync_accounts(self.sync_validator_config_v2, &self.sync_genesis_account)
+        sync_accounts(
+            self.sync_validator_config_v2,
+            &self.sync_genesis_account,
+            self.env.chain.genesis(),
+        )
     }
 }
 
-fn sync_accounts(sync_validator_config_v2: bool, sync_genesis_account: &[Address]) -> Vec<Address> {
+fn sync_accounts(
+    sync_validator_config_v2: bool,
+    sync_genesis_account: &[Address],
+    genesis: &Genesis,
+) -> Vec<Address> {
     let mut accounts = sync_genesis_account.to_vec();
     if sync_validator_config_v2 {
         accounts.push(VALIDATOR_CONFIG_V2_ADDRESS);
+
+        // Dev chains that start at T15 or later never run the portal upgrade.
+        if genesis.config.chain_id == Chain::dev().id()
+            && genesis
+                .alloc
+                .get(&ZONE_PORTAL_IMPL_ADDRESS)
+                .and_then(|account| account.code.as_ref())
+                == Some(&T15_ZONE_PORTAL_RUNTIME)
+        {
+            accounts.push(ZONE_PORTAL_IMPL_ADDRESS);
+        }
     }
     accounts.sort_unstable();
     accounts.dedup();
@@ -925,6 +950,7 @@ fn genesis_storage_entries(account: &GenesisAccount) -> Vec<StorageEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::Bytes;
     use reth_provider::{
         ProviderResult,
         providers::{StaticFileProvider, StaticFileProviderRWRefMut},
@@ -935,7 +961,9 @@ mod tests {
         sync::mpsc,
         time::Duration,
     };
+    use tempo_contracts::zones::T13_ZONE_PORTAL_RUNTIME;
     use tempo_primitives::TempoPrimitives;
+    use test_case::test_case;
 
     #[derive(Clone)]
     struct StaticOnlyProvider {
@@ -965,7 +993,8 @@ mod tests {
         assert_eq!(
             sync_accounts(
                 true,
-                &[VALIDATOR_CONFIG_V2_ADDRESS, Address::repeat_byte(0x42)]
+                &[VALIDATOR_CONFIG_V2_ADDRESS, Address::repeat_byte(0x42)],
+                &Genesis::default(),
             ),
             vec![VALIDATOR_CONFIG_V2_ADDRESS, Address::repeat_byte(0x42)]
                 .into_iter()
@@ -973,6 +1002,22 @@ mod tests {
                 .into_iter()
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test_case(Chain::dev(), true, Some(T15_ZONE_PORTAL_RUNTIME) => true)]
+    #[test_case(Chain::dev(), false, Some(T15_ZONE_PORTAL_RUNTIME) => false)]
+    #[test_case(Chain::mainnet(), true, Some(T15_ZONE_PORTAL_RUNTIME) => false)]
+    #[test_case(Chain::dev(), true, Some(T13_ZONE_PORTAL_RUNTIME) => false)]
+    #[test_case(Chain::dev(), true, None => false)]
+    fn syncs_dev_portal(chain: Chain, sync_validators: bool, code: Option<Bytes>) -> bool {
+        let mut genesis = Genesis::default();
+        genesis.config.chain_id = chain.id();
+        genesis.alloc.insert(
+            ZONE_PORTAL_IMPL_ADDRESS,
+            GenesisAccount::default().with_code(code),
+        );
+
+        sync_accounts(sync_validators, &[], &genesis).contains(&ZONE_PORTAL_IMPL_ADDRESS)
     }
 
     #[test]
