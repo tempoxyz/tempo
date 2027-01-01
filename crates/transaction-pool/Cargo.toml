@@ -76,5 +76,6 @@ alloy-signer.workspace = true
 alloy-signer-local.workspace = true
 proptest.workspace = true
 proptest-arbitrary-interop.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 test-case.workspace = true
