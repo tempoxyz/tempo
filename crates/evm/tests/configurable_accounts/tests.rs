@@ -4,13 +4,15 @@ use alloy_eips::{
     eip2930::{AccessList, AccessListItem},
     eip7702::{Authorization, SignedAuthorization},
 };
-use alloy_primitives::{Bytes, KECCAK256_EMPTY, Log, LogData, aliases::U96, bytes, keccak256};
+use alloy_primitives::{
+    Bytes, KECCAK256_EMPTY, Log, LogData, Selector, aliases::U96, bytes, fixed_bytes, keccak256,
+};
 use alloy_sol_types::{SolError, SolEvent, SolValue};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use evm2::{
     EvmFeatures,
     evm::{DynDatabase, registry::HandlerError},
-    interpreter::InstrStop,
+    interpreter::{InstrStop, op},
     version::{GasId, GasParams},
 };
 use p256::ecdsa::{SigningKey, signature::hazmat::PrehashSigner};
@@ -41,8 +43,11 @@ use tempo_chainspec::{
 use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, AccountKeychainError, ISignatureVerifier, ITIP20ChannelReserve,
     PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS,
-    ZONE_PORTAL_PREFIX, account_keychain::IAccountKeychain,
-    configurable_account::IConfigurableAccountShim, nonce::INonce, tip20::ITIP20,
+    ZONE_PORTAL_PREFIX,
+    account_keychain::IAccountKeychain,
+    configurable_account::{IConfigurableAccountShim, ILegacyERC1271},
+    nonce::INonce,
+    tip20::ITIP20,
 };
 use tempo_evm::{
     TempoEvmConfig, TempoInvalidTransaction,
@@ -5029,6 +5034,112 @@ fn configurable_account_erc1271_propagates_verifier_reverts() {
     );
 }
 
+fn registered_account_fixture(spec: TempoHardfork) -> Fixture {
+    let mut f = Fixture::with_spec(true, spec);
+    assert!(f.run(&f.signed(3, vec![f.getter()])).status);
+    f
+}
+
+fn erc1271_signature(f: &Fixture, hash: B256) -> Bytes {
+    let approval = configurable_account_approval(f.account, &f.config, &f.owner, hash);
+    TempoSignature::ConfigurableAccount(approval).to_bytes()
+}
+
+fn legacy_erc1271_input(data: Bytes, signature: Bytes) -> Vec<u8> {
+    ILegacyERC1271::isValidSignatureCall { data, signature }.abi_encode()
+}
+
+/// Safe 1.3.0 and 1.4.1 pass the 66-byte EIP-712 preimage to the contract owner.
+#[test_case(TempoHardfork::T15)]
+#[test_case(TempoHardfork::T16)]
+fn legacy_erc1271_accepts_safe_preimage_from_t16(spec: TempoHardfork) {
+    let mut f = registered_account_fixture(spec);
+    seed_relayer(&mut f);
+    let account = f.account;
+    let data = [b"\x19\x01".as_slice(), &[1; 32], &[2; 32]].concat();
+    let signature = erc1271_signature(&f, keccak256(&data));
+    let input = legacy_erc1271_input(data.into(), signature);
+    let result = relayed(&mut f, Call::new(account, input), AA_GAS_LIMIT, None);
+    if spec == TempoHardfork::T15 {
+        assert!(result.stop.is_revert(), "{result:?}");
+        assert!(result.output.is_empty());
+    } else {
+        assert!(result.status, "{result:?}");
+        assert_eq!(result.output, fixed_bytes!("20c13b0b").abi_encode());
+    }
+    assert!(result.logs.is_empty());
+    assert_eq!(f.commitment(), f.config.commitment().unwrap());
+}
+
+#[test_case(0)]
+#[test_case(32)]
+#[test_case(33)]
+fn legacy_erc1271_hashes_data_and_charges_by_word(len: usize) {
+    let spec = TempoHardfork::T16;
+    let mut f = registered_account_fixture(spec);
+    let account = f.account;
+    let data = Bytes::from(vec![0xab; len]);
+    let hash = keccak256(&data);
+    let signature = erc1271_signature(&f, hash);
+    let hash_input = IConfigurableAccountShim::isValidSignatureCall {
+        hash,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    let legacy_input = legacy_erc1271_input(data, signature);
+    // TIP-1100 charges each form for its own calldata before the shim decodes it.
+    let mut gas_without_input_cost = |input: &[u8], magic: [u8; 4]| {
+        in_storage_ctx(&mut f.evm, || {
+            let output = shim::call(account, input).unwrap();
+            assert_eq!(output.bytes(), Selector::from(magic).abi_encode());
+            StorageCtx.gas_used() - input_cost(spec, input.len()).unwrap()
+        })
+    };
+    let verification_gas = gas_without_input_cost(
+        &hash_input,
+        IConfigurableAccountShim::isValidSignatureCall::SELECTOR,
+    );
+    let legacy_gas = gas_without_input_cost(
+        &legacy_input,
+        ILegacyERC1271::isValidSignatureCall::SELECTOR,
+    );
+    let hash_gas = keccak_cost(len).unwrap();
+    assert_eq!(legacy_gas, verification_gas + hash_gas);
+
+    let limit = input_cost(spec, legacy_input.len()).unwrap() + hash_gas - 1;
+    let (result, _) = StorageCtx::enter_evm_with_gas_limit(&mut f.evm, limit, 0, || {
+        shim::call(account, &legacy_input)
+    });
+    assert!(result.is_err_and(|error| error.is_oog()));
+}
+
+#[test]
+fn legacy_erc1271_rejects_malformed_input_and_propagates_verifier_errors() {
+    let mut f = registered_account_fixture(TempoHardfork::T16);
+    seed_relayer(&mut f);
+    let account = f.account;
+    let signature = erc1271_signature(&f, B256::ZERO);
+    let encode = |signature| legacy_erc1271_input(bytes!("abcd"), signature);
+    let mut verify = |input| relayed(&mut f, Call::new(account, input), AA_GAS_LIMIT, None);
+
+    let mut truncated = encode(Bytes::new());
+    truncated.pop();
+    let result = verify(truncated);
+    assert!(result.stop.is_revert(), "{result:?}");
+    assert!(result.output.is_empty());
+
+    assert_reverts_with(
+        &verify(encode(Bytes::new())),
+        ISignatureVerifier::InvalidFormat {},
+        "malformed witness",
+    );
+    assert_reverts_with(
+        &verify(encode(signature)),
+        ISignatureVerifier::InvalidSignature {},
+        "wrong digest",
+    );
+}
+
 /// The marker is reserved for registered accounts and must remain an invalid opcode elsewhere.
 #[test_case(TempoHardfork::T13, true, bytes!("ef"))]
 #[test_case(TempoHardfork::T14, false, bytes!("ef"))]
@@ -5052,21 +5163,28 @@ fn configurable_marker_is_gated_by_fork_and_commitment(
 }
 
 /// Calls through the marker use the storage context of the EVM call kind.
-#[test]
-fn configurable_marker_static_and_delegate_calls() {
-    let mut f = Fixture::new();
+#[test_case(TempoHardfork::T14, None)]
+#[test_case(TempoHardfork::T16, Some(bytes!("abcd")))]
+fn configurable_marker_static_and_delegate_calls(spec: TempoHardfork, preimage: Option<Bytes>) {
+    let mut f = registered_account_fixture(spec);
     let account = f.account;
-    assert!(f.run(&f.signed(3, vec![f.getter()])).status);
     seed_relayer(&mut f);
-    let approval =
-        configurable_account_approval(account, &f.config, &f.owner, CONFIGURABLE_ACCOUNT_HASH);
-    let input = IConfigurableAccountShim::isValidSignatureCall {
-        hash: CONFIGURABLE_ACCOUNT_HASH,
-        signature: TempoSignature::ConfigurableAccount(approval).to_bytes(),
-    }
-    .abi_encode();
-    for kind in [0xfa, 0xf4, 0xf2] {
-        let prefix = if kind == 0xf2 {
+    let hash = preimage
+        .as_ref()
+        .map_or(CONFIGURABLE_ACCOUNT_HASH, keccak256);
+    let signature = erc1271_signature(&f, hash);
+    let (input, magic) = match preimage {
+        Some(data) => (
+            legacy_erc1271_input(data, signature),
+            ILegacyERC1271::isValidSignatureCall::SELECTOR,
+        ),
+        None => (
+            IConfigurableAccountShim::isValidSignatureCall { hash, signature }.abi_encode(),
+            IConfigurableAccountShim::isValidSignatureCall::SELECTOR,
+        ),
+    };
+    for call_opcode in [op::STATICCALL, op::DELEGATECALL, op::CALLCODE] {
+        let prefix = if call_opcode == op::CALLCODE {
             bytes!("365f5f375f5f365f5f73")
         } else {
             bytes!("365f5f375f5f365f73")
@@ -5074,23 +5192,20 @@ fn configurable_marker_static_and_delegate_calls() {
         let code = [
             prefix.as_ref(),
             account.as_slice(),
-            &[0x5a, kind],
+            &[op::GAS, call_opcode],
             bytes!("503d5f5f3e3d5ff3").as_ref(),
         ]
         .concat();
-        let mut call = f.install_contract(Address::repeat_byte(kind), code);
+        let mut call = f.install_contract(Address::repeat_byte(call_opcode), code);
         call.input = input.clone().into();
-        let result = relayed(&mut f, call, 1_000_000, None);
+        let result = relayed(&mut f, call, AA_GAS_LIMIT, None);
         assert!(result.status, "{result:?}");
-        let expected = if kind == 0xfa {
-            [0x16, 0x26, 0xba, 0x7e]
+        let expected = if call_opcode == op::STATICCALL {
+            magic
         } else {
             [0xff; 4]
         };
-        assert_eq!(
-            result.output,
-            IConfigurableAccountShim::isValidSignatureCall::abi_encode_returns(&expected.into())
-        );
+        assert_eq!(result.output, Selector::from(expected).abi_encode());
     }
     assert_eq!(f.commitment(), f.config.commitment().unwrap());
 }

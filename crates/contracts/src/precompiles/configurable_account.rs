@@ -79,4 +79,11 @@ sol! {
         function onERC721Received(address operator, address from, uint256 tokenId, bytes calldata data)
             external view returns (bytes4);
     }
+
+    /// Legacy ERC-1271 hook on registered configurable accounts from T16 (TIP-1212).
+    interface ILegacyERC1271 {
+        /// Returns 0x20c13b0b when the current owners approve keccak256(data), or 0xffffffff
+        /// for an account or configuration mismatch. Propagates verifier reverts.
+        function isValidSignature(bytes calldata data, bytes calldata signature) external view returns (bytes4);
+    }
 }
