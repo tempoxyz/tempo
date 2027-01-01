@@ -7,8 +7,11 @@ use futures::{SinkExt, StreamExt, stream};
 use p256::{ecdsa::SigningKey as P256SigningKey, elliptic_curve::rand_core::OsRng};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tempo_contracts::precompiles::account_keychain::IAccountKeychain::{
-    KeyInfo, SignatureType as KeyInfoSignatureType,
+use tempo_contracts::{
+    TempoHardfork,
+    precompiles::account_keychain::IAccountKeychain::{
+        KeyInfo, SignatureType as KeyInfoSignatureType,
+    },
 };
 use tempo_primitives::transaction::tt_signature::{KeychainSignature, TempoSignature};
 use tokio::sync::Notify;
@@ -144,6 +147,10 @@ impl ZoneRpcApi for MockZoneRpcApi {
             .copied()
             .unwrap_or_default();
         Box::pin(async move { Ok(Some(commitment)) })
+    }
+
+    fn tempo_hardfork(&self) -> eyre::Result<TempoHardfork> {
+        Ok(TempoHardfork::T15)
     }
 
     fn block_number(&self) -> BoxFut<'_> {
