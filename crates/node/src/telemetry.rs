@@ -9,9 +9,15 @@ use eyre::WrapErr as _;
 use jiff::SignedDuration;
 use reth_node_metrics::recorder::install_prometheus_recorder;
 use reth_tracing::tracing;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use sysinfo::{Disks, System};
 use url::Url;
+
+/// Lower bound for the timeout of one metrics push.
+const MIN_PUSH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 struct HardwareInfo {
@@ -114,7 +120,7 @@ pub fn install_prometheus_metrics(
     context: Context,
     config: PrometheusMetricsConfig,
 ) -> eyre::Result<()> {
-    let interval: std::time::Duration = config
+    let interval: Duration = config
         .interval
         .try_into()
         .wrap_err("invalid metrics duration")?;
@@ -130,7 +136,11 @@ pub fn install_prometheus_metrics(
         .append_pair("extra_label", &extra_label);
 
     let url = endpoint.to_string();
-    let client = reqwest::Client::new();
+    // The pushes run one after another, so a request that never completes would stop the
+    // exporter until the node restarts.
+    let client = reqwest::Client::builder()
+        .timeout(interval.max(MIN_PUSH_TIMEOUT))
+        .build()?;
     let auth_header = config.auth_header;
 
     let reth_recorder = install_prometheus_recorder();
