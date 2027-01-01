@@ -1,5 +1,16 @@
 # Changelog
 
+## `tempo-chainspec@2.0.0`
+
+### Major Changes
+
+- Scheduled T15 activation on Moderato for 7 January 2027 at 15:00 UTC and mainnet for 12 January 2027 at 15:00 UTC. Updated public hardfork timestamp lookups to return the scheduled times. (by Jennifer, [#10081](https://github.com/tempoxyz/tempo/pull/10081))
+
+### Patch Changes
+
+- Added the T15 zone prover image to `zone_verifier::APPROVED_PCRS`. (by Tanishk Goyal, [#10091](https://github.com/tempoxyz/tempo/pull/10091))
+- The T15 ZonePortal returns plain withdrawals to `ReceivePolicyGuard` to the zone without waiting for withdrawal capacity. (by @Rjected, [#9948](https://github.com/tempoxyz/tempo/pull/9948))
+
 ## `tempo-chainspec@1.18.0`
 
 ### Patch Changes

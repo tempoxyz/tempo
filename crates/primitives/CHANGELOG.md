@@ -1,5 +1,15 @@
 # Changelog
 
+## `tempo-primitives@2.0.0`
+
+### Minor Changes
+
+- Renamed `AASigned::populate_key_id` to `populate_secp256k1_key_id`: it and serialization recover only secp256k1 access keys. Every other keychain signature serializes the `keyId` it names without a verification. (by Matthias Seitz, [#10072](https://github.com/tempoxyz/tempo/pull/10072))
+
+### Patch Changes
+
+- Enabled the `ml-dsa` `alloc` feature so the no_std ML-DSA-65 verifier keeps its key state on the heap, cutting its stack use from about 190 KiB to about 80 KiB. (by Tanishk Goyal, [#10084](https://github.com/tempoxyz/tempo/pull/10084))
+
 ## `tempo-primitives@1.18.0`
 
 ### Minor Changes
