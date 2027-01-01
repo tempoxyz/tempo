@@ -32,7 +32,6 @@ reth-primitives-traits.workspace = true
 reth-storage-api.workspace = true
 
 # alloy
-alloy-chains.workspace = true
 alloy-consensus.workspace = true
 alloy-contract.workspace = true
 alloy-eips.workspace = true
