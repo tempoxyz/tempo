@@ -1,48 +1,46 @@
-# public-mix weighted by gas instead of transactions, so zone settlement and Earn take the block
-# share they take on mainnet: zone portal transactions are 10.5% of mainnet's transactions but
-# 44% of its gas (batch settles ~968K gas each), in the 30 days to 2026-11-29.
-# Same blend as public-mix.yml: mainnet now, 50/50 with a projection of mid-2027 traffic,
-# using mainnet's measured gas per transaction.
+# Public workload, weighted by gas. Uses the same 50/50 transaction blend as public-mix.yml
+# (2026-12-02 to 2026-12-31 UTC mainnet and a July 2027 scenario), converted using measured
+# mainnet gas per transaction. Input weights compensate for the observed bench gas split.
 #
-#   template                 gas %  mainnet now  projected
-#   zone_withdraw              20       44 for both zone rows:      7
-#   zone_deposit               15       settles 39, withdrawals 5,  2
-#                                       deposits 1
-#   vault_deposit              17        4                          35
-#   vault_withdraw              7        2                          14
-#   keychain_spend             15        5                          28
-#   public_transfer            12        9                          13
-#   public_transfer_memo        4        6                          0
-#   dex_swap                    4        4                          0
-#   public_mint                 3        6 (bridge/issuer/mint)     1
-#   account_first_receive       2        -                          -
-#   mpp_open_only               1      0.4                          0
+#   template                 weight    mainnet %  projected %
+#   zone_withdraw                23        31.00         7.50
+#   zone_deposit                 18        23.97         7.39
+#   vault_deposit                15         6.81        25.10
+#   vault_withdraw                3         0.60         6.81
+#   keychain_spend               11         1.86        33.48
+#   public_transfer              20        21.71        19.72
+#   public_transfer_memo          2         4.22         0.01
+#   dex_swap                      3         4.58         0.00
+#   public_mint                   3         4.99         0.00
+#   account_first_receive         1            —         0.00
+#   mpp_open_only                 1         0.26         0.00
 #
-# Mainnet's other general-lane contract calls (~15% of gas) are spread across the rest.
-# Both the tempo harness and the multi-region runner run it gas-weighted (only public-mix runs as tx shares).
+# The two source columns are gas shares after mapping to the modeled templates, before
+# bench calibration and rounding. First receive is not measured separately on mainnet.
+# Both the tempo harness and the multi-region runner run this preset gas-weighted.
 # Same fixtures and requirements as public-mix: chain 1337, T12+ and nonzero state bloat.
 include: public-mix.yml
 
 mix:
   - template: zone_withdraw
-    weight: 20
+    weight: 23
   - template: zone_deposit
-    weight: 15
+    weight: 18
   - template: vault_deposit
-    weight: 17
-  - template: vault_withdraw
-    weight: 7
-  - template: keychain_spend
     weight: 15
+  - template: vault_withdraw
+    weight: 3
+  - template: keychain_spend
+    weight: 11
   - template: public_transfer
-    weight: 12
+    weight: 20
   - template: public_transfer_memo
-    weight: 4
+    weight: 2
   - template: dex_swap
-    weight: 4
+    weight: 3
   - template: public_mint
     weight: 3
   - template: account_first_receive
-    weight: 2
+    weight: 1
   - sequence: mpp_open_only
     weight: 1
