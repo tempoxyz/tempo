@@ -15,6 +15,7 @@ use commonware_cryptography::{
     Committable, Digested, Digestible, Signer as _,
     ed25519::{PrivateKey, PublicKey},
 };
+use commonware_runtime::Spawner;
 use reth_consensus::ConsensusError;
 use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_ethereum::chainspec::{EthChainSpec as _, ForkCondition};
@@ -34,7 +35,8 @@ use tempo_precompiles::{
     storage::StorageKey, tip20::tip20_slots, tip403_registry::tip403_registry_slots,
 };
 use tempo_primitives::{TempoConsensusContext, TempoTxEnvelope};
-use tracing::warn;
+use tracing::{Span, warn};
+use zstd::zstd_safe::CParameter;
 
 use crate::consensus::Digest;
 use tempo_evm::consensus::{
@@ -372,6 +374,24 @@ impl EncodeSize for Block {
 }
 
 impl Block {
+    /// Start compressing while the proposer waits for its return deadline.
+    /// If the runtime cancels this task, the first encoder fills the shared slot.
+    pub(super) fn prepare_broadcast(&self, runtime: &impl Spawner) {
+        if self.compressed.is_none() || self.encoded_execution_block().len() < MIN_COMPRESSION_SIZE
+        {
+            return;
+        }
+        let block = self.clone();
+        let span = Span::current();
+        runtime
+            .child("compress_proposal")
+            .shared(true)
+            .spawn(move |_| async move {
+                let _entered = span.enter();
+                block.compressed_frame();
+            });
+    }
+
     fn compressed_frame(&self) -> Option<&Compressed> {
         self.compressed
             .as_ref()?
@@ -417,22 +437,40 @@ impl Block {
             && let Some(bal) = &self.block_access_list
             && bal.len() >= MIN_COMPRESSION_SIZE
         {
-            let dictionary = slot_dictionary(&self.body().transactions);
-            if dictionary.len() > 1 {
-                let execution = zstd::bulk::compress(body, 2)?;
-                let access_list =
-                    zstd::bulk::Compressor::with_dictionary(4, &dictionary)?.compress(bal)?;
-                if valid_frame_size(body.len(), execution.len())
-                    && valid_frame_size(bal.len(), access_list.len())
-                {
-                    let mut bytes = Vec::with_capacity(
-                        execution.len().encode_size() + execution.len() + access_list.len(),
-                    );
-                    execution.len().write(&mut bytes);
-                    bytes.extend_from_slice(&execution);
-                    bytes.extend_from_slice(&access_list);
-                    return Ok((ZSTD_V2, bytes));
+            let frames = std::thread::scope(|scope| -> std::io::Result<_> {
+                // Neither the dictionary nor the BAL depends on the encoded body.
+                let execution = std::thread::Builder::new()
+                    .name("proposal-body".into())
+                    .spawn_scoped(scope, || zstd::bulk::compress(body, 2));
+                let dictionary = slot_dictionary(&self.body().transactions);
+                if dictionary.len() == 1 {
+                    return Ok(None);
                 }
+                let mut encoder = zstd::bulk::Compressor::with_dictionary(1, &dictionary)?;
+                // Keep the transfer keys in reach even near the end of a large BAL.
+                encoder.set_parameter(CParameter::WindowLog(22))?;
+                encoder.set_parameter(CParameter::HashLog(18))?;
+                encoder.set_parameter(CParameter::MinMatch(5))?;
+                let access_list = encoder.compress(bal)?;
+                let execution = match execution {
+                    Ok(worker) => worker.join().map_err(|_| {
+                        std::io::Error::other("execution block compression panicked")
+                    })??,
+                    Err(_) => zstd::bulk::compress(body, 2)?,
+                };
+                Ok(Some((execution, access_list)))
+            })?;
+            if let Some((execution, access_list)) = frames
+                && valid_frame_size(body.len(), execution.len())
+                && valid_frame_size(bal.len(), access_list.len())
+            {
+                let mut bytes = Vec::with_capacity(
+                    execution.len().encode_size() + execution.len() + access_list.len(),
+                );
+                execution.len().write(&mut bytes);
+                bytes.extend_from_slice(&execution);
+                bytes.extend_from_slice(&access_list);
+                return Ok((ZSTD_V2, bytes));
             }
         }
         let mut plain = Vec::with_capacity(size);

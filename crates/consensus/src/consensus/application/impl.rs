@@ -124,7 +124,7 @@ impl Inner {
         ),
         err(level = Level::WARN),
     )]
-    async fn build<TContext: Clock>(
+    async fn build<TContext: Clock + Spawner>(
         &self,
         runtime: &TContext,
         context: Context<Digest, PublicKey>,
@@ -260,6 +260,7 @@ impl Inner {
         let payload_validation_work_elapsed = payload.validation_work_duration;
         let validation_latency_elapsed = payload.validation_latency_duration;
         let proposal = payload.block;
+        proposal.prepare_broadcast(runtime);
         if self.leads_child(round, proposal.height()) {
             self.speculate_on(&proposal, runtime.current().epoch_millis());
         }

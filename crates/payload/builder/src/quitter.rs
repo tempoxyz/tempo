@@ -62,7 +62,8 @@ use tempo_evm::{
 };
 use tempo_payload_types::TempoPayloadAttributes;
 use tempo_precompiles::{
-    ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, storage::StorageAction,
+    ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS,
+    storage::StorageAction,
 };
 use tempo_primitives::{AASigned, TempoAddressExt, TempoHeader, TempoReceipt};
 use tempo_transaction_pool::{SpeculationParent, TempoTransactionPool, best::BestTransaction};
@@ -175,7 +176,18 @@ impl Queue {
         // The queue is shared across parents. A cold read from a discarded parent
         // can pin one worker but never creates another generation of I/O threads.
         let concurrency = runtime.prewarming_pool().current_num_threads().clamp(2, 24);
-        tracing::info!(target: "payload_builder::quitter", workers = concurrency, batch = BATCH, "starting speculative builder");
+        // A restored snapshot may still contain a different portal than the genesis file.
+        let portal_code_hash = match provider
+            .latest()
+            .and_then(|state| state.basic_account(&ZONE_PORTAL_IMPL_ADDRESS))
+        {
+            Ok(account) => account.and_then(|account| account.bytecode_hash),
+            Err(error) => {
+                warn!(target: "payload_builder::quitter", %error, "could not read the benchmark portal account");
+                None
+            }
+        };
+        tracing::info!(target: "payload_builder::quitter", workers = concurrency, batch = BATCH, ?portal_code_hash, "starting speculative builder");
         // The consumer may still be importing the last wave. Keep at most
         // half a wave queued, without increasing the number of workers.
         let (jobs, work) = bounded::<BatchJob>(concurrency + concurrency / 2);
