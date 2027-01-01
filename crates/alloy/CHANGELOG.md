@@ -1,5 +1,11 @@
 # Changelog
 
+## `tempo-alloy@2.0.0`
+
+### Patch Changes
+
+- From T15, a `configurableAccountSimulation` or `keyAuthorizationSimulation` approval that omits `keyType` is estimated as SLH-DSA, the most expensive signature type, instead of a maximum-size `WebAuthn` approval, so the estimate also covers ML-DSA-65 and SLH-DSA owners. `eth_simulateV1` still models `WebAuthn`. (by Matthias Seitz, [#10088](https://github.com/tempoxyz/tempo/pull/10088))
+
 ## `tempo-alloy@1.18.0`
 
 ### Patch Changes
