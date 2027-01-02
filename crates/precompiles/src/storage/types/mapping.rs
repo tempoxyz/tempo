@@ -76,7 +76,7 @@ impl<K, V: StorableType> Mapping<K, V> {
     where
         K: StorageKey,
     {
-        let slot = entry_slot(key, base, Some(address), Some(V::LAYOUT));
+        let slot = entry_slot(key, base, address, Some(V::LAYOUT));
         V::handle(slot, LayoutCtx::FULL, address)
     }
 
@@ -165,13 +165,13 @@ where
 pub(crate) fn entry_slot<K: StorageKey>(
     key: &K,
     base: U256,
-    owner: Option<Address>,
+    address: Address,
     value: Option<Layout>,
 ) -> U256 {
     let slot = key.mapping_slot(base);
     #[cfg(feature = "slot-keys")]
     crate::storage::slot_keys::annotate(
-        owner,
+        address,
         slot,
         crate::storage::slot_keys::Annotation::Mapping(K::KEY_ENCODING, value),
     );

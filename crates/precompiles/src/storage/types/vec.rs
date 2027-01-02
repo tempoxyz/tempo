@@ -56,7 +56,7 @@ where
         }
 
         // Pack elements if necessary. Vec elements can't be split across slots.
-        let data_start = vector_data_slot(len_slot, slot_keys::owner(storage), T::LAYOUT);
+        let data_start = vector_data_slot(storage, len_slot, T::LAYOUT);
         if T::BYTES <= 16 {
             load_packed_elements(storage, data_start, length, T::BYTES)
         } else {
@@ -66,7 +66,7 @@ where
 
     fn store<S: StorageOps>(&self, storage: &mut S, len_slot: U256, ctx: LayoutCtx) -> Result<()> {
         debug_assert!(ctx.is_full(), "Dynamic arrays cannot be packed");
-        let data_start = vector_data_slot(len_slot, slot_keys::owner(storage), T::LAYOUT);
+        let data_start = vector_data_slot(storage, len_slot, T::LAYOUT);
 
         // (T5+) Cleanup stale tail, if necessary.
         if !ctx.skip_tail_cleanup() && StorageCtx.spec().is_t5() {
@@ -105,7 +105,7 @@ where
             return Ok(());
         }
 
-        let data_start = vector_data_slot(len_slot, slot_keys::owner(storage), T::LAYOUT);
+        let data_start = vector_data_slot(storage, len_slot, T::LAYOUT);
         clear_elements::<T, S>(storage, data_start, 0, length)
     }
 }
@@ -250,7 +250,7 @@ where
     pub fn data_slot(&self) -> ::alloy::primitives::U256 {
         *self
             .data_slot
-            .get_or_init(|| vector_data_slot(self.len_slot, Some(self.address), T::LAYOUT))
+            .get_or_init(|| vector_data_slot(&self.as_slot(), self.len_slot, T::LAYOUT))
     }
 
     /// Returns a `Slot` accessor for full-vector operations.
@@ -417,10 +417,10 @@ fn load_checked_len<S: StorageOps>(storage: &S, slot: U256) -> Result<usize> {
 
 #[inline]
 #[cfg_attr(not(feature = "slot-keys"), expect(unused_variables))]
-fn vector_data_slot(base: U256, owner: Option<Address>, element: Layout) -> U256 {
+fn vector_data_slot(storage: &impl StorageOps, base: U256, element: Layout) -> U256 {
     let slot = calc_data_slot(base);
     #[cfg(feature = "slot-keys")]
-    slot_keys::annotate(owner, slot, slot_keys::Annotation::Vector(element));
+    storage.record_layout(slot, slot_keys::Annotation::Vector(element));
     slot
 }
 

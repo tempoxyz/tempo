@@ -335,11 +335,9 @@ pub enum CallOutcome {
 /// Abstracts over persistent storage (SLOAD/SSTORE) and transient storage (TLOAD/TSTORE).
 /// Implementors must route to the appropriate opcode.
 pub trait StorageOps {
-    /// Owner of local persistent storage, or `None` for transient, remote or unknown storage.
+    /// Records a derived slot's layout for local persistent storage. Other backends ignore it.
     #[cfg(feature = "slot-keys")]
-    fn persistent_address(&self) -> Option<Address> {
-        None
-    }
+    fn record_layout(&self, _slot: U256, _layout: slot_keys::Annotation) {}
 
     /// Stores a value at the provided slot.
     fn store(&mut self, slot: U256, value: U256) -> Result<()>;

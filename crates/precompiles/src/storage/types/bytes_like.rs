@@ -190,7 +190,7 @@ where
 
     if is_long {
         // Long string: read data from keccak256(base_slot) + i
-        let slot_start = bytes_data_slot(base_slot, slot_keys::owner(storage));
+        let slot_start = bytes_data_slot(storage, base_slot);
         let chunks = calc_chunks(length);
         let mut data = Vec::new();
 
@@ -237,7 +237,7 @@ fn store_bytes_like<S: StorageOps>(
             let prev_chunks = calc_chunks(calc_string_length(prev, true)?);
             let new_chunks = if new_is_long { calc_chunks(new_len) } else { 0 };
             if prev_chunks > new_chunks {
-                let slot_start = bytes_data_slot(base_slot, slot_keys::owner(storage));
+                let slot_start = bytes_data_slot(storage, base_slot);
                 for i in new_chunks..prev_chunks {
                     storage.store(slot_start + U256::from(i), U256::ZERO)?;
                 }
@@ -252,8 +252,7 @@ fn store_bytes_like<S: StorageOps>(
         storage.store(base_slot, encode_long_string_length(new_len))?;
 
         // Store data in chunks at keccak256(base_slot) + i
-        let slot_start =
-            data_slot.unwrap_or_else(|| bytes_data_slot(base_slot, slot_keys::owner(storage)));
+        let slot_start = data_slot.unwrap_or_else(|| bytes_data_slot(storage, base_slot));
         for (i, chunk) in bytes.chunks(32).enumerate() {
             let slot = slot_start + U256::from(i);
 
@@ -279,7 +278,7 @@ fn delete_bytes_like<S: StorageOps>(storage: &mut S, base_slot: U256) -> Result<
     if is_long {
         // Long string: need to clear data slots as well
         let length = calc_string_length(base_value, true)?;
-        let slot_start = bytes_data_slot(base_slot, slot_keys::owner(storage));
+        let slot_start = bytes_data_slot(storage, base_slot);
         let chunks = calc_chunks(length);
 
         // Clear all data slots
@@ -295,10 +294,10 @@ fn delete_bytes_like<S: StorageOps>(storage: &mut S, base_slot: U256) -> Result<
 
 #[inline]
 #[cfg_attr(not(feature = "slot-keys"), expect(unused_variables))]
-fn bytes_data_slot(base: U256, owner: Option<Address>) -> U256 {
+fn bytes_data_slot(storage: &impl StorageOps, base: U256) -> U256 {
     let slot = calc_data_slot(base);
     #[cfg(feature = "slot-keys")]
-    slot_keys::annotate(owner, slot, slot_keys::Annotation::BytesLike);
+    storage.record_layout(slot, slot_keys::Annotation::BytesLike);
     slot
 }
 

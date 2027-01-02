@@ -513,7 +513,7 @@ impl OrderMapping {
         entry_slot(
             &order_id,
             stablecoin_dex::slots::ORDERS,
-            Some(STABLECOIN_DEX_ADDRESS),
+            STABLECOIN_DEX_ADDRESS,
             None,
         )
     }

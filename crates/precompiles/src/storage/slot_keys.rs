@@ -3,7 +3,7 @@
 //!
 //! Only `slot_keys::record` with the `slot-keys` feature enables recording.
 
-use alloy::primitives::{Address, U256};
+use alloy::primitives::U256;
 use std::collections::BTreeMap;
 
 /// How a hashed slot was derived from the slot it lives under.
@@ -28,7 +28,11 @@ pub struct SlotKeys {
 impl SlotKeys {
     /// Returns the layout at this exact slot, or `None` if missing or conflicting.
     #[cfg(feature = "slot-keys")]
-    pub fn annotation(&self, address: Address, slot: U256) -> Option<Annotation> {
+    pub fn annotation(
+        &self,
+        address: alloy::primitives::Address,
+        slot: U256,
+    ) -> Option<Annotation> {
         *self.annotations.get(&address)?.get(&slot)?
     }
 
@@ -90,25 +94,10 @@ pub(crate) fn track(slot: U256, derivation: Derivation) {
     }
 }
 
-#[inline]
-#[cfg_attr(not(feature = "slot-keys"), expect(unused_variables))]
-pub(super) fn owner(storage: &impl super::StorageOps) -> Option<Address> {
-    #[cfg(feature = "slot-keys")]
-    {
-        storage.persistent_address()
-    }
-    #[cfg(not(feature = "slot-keys"))]
-    {
-        None
-    }
-}
-
 #[cfg(feature = "slot-keys")]
 #[inline]
-pub(super) fn annotate(owner: Option<Address>, slot: U256, annotation: Annotation) {
-    if let Some(address) = owner
-        && RECORDER.is_set()
-    {
+pub(super) fn annotate(address: alloy::primitives::Address, slot: U256, annotation: Annotation) {
+    if RECORDER.is_set() {
         RECORDER.with(|keys| {
             let mut keys = keys.borrow_mut();
             let layouts = keys.annotations.entry(address).or_default();
@@ -126,7 +115,7 @@ mod tests {
 
     use std::{cell::RefCell, fmt::Debug, ops::IndexMut};
 
-    use alloy::primitives::{B256, FixedBytes, I256};
+    use alloy::primitives::{Address, B256, FixedBytes, I256};
     use proptest::prelude::*;
 
     use crate::{

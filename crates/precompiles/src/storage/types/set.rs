@@ -52,8 +52,8 @@ use std::{
 use crate::{
     error::{Result, TempoPrecompileError},
     storage::{
-        Handler, Layout, LayoutCtx, Storable, StorableType, StorageKey, StorageOps, slot_keys,
-        types::{Mapping, Slot, mapping::entry_slot, vec::VecHandler},
+        Handler, Layout, LayoutCtx, Storable, StorableType, StorageKey, StorageOps,
+        types::{Mapping, Slot, vec::VecHandler},
     },
 };
 
@@ -226,11 +226,11 @@ where
         let values: Vec<T> = Vec::load(storage, slot, LayoutCtx::FULL)?;
 
         for value in values {
-            let pos_slot = entry_slot(
-                &value,
-                slot + U256::ONE,
-                slot_keys::owner(storage),
-                Some(u32::LAYOUT),
+            let pos_slot = value.mapping_slot(slot + U256::ONE);
+            #[cfg(feature = "slot-keys")]
+            storage.record_layout(
+                pos_slot,
+                crate::storage::slot_keys::Annotation::Mapping(T::KEY_ENCODING, Some(u32::LAYOUT)),
             );
             <U256 as Storable>::delete(storage, pos_slot, LayoutCtx::FULL)?;
         }

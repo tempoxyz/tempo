@@ -128,8 +128,8 @@ impl<T> Slot<T> {
 
 impl<T> StorageOps for Slot<T> {
     #[cfg(feature = "slot-keys")]
-    fn persistent_address(&self) -> Option<Address> {
-        Some(self.address)
+    fn record_layout(&self, slot: U256, layout: crate::storage::slot_keys::Annotation) {
+        crate::storage::slot_keys::annotate(self.address, slot, layout);
     }
 
     fn load(&self, slot: U256) -> Result<U256> {
