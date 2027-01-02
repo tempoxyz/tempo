@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use alloy_primitives::{Address, B256, U256};
-use tempo_contracts::precompiles::TIP_FEE_MANAGER_ADDRESS;
+use tempo_contracts::precompiles::{STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StorageAction {
@@ -18,6 +18,10 @@ pub enum StorageAction {
     /// `sload_value` - Slot value before store
     /// `value` - New value to store
     Sstore(Address, U256, U256, U256),
+    /// TIP-1060 balance slot and value read during SSTORE accounting.
+    CreditLoad(U256, U256),
+    /// TIP-1060 balance slot, previous value and new value during SSTORE accounting.
+    CreditStore(U256, U256, U256),
     /// Records an increment of a storage slot by delta.
     ///
     /// If the slot **was** zero before incrementing,
@@ -61,8 +65,7 @@ pub enum StorageAction {
     Marker(FeeHook),
 }
 
-/// Brackets a protocol fee hook. The actions between a hook's start marker and the next
-/// [`Self::End`] are the hook's own. A hook that fails records no end marker.
+/// Brackets a fee transfer or storage credit settlement. A failed hook has no [`Self::End`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeeHook {
     /// Pre-tx fee hook starts, charging `amount` of `token` to `payer`. Emits no logs.
@@ -71,9 +74,11 @@ pub enum FeeHook {
         token: Address,
         amount: U256,
     },
+    /// Pending storage credits are settled before finalizing the gas refund.
+    StorageCreditRefund,
     /// Post-tx fee hook starts, refunding `refund` of `amount`. Its fee transfer is log `log`.
     PostTx { refund: U256, log: usize },
-    /// The fee hook the last marker started returned.
+    /// The preceding hook returned successfully.
     End,
 }
 
@@ -87,6 +92,7 @@ impl StorageAction {
             | Self::Sinc(address, ..)
             | Self::Sdec(address, ..)
             | Self::ConfigCommitment(address, ..) => *address,
+            Self::CreditLoad(..) | Self::CreditStore(..) => STORAGE_CREDITS_ADDRESS,
             Self::FeeAmmSwap(..) | Self::FeeAmmLiquidityCheck(..) | Self::Marker(_) => {
                 TIP_FEE_MANAGER_ADDRESS
             }
@@ -154,7 +160,8 @@ impl StorageActions {
         }
     }
 
-    /// Replaces the recorded storage actions with an empty buffer, returning the previous actions.
+    /// Drains observed actions without resetting replay eligibility. Returns `None` when disabled.
+    /// Bytecode SSTOREs contribute only their TIP-1060 accounting.
     pub fn take(&self) -> Option<Vec<StorageAction>> {
         self.replace(Vec::new())
     }
@@ -171,14 +178,15 @@ impl StorageActions {
 
     /// Marks the actions as unable to replay the transaction, until [`Self::take_replay`] or
     /// [`Self::clear`] resets them.
+    #[inline]
     pub fn mark_unreplayable(&self) {
         if let Self::Enabled(state) = self {
             state.borrow_mut().unreplayable = true;
         }
     }
 
-    /// Takes the actions for replay: `None` when disabled or
-    /// [marked unreplayable](Self::mark_unreplayable).
+    /// Returns `None` when disabled or [marked unreplayable](Self::mark_unreplayable).
+    /// Callers must still check transaction eligibility because bytecode reads are omitted.
     pub fn take_replay(&self) -> Option<Vec<StorageAction>> {
         let Self::Enabled(state) = self else {
             return None;

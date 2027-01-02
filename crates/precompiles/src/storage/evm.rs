@@ -375,7 +375,7 @@ where
     ) -> Result<SLoad, Self::Error> {
         let value = self.sload_journal(address, key, skip_cold_load)?;
         self.actions
-            .record_always(StorageAction::Sload(address, key, value.value));
+            .record_always(StorageAction::CreditLoad(key, value.value));
         Ok(value)
     }
 
@@ -388,12 +388,8 @@ where
         skip_cold_load: bool,
     ) -> Result<SstoreTransitionFlags, Self::Error> {
         let result = self.sstore_journal(address, key, value, skip_cold_load)?;
-        self.actions.record_always(StorageAction::Sstore(
-            address,
-            key,
-            result.present_value,
-            value,
-        ));
+        self.actions
+            .record_always(StorageAction::CreditStore(key, result.present_value, value));
         Ok(result.into())
     }
 
@@ -2070,13 +2066,21 @@ mod tests {
         let owner = Address::repeat_byte(0x33);
         let key = U256::from(1);
         let mut evm = TestEvm::with_storage(TempoHardfork::T7, owner, key, U256::ONE);
-        let mut provider = evm.provider_max_gas();
+        let actions = StorageActions::enabled();
+        let mut provider = evm.provider_max_gas().with_actions(actions.clone());
+        let slot = StorageCredits::slot(owner);
 
         assert_eq!(provider.sload(owner, key)?, U256::ONE);
-        provider.sstore(owner, key, U256::ZERO)?;
+        actions.unrecorded(|| provider.sstore(owner, key, U256::ZERO))?;
+        assert_eq!(provider.sload(STORAGE_CREDITS_ADDRESS, slot)?, U256::ONE);
         assert_eq!(
-            provider.sload(STORAGE_CREDITS_ADDRESS, StorageCredits::slot(owner))?,
-            U256::ONE
+            actions.take(),
+            Some(vec![
+                StorageAction::Sload(owner, key, U256::ONE),
+                StorageAction::CreditLoad(slot, U256::ZERO),
+                StorageAction::CreditStore(slot, U256::ZERO, U256::ONE),
+                StorageAction::Sload(STORAGE_CREDITS_ADDRESS, slot, U256::ONE),
+            ])
         );
         Ok(())
     }

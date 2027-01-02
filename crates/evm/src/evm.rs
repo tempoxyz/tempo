@@ -1109,8 +1109,8 @@ mod runtime_tests {
 
         for action in actions {
             match *action {
-                StorageAction::Sload(address, slot, value) => {
-                    let key = (address, slot);
+                StorageAction::Sload(_, slot, value) | StorageAction::CreditLoad(slot, value) => {
+                    let key = (action.address(), slot);
                     storage_state.apply_sload_value(key, value, "SLOAD", hardfork);
                 }
                 StorageAction::FeeTokenBalanceCheck(
@@ -1128,8 +1128,9 @@ mod runtime_tests {
                     );
                     assert_eq!(current >= required, sufficient);
                 }
-                StorageAction::Sstore(address, slot, sload_value, value) => {
-                    let key = (address, slot);
+                StorageAction::Sstore(_, slot, sload_value, value)
+                | StorageAction::CreditStore(slot, sload_value, value) => {
+                    let key = (action.address(), slot);
                     storage_state.apply_sload_value(key, sload_value, "SSTORE", hardfork);
                     storage_state.reconstructed.insert(key, value);
                 }
@@ -1305,6 +1306,12 @@ mod runtime_tests {
                         labels.address(action.address()),
                         labels.slot(action.address(), slot),
                     )
+                }
+                StorageAction::CreditLoad(slot, value) => {
+                    format!("CreditLoad({}, {value})", labels.slot(action.address(), slot))
+                }
+                StorageAction::CreditStore(slot, before, after) => {
+                    format!("CreditStore({}, {before}, {after})", labels.slot(action.address(), slot))
                 }
                 StorageAction::Marker(marker) => format!("FeeHook::{marker:?}"),
                 StorageAction::FeeAmmLiquidityCheck(

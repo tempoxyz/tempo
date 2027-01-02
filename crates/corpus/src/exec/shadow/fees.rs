@@ -25,7 +25,7 @@ pub(super) struct PostTxFee<'a> {
     pub(super) actions: &'a [StorageAction],
 }
 
-/// The fee hooks in `actions` that returned, with the marker that started each and the actions it
+/// The pre- and post-transaction fee hooks that returned, with the marker and the actions each
 /// recorded, in order. A hook that failed has no end marker and is skipped.
 fn fee_hooks(actions: &[StorageAction]) -> impl Iterator<Item = (FeeHook, &[StorageAction])> {
     actions.iter().enumerate().filter_map(|(at, action)| {
@@ -79,10 +79,12 @@ pub(super) fn fee_wrote(actions: &[StorageAction], address: Address, slot: U256)
 fn written_slot(action: &StorageAction) -> Option<(Address, U256)> {
     match *action {
         StorageAction::Sstore(_, key, ..)
+        | StorageAction::CreditStore(key, ..)
         | StorageAction::Sinc(_, key, ..)
         | StorageAction::Sdec(_, key, ..)
         | StorageAction::FeeAmmSwap(key, ..) => Some((action.address(), key)),
         StorageAction::Sload(..)
+        | StorageAction::CreditLoad(..)
         | StorageAction::FeeTokenBalanceCheck(..)
         | StorageAction::FeeAmmLiquidityCheck(..)
         | StorageAction::ConfigCommitment(..)
@@ -103,7 +105,8 @@ pub(super) fn fee_hook_slot_change(
             continue;
         }
         let (before, after) = match *action {
-            StorageAction::Sstore(_, _, before, after) => (before, after),
+            StorageAction::Sstore(_, _, before, after)
+            | StorageAction::CreditStore(_, before, after) => (before, after),
             StorageAction::Sinc(_, _, before, delta) => (before, before.checked_add(delta)?),
             StorageAction::Sdec(_, _, before, delta) => (before, before.checked_sub(delta)?),
             StorageAction::FeeAmmSwap(_, before, amount_in) => {
@@ -127,7 +130,7 @@ pub(super) fn fee_hook_slot_change(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempo_contracts::precompiles::TIP_FEE_MANAGER_ADDRESS;
+    use tempo_contracts::precompiles::{STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS};
 
     #[test]
     fn fee_hook_writes_require_continuity() {
@@ -184,8 +187,13 @@ mod tests {
                 amount: U256::from(10),
             }),
             write(1),
+            StorageAction::CreditLoad(U256::ONE, U256::ONE),
+            StorageAction::CreditStore(U256::ONE, U256::ONE, U256::ZERO),
             StorageAction::Marker(FeeHook::End),
             write(2),
+            StorageAction::Marker(FeeHook::StorageCreditRefund),
+            write(4),
+            StorageAction::Marker(FeeHook::End),
             StorageAction::Marker(FeeHook::PostTx {
                 refund: U256::from(3),
                 log: 3,
@@ -199,14 +207,20 @@ mod tests {
             (address, U256::from(10), U256::from(7), 3)
         );
         assert_eq!(post.actions, &[write(3)]);
+        let (_, pre) = fee_hooks(&actions).next().unwrap();
+        assert!(fee_wrote(&actions, STORAGE_CREDITS_ADDRESS, U256::ONE));
         assert_eq!(
-            [1, 2, 3].map(|slot| fee_wrote(&actions, address, U256::from(slot))),
-            [true, false, true],
-            "slot 2 is written by the call"
+            fee_hook_slot_change(pre, STORAGE_CREDITS_ADDRESS, U256::ONE),
+            Some((U256::ONE, U256::ZERO))
+        );
+        assert_eq!(
+            [1, 2, 3, 4].map(|slot| fee_wrote(&actions, address, U256::from(slot))),
+            [true, false, true, false],
+            "slots 2 and 4 belong to the call and refund settlement"
         );
 
         // A hook that failed has no end marker and counts for nothing.
-        let failed = &actions[..6];
+        let failed = &actions[..actions.len() - 1];
         assert!(post_tx_fee(failed).is_none());
         assert_eq!(
             [1, 3].map(|slot| fee_wrote(failed, address, U256::from(slot))),

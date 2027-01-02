@@ -13,7 +13,7 @@ use tempo_precompiles::{
     configurable_account::{CONFIGURABLE_ACCOUNT_CODE, shim},
     has_input_gas,
     storage::{
-        SstoreTransitionFlags, StorageCtx, account_config_commitment,
+        SstoreTransitionFlags, StorageAction, StorageCtx, account_config_commitment,
         evm::EvmPrecompileStorageProvider,
     },
     storage_credits::{StorageCreditsBackend, sstore_storage_credits},
@@ -56,8 +56,14 @@ impl StorageCreditsBackend for StorageCreditsContext<'_, '_, '_> {
     ) -> Result<SLoad, Self::Error> {
         // Credit writes read the balance first. Load its account metadata too so the
         // pending state carries it alongside slot changes into the block output.
-        self.state.host().load_account(&address, false, false)?;
-        self.state.host().sload(&address, &key, skip_cold_load)
+        let host = self.state.host();
+        host.load_account(&address, false, false)?;
+        let value = host.sload(&address, &key, skip_cold_load)?;
+        let actions = &host.ext().actions;
+        if actions.is_enabled() {
+            actions.record_always(StorageAction::CreditLoad(key, value.value));
+        }
+        Ok(value)
     }
 
     fn sstore(
@@ -67,10 +73,13 @@ impl StorageCreditsBackend for StorageCreditsContext<'_, '_, '_> {
         value: U256,
         skip_cold_load: bool,
     ) -> Result<SstoreTransitionFlags, Self::Error> {
-        self.state
-            .host()
-            .sstore(&address, &key, &value, skip_cold_load)
-            .map(Into::into)
+        let host = self.state.host();
+        let result = host.sstore(&address, &key, &value, skip_cold_load)?;
+        let actions = &host.ext().actions;
+        if actions.is_enabled() {
+            actions.record_always(StorageAction::CreditStore(key, result.present_value, value));
+        }
+        Ok(result.into())
     }
 
     fn tload(&mut self, address: Address, key: U256) -> U256 {
@@ -107,6 +116,8 @@ pub fn sstore(cx: _, [key, value]: [Word]) -> Result {
         .sstore(&destination, key, value, skip_cold_load)
         .map_err(|error| cx.state.fail(error))?;
 
+    // Native actions omit the bytecode write, even when it triggers no credit accounting.
+    cx.state.host().ext().actions.mark_unreplayable();
     if cx.state.host().config_spec_id().is_t7() {
         sstore_storage_credits(
             &mut StorageCreditsContext {
@@ -199,20 +210,16 @@ mod tests {
     };
     use reth_execution_types::{BlockState, TransactionChanges};
     use tempo_chainspec::hardfork::TempoHardfork;
-    use tempo_precompiles::{STORAGE_CREDITS_ADDRESS, storage_credits::StorageCredits};
+    use tempo_precompiles::{
+        STORAGE_CREDITS_ADDRESS, storage::FeeHook, storage_credits::StorageCredits,
+    };
     use tempo_primitives::TempoTxEnvelope;
+    use test_case::test_case;
 
-    #[test]
-    fn sstore_consumes_tip1060_storage_credit() {
-        assert_sstore_storage_credit(0, 1, 1, 0);
-    }
-
-    #[test]
-    fn sstore_mints_tip1060_storage_credit() {
-        assert_sstore_storage_credit(1, 0, 0, 1);
-    }
-
-    fn assert_sstore_storage_credit(
+    #[test_case(0, 1, 1, 0)]
+    #[test_case(1, 0, 0, 1)]
+    #[test_case(1, 2, 1, 1)]
+    fn bytecode_sstore_records_only_credit_accounting(
         initial_value: u8,
         new_value: u8,
         initial_credit: u64,
@@ -249,6 +256,7 @@ mod tests {
             NoPrecompiles::default(),
             TempoEvmExt::default(),
         );
+        evm.ext_mut().actions.enable();
         let tx = TempoTxEnv::from(Recovered::new_unchecked(
             TempoTxEnvelope::Legacy(
                 TxLegacy {
@@ -269,6 +277,29 @@ mod tests {
             .unwrap()
             .detach();
         assert!(result.result.status);
+        let before = U256::from(initial_credit);
+        let after = U256::from(expected_credit);
+        let actions = &evm.ext().actions;
+        let mut recorded = actions.take().unwrap();
+        recorded.retain(|action| {
+            action.address() == contract
+                || action.address() == STORAGE_CREDITS_ADDRESS
+                || matches!(action, StorageAction::Marker(_))
+        });
+        let load = StorageAction::CreditLoad(credit_slot, before);
+        let expected: &[StorageAction] = match (initial_value, new_value) {
+            (0, 1) => &[
+                load,
+                StorageAction::Marker(FeeHook::StorageCreditRefund),
+                StorageAction::Sload(STORAGE_CREDITS_ADDRESS, credit_slot, before),
+                StorageAction::Sstore(STORAGE_CREDITS_ADDRESS, credit_slot, before, after),
+                StorageAction::Marker(FeeHook::End),
+            ],
+            (1, 0) => &[load, StorageAction::CreditStore(credit_slot, before, after)],
+            _ => &[],
+        };
+        assert_eq!(recorded, expected);
+        assert_eq!(actions.take_replay(), None);
 
         // Check the persisted block output: correct slot values alone do not guarantee that
         // the storage-owning precompile retains its account metadata across this conversion.
@@ -278,12 +309,16 @@ mod tests {
         block.commit(&changes);
         let bundle = block.into_bundle();
         assert_eq!(
-            bundle.storage(&STORAGE_CREDITS_ADDRESS, credit_slot),
-            Some(U256::from(expected_credit)),
-        );
-        assert_eq!(
             bundle.storage(&contract, U256::ZERO),
             Some(U256::from(new_value)),
+        );
+        if initial_credit == expected_credit {
+            assert!(bundle.account(&STORAGE_CREDITS_ADDRESS).is_none());
+            return;
+        }
+        assert_eq!(
+            bundle.storage(&STORAGE_CREDITS_ADDRESS, credit_slot),
+            Some(after)
         );
         let account = bundle.account(&STORAGE_CREDITS_ADDRESS).unwrap();
         assert_eq!(account.info.as_ref().unwrap(), &credit_account);

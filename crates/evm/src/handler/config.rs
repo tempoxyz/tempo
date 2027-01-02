@@ -496,7 +496,7 @@ fn settle_storage_credit_refunds(
         return Ok(());
     }
 
-    let settled = StorageCtx::enter_evm_without_tip1060_accounting(host, || {
+    let settle = || {
         let mut storage = StorageCtx;
         let mut settled = 0i64;
         for (key, word) in slots {
@@ -519,6 +519,9 @@ fn settle_storage_credit_refunds(
             storage.sstore(STORAGE_CREDITS_ADDRESS, key, new_word)?;
         }
         Ok::<_, TempoPrecompileError>(settled)
+    };
+    let settled = fee_hook(host, FeeHook::StorageCreditRefund, |host| {
+        StorageCtx::enter_evm_without_tip1060_accounting(host, settle)
     })?;
     result
         .gas

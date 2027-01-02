@@ -127,8 +127,10 @@ impl TempoBlockExecutor<'_> {
             }
 
             match action {
-                StorageAction::Sload(address, key, value) => {
-                    let _ = self.replay_state.sload_exact(db, address, key, value)?;
+                StorageAction::Sload(_, key, value) | StorageAction::CreditLoad(key, value) => {
+                    let _ = self
+                        .replay_state
+                        .sload_exact(db, action.address(), key, value)?;
                 }
                 StorageAction::FeeTokenBalanceCheck(
                     address,
@@ -144,9 +146,10 @@ impl TempoBlockExecutor<'_> {
                         return Err(StorageActionReplayError::ActionConflict.into());
                     }
                 }
-                StorageAction::Sstore(address, key, sload_value, value) => {
+                StorageAction::Sstore(_, key, before, after)
+                | StorageAction::CreditStore(key, before, after) => {
                     self.replay_state
-                        .sstore_exact(db, address, key, sload_value, value)?;
+                        .sstore_exact(db, action.address(), key, before, after)?;
                 }
                 StorageAction::Sinc(address, key, sload_value, delta) => {
                     let current =
@@ -717,6 +720,7 @@ mod tests {
     use reth_primitives_traits::SignedTransaction;
     use std::sync::Arc;
     use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
+    use tempo_precompiles::{STORAGE_CREDITS_ADDRESS, storage_credits::StorageCredits};
     use tempo_primitives::TempoTxEnvelope;
 
     fn empty_evm(database: InMemoryDB) -> TempoEvm<'static> {
@@ -1006,6 +1010,30 @@ mod tests {
         );
         assert_eq!(
             StorageActionReplayError::from_block_execution_error(&result.unwrap_err()),
+            Some(StorageActionReplayError::ActionConflict)
+        );
+    }
+
+    #[test]
+    fn credit_accounting_replays_only_against_the_recorded_balance() {
+        let chainspec = test_chainspec();
+        let slot = StorageCredits::slot(Address::repeat_byte(1));
+        let load = StorageAction::CreditLoad(slot, U256::ONE);
+        let store = StorageAction::CreditStore(slot, U256::ONE, U256::ZERO);
+        let mut executor =
+            executor_with_storage(&chainspec, STORAGE_CREDITS_ADDRESS, slot, U256::ONE);
+        let state = executor.replay_actions(&[], [load, store], None).unwrap();
+        let account = state
+            .account_changes()
+            .find(|change| change.address == STORAGE_CREDITS_ADDRESS)
+            .unwrap();
+        assert_eq!(account.storage.slots[&slot].value.current, U256::ZERO);
+
+        let mut stale =
+            executor_with_storage(&chainspec, STORAGE_CREDITS_ADDRESS, slot, U256::ZERO);
+        let error = stale.replay_actions(&[], [load], None).unwrap_err();
+        assert_eq!(
+            StorageActionReplayError::from_block_execution_error(&error),
             Some(StorageActionReplayError::ActionConflict)
         );
     }
