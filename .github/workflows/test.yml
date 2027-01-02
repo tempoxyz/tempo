@@ -42,6 +42,7 @@ jobs:
     outputs:
       rust: ${{ contains(fromJSON(steps.filter.outputs.changes), 'rust') }}
       node: ${{ contains(fromJSON(steps.filter.outputs.changes), 'node') }}
+      genesis: ${{ contains(fromJSON(steps.filter.outputs.changes), 'node') || contains(fromJSON(steps.filter.outputs.changes), 'zones') }}
       jit: ${{ github.event_name != 'pull_request' || contains(fromJSON(steps.filter.outputs.changes), 'jit') }}
     steps:
       - name: Secure runner
@@ -62,7 +63,7 @@ jobs:
               - '{.cargo,.config,.github/actions}/**'
               - '.github/scripts/{native-libs.sh,check_no_std.sh,warn_flaky_e2e.py,test_warn_flaky_e2e.py}'
               - '.github/workflows/{test,lint,bench}.yml'
-            # Rust changes that can reach the node, xtask or e2e binaries. The fuzzer and corpus crates can't.
+            # Rust changes that can reach the node or e2e binaries. The fuzzer, corpus and Zones crates can't.
             node:
               - '{bin,crates,examples,scripts,xtask,tips/verify}/**'
               - 'Cargo.lock'
@@ -74,9 +75,14 @@ jobs:
               - '!crates/corpus/**'
               - '!crates/fuzz-types/**'
               - '!crates/nitro-attestation/fuzz/**'
-            # Only skip JIT on PRs confined to documentation outside the Rust crates.
+              - '!{crates/zones,bin/tempo-zone,bin/prover}/**'
+            # xtask, which generates the genesis, depends on the Zones crates.
+            zones:
+              - '{crates/zones,bin/tempo-zone,bin/prover}/**'
+            # Only skip JIT on PRs confined to the Zones crates or documentation outside the Rust crates.
             jit:
               - '**'
+              - '!{crates/zones,bin/tempo-zone,bin/prover}/**'
               - '!{tips,docs,.changelog}/*.md'
 
   zones-artifacts:
@@ -159,7 +165,7 @@ jobs:
   genesis:
     name: Genesis generation
     needs: changes
-    if: needs.changes.outputs.node == 'true'
+    if: needs.changes.outputs.genesis == 'true'
     runs-on: depot-ubuntu-latest-4
     timeout-minutes: 30
     permissions:
@@ -431,7 +437,7 @@ jobs:
   msrv:
     name: MSRV
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.node == 'true'
     runs-on: depot-ubuntu-latest-4
     timeout-minutes: 30
     permissions:
@@ -482,6 +488,8 @@ jobs:
         uses: tempoxyz/gh-actions/actions/check-needs@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
         with:
           allowed-skips: >-
-            ${{ needs.changes.outputs.rust != 'true' && 'genesis,test,e2e,cli,msrv' || needs.changes.outputs.node != 'true' && 'genesis,e2e,cli' || '' }}
+            ${{ needs.changes.outputs.rust != 'true' && 'test' || '' }}
+            ${{ needs.changes.outputs.node != 'true' && 'e2e,cli,msrv' || '' }}
+            ${{ needs.changes.outputs.genesis != 'true' && 'genesis' || '' }}
             ${{ needs.changes.outputs.jit == 'false' && 'jit' || '' }}
           jobs: ${{ toJSON(needs) }}
