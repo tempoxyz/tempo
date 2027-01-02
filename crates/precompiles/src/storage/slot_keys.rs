@@ -1,18 +1,17 @@
-//! Physical slot derivations and typed layouts recorded by `record` with the `slot-keys` feature.
+//! How the storage types derived hashed slots, recorded while a runner such as a fuzz harness
+//! executes, so the slots a step changed can be traced back to the fields that hold them.
+//!
+//! Only `slot_keys::record` with the `slot-keys` feature enables recording.
 
-use super::Layout;
-use alloy::primitives::{
-    Address, U256,
-    map::{AddressMap, U256Map},
-};
+use alloy::primitives::{Address, U256};
 use std::collections::BTreeMap;
 
-/// The preimage of a hashed storage slot.
+/// How a hashed slot was derived from the slot it lives under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Derivation {
-    /// `keccak256(key ‖ base)` with the physical key word.
+    /// `keccak256(key ‖ base)`: the value of the mapping at `base` for `key`, as the word hashed.
     Mapping { base: U256, key: U256 },
-    /// `keccak256(base)` for a vector, long bytes or string.
+    /// `keccak256(base)`: where the data of the dynamic array, bytes or string at `base` starts.
     Dynamic { base: U256 },
 }
 
@@ -21,21 +20,24 @@ pub enum Derivation {
 #[derive(Debug, Default)]
 pub struct SlotKeys {
     derivations: BTreeMap<U256, Derivation>,
-    annotations: AddressMap<U256Map<Option<Annotation>>>,
+    #[cfg(feature = "slot-keys")]
+    annotations:
+        alloy::primitives::map::AddressMap<alloy::primitives::map::U256Map<Option<Annotation>>>,
 }
 
 impl SlotKeys {
     /// Returns the layout at this exact slot, or `None` if missing or conflicting.
+    #[cfg(feature = "slot-keys")]
     pub fn annotation(&self, address: Address, slot: U256) -> Option<Annotation> {
         *self.annotations.get(&address)?.get(&slot)?
     }
 
-    /// The recorded derivation of `slot`, if any.
+    /// How `slot` was derived, `None` if no recorded derivation produced it.
     pub fn get(&self, slot: &U256) -> Option<Derivation> {
         self.derivations.get(slot).copied()
     }
 
-    /// The greatest recorded slot strictly below `slot`, if any.
+    /// The highest derived slot below `slot`, `None` if none is.
     pub fn last_below(&self, slot: &U256) -> Option<U256> {
         self.derivations
             .range(..slot)
@@ -45,6 +47,7 @@ impl SlotKeys {
 }
 
 /// Conversion from a physical storage key to an ABI word.
+#[cfg(feature = "slot-keys")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEncoding {
     /// The physical word is canonical.
@@ -56,12 +59,13 @@ pub enum KeyEncoding {
 }
 
 /// Layout at derivation time. Only an observed access establishes whether storage was persistent.
+#[cfg(feature = "slot-keys")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Annotation {
     /// Key encoding and value layout. Versioned rows have no single layout.
-    Mapping(KeyEncoding, Option<Layout>),
+    Mapping(KeyEncoding, Option<super::Layout>),
     /// Layout of one vector element, before packing.
-    Vector(Layout),
+    Vector(super::Layout),
     /// Long bytes or string payload.
     BytesLike,
 }
@@ -76,26 +80,42 @@ pub fn record<R>(keys: &std::cell::RefCell<SlotKeys>, f: impl FnOnce() -> R) -> 
     RECORDER.set(keys, f)
 }
 
+/// Tracks that `slot` was derived as `derivation`, when recording.
 #[inline]
 #[cfg_attr(not(feature = "slot-keys"), expect(unused_variables))]
-pub(super) fn track(
-    slot: U256,
-    derivation: Derivation,
-    owner: Option<Address>,
-    annotation: Annotation,
-) {
+pub(crate) fn track(slot: U256, derivation: Derivation) {
     #[cfg(feature = "slot-keys")]
     if RECORDER.is_set() {
+        RECORDER.with(|keys| keys.borrow_mut().derivations.insert(slot, derivation));
+    }
+}
+
+#[inline]
+#[cfg_attr(not(feature = "slot-keys"), expect(unused_variables))]
+pub(super) fn owner(storage: &impl super::StorageOps) -> Option<Address> {
+    #[cfg(feature = "slot-keys")]
+    {
+        storage.persistent_address()
+    }
+    #[cfg(not(feature = "slot-keys"))]
+    {
+        None
+    }
+}
+
+#[cfg(feature = "slot-keys")]
+#[inline]
+pub(super) fn annotate(owner: Option<Address>, slot: U256, annotation: Annotation) {
+    if let Some(address) = owner
+        && RECORDER.is_set()
+    {
         RECORDER.with(|keys| {
             let mut keys = keys.borrow_mut();
-            if let Some(address) = owner {
-                let layouts = keys.annotations.entry(address).or_default();
-                let known = layouts.entry(slot).or_insert(Some(annotation));
-                if *known != Some(annotation) {
-                    *known = None;
-                }
+            let layouts = keys.annotations.entry(address).or_default();
+            let known = layouts.entry(slot).or_insert(Some(annotation));
+            if *known != Some(annotation) {
+                *known = None;
             }
-            keys.derivations.insert(slot, derivation);
         });
     }
 }
@@ -113,9 +133,8 @@ mod tests {
         STABLECOIN_DEX_ADDRESS,
         stablecoin_dex::{StablecoinDEX, StablecoinDEXError, slots},
         storage::{
-            FromWord, Handler, LayoutCtx, Mapping, Set, SetHandler, Slot, StorableType, StorageCtx,
-            StorageKey,
-            types::{calc_data_slot, dynamic_slot},
+            FromWord, Handler, Layout, LayoutCtx, Mapping, Set, SetHandler, Slot, StorableType,
+            StorageCtx, StorageKey, types::vec,
         },
         test_util::setup_storage,
     };
@@ -230,30 +249,45 @@ mod tests {
     }
 
     #[test]
-    fn bulk_writes_distinguish_vector_elements_from_long_bytes() {
+    fn bulk_operations_distinguish_vector_elements_from_long_bytes() {
         let (mut storage, address) = setup_storage();
-        let keys = RefCell::default();
-        let base = U256::ONE;
-        let bytes = calc_data_slot(U256::ZERO);
-        record(&keys, || {
-            StorageCtx::enter(&mut storage, || {
-                Slot::new(base, address).write(vec![1u16, 2]).unwrap();
-                Slot::new(base, address).t_write("x".repeat(32)).unwrap();
-                Slot::new(U256::ZERO, address)
-                    .write("x".repeat(32))
+        let writes = RefCell::default();
+        let reads = RefCell::default();
+        let deletes = RefCell::default();
+        StorageCtx::enter(&mut storage, || {
+            let mut vector = Slot::new(U256::ONE, address);
+            let mut bytes = Slot::new(U256::ZERO, address);
+            record(&writes, || {
+                vector.write(vec![1u16, 2]).unwrap();
+                Slot::new(U256::ONE, address)
+                    .t_write("x".repeat(32))
                     .unwrap();
-            })
+                bytes.write("x".repeat(32)).unwrap();
+            });
+            record(&reads, || {
+                assert_eq!(vector.read().unwrap(), [1, 2]);
+                assert_eq!(bytes.read().unwrap(), "x".repeat(32));
+            });
+            record(&deletes, || {
+                vector.delete().unwrap();
+                bytes.delete().unwrap();
+            });
         });
-        let keys = keys.into_inner();
-        assert_eq!(
-            keys.annotation(address, calc_data_slot(base)),
-            Some(Annotation::Vector(Layout::Bytes(2)))
-        );
-        assert_eq!(keys.annotation(address, bytes), Some(Annotation::BytesLike));
-        assert_eq!(
-            keys.get(&bytes),
-            Some(Derivation::Dynamic { base: U256::ZERO })
-        );
+
+        let data = vec::calc_data_slot(U256::ONE);
+        let bytes = vec::calc_data_slot(U256::ZERO);
+        for keys in [writes, reads, deletes] {
+            let keys = keys.into_inner();
+            assert_eq!(
+                keys.annotation(address, data),
+                Some(Annotation::Vector(u16::LAYOUT))
+            );
+            assert_eq!(keys.annotation(address, bytes), Some(Annotation::BytesLike));
+            assert_eq!(
+                keys.get(&bytes),
+                Some(Derivation::Dynamic { base: U256::ZERO })
+            );
+        }
     }
 
     #[test]
@@ -286,15 +320,10 @@ mod tests {
         let outside = holder.mapping_slot(base);
         let keys = RefCell::default();
         let (mapped, data) = record(&keys, || {
-            (
-                holder.mapping_slot(base),
-                dynamic_slot(base, None, Annotation::BytesLike),
-            )
+            (holder.mapping_slot(base), vec::calc_data_slot(base))
         });
-        let unrecorded = holder.mapping_slot(U256::ZERO);
         let keys = keys.into_inner();
         assert_eq!(outside, mapped);
-        assert_eq!(keys.get(&unrecorded), None);
         assert_eq!(
             keys.get(&mapped),
             Some(Derivation::Mapping {
@@ -307,13 +336,14 @@ mod tests {
         assert!(keys.annotations.is_empty());
     }
 
+    /// The key a mapping slot records decodes back to `key`.
     fn assert_recorded_key_decodes<K: StorageKey + FromWord + PartialEq + Debug>(key: K) {
         let keys = RefCell::default();
         let slot = record(&keys, || key.mapping_slot(U256::ZERO));
         let Some(Derivation::Mapping { key: word, .. }) = keys.into_inner().get(&slot) else {
             panic!("{key:?}'s mapping slot is recorded");
         };
-        assert_eq!(K::from_word(word).unwrap(), key);
+        assert_eq!(K::from_word(word).ok(), Some(key));
     }
 
     proptest! {

@@ -41,6 +41,7 @@ impl FromWord for bool {
 }
 
 impl StorageKey for bool {
+    #[cfg(feature = "slot-keys")]
     const KEY_ENCODING: slot_keys::KeyEncoding = slot_keys::KeyEncoding::Word;
 
     #[inline]
@@ -73,6 +74,7 @@ impl FromWord for Address {
 }
 
 impl StorageKey for Address {
+    #[cfg(feature = "slot-keys")]
     const KEY_ENCODING: slot_keys::KeyEncoding = slot_keys::KeyEncoding::Word;
 
     #[inline]

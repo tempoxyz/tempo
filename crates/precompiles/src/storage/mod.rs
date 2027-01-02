@@ -336,6 +336,7 @@ pub enum CallOutcome {
 /// Implementors must route to the appropriate opcode.
 pub trait StorageOps {
     /// Owner of local persistent storage, or `None` for transient, remote or unknown storage.
+    #[cfg(feature = "slot-keys")]
     fn persistent_address(&self) -> Option<Address> {
         None
     }

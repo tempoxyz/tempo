@@ -25,7 +25,7 @@ use crate::{
     error::Result,
     storage::{
         StorageOps, packing,
-        slot_keys::{self, Annotation, Derivation},
+        slot_keys::{self, Derivation},
     },
 };
 use alloy::primitives::{Address, U256, keccak256};
@@ -339,32 +339,62 @@ impl<T: Packable> Storable for T {
     }
 }
 
-/// A single-word mapping key, sealed to storage primitives.
+/// Trait for types that can be used as storage mapping keys.
 ///
-/// Tempo zero-left-pads all keys. Solidity sign-extends signed integers and
-/// right-pads fixed bytes, so their mapping slots can differ.
+/// Keys are hashed using keccak256 along with the mapping's base slot
+/// to determine the final storage location. This trait provides the
+/// byte representation used in that hash.
+///
+/// # Sealed to single-word primitives
+///
+/// Only types that implement `sealed::OnlyPrimitives` (single-word types ≤32 bytes)
+/// can be mapping keys. This prevents arrays, structs, and dynamic types from being
+/// used as keys — matching Solidity's restriction to value types.
+///
+/// # Encoding
+///
+/// Mapping slots are computed as `keccak256(bytes32(key) | bytes32(slot))`, where the
+/// key's raw bytes are left-padded to 32 bytes and the slot is appended in big-endian.
+///
+/// This differs from Solidity's `keccak256(abi.encode(key, slot))`, where signed integers
+/// are sign-extended and `bytesN` (N < 32) are right-padded. Per-type equivalence:
+///
+/// - **Unsigned integers, `Address`, `bytes32`**: identical — both zero-left-pad.
+/// - **Signed integers**: diverges — Solidity sign-extends negative values to 32 bytes,
+///   we zero-left-pad the two's complement representation.
+/// - **`bytesN` (N < 32)**: diverges — Solidity right-pads, we left-pad.
+///
+/// This is **not** a soundness issue — there are no slot collision risks — but off-chain
+/// tools that reconstruct storage slots using Solidity's `abi.encode` rules will compute
+/// different locations for the divergent types. View functions should be used instead.
 pub trait StorageKey: sealed::OnlyPrimitives {
     /// How to convert the physical key to an ABI word.
+    #[cfg(feature = "slot-keys")]
     const KEY_ENCODING: slot_keys::KeyEncoding;
 
-    /// The unpadded key bytes in storage order.
+    /// Returns key bytes for storage slot computation.
     fn as_storage_bytes(&self) -> impl AsRef<[u8]>;
 
-    /// Hashes the zero-padded key and big-endian base without recording a layout.
-    #[inline]
+    /// Compute storage slot for a mapping with this key.
+    ///
+    /// Left-pads the key to 32 bytes, concatenates with the slot, and hashes.
     fn mapping_slot(&self, base_slot: U256) -> U256 {
-        mapping::entry_slot(self, base_slot, None, None)
+        let key_bytes = self.as_storage_bytes();
+        let key_bytes = key_bytes.as_ref();
+        debug_assert!(key_bytes.len() <= 32);
+
+        let mut buf = [0u8; 64];
+        buf[32 - key_bytes.len()..32].copy_from_slice(key_bytes);
+        buf[32..].copy_from_slice(&base_slot.to_be_bytes::<32>());
+
+        let derived = keccak256(buf).into();
+        slot_keys::track(
+            derived,
+            Derivation::Mapping {
+                base: base_slot,
+                key: U256::from_be_slice(&buf[..32]),
+            },
+        );
+        derived
     }
-}
-
-#[inline]
-pub(super) fn calc_data_slot(base: U256) -> U256 {
-    keccak256(base.to_be_bytes::<32>()).into()
-}
-
-#[inline]
-pub(super) fn dynamic_slot(base: U256, owner: Option<Address>, annotation: Annotation) -> U256 {
-    let slot = calc_data_slot(base);
-    slot_keys::track(slot, Derivation::Dynamic { base }, owner, annotation);
-    slot
 }

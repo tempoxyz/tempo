@@ -52,7 +52,7 @@ use std::{
 use crate::{
     error::{Result, TempoPrecompileError},
     storage::{
-        Handler, Layout, LayoutCtx, Storable, StorableType, StorageKey, StorageOps,
+        Handler, Layout, LayoutCtx, Storable, StorableType, StorageKey, StorageOps, slot_keys,
         types::{Mapping, Slot, mapping::entry_slot, vec::VecHandler},
     },
 };
@@ -229,7 +229,7 @@ where
             let pos_slot = entry_slot(
                 &value,
                 slot + U256::ONE,
-                storage.persistent_address(),
+                slot_keys::owner(storage),
                 Some(u32::LAYOUT),
             );
             <U256 as Storable>::delete(storage, pos_slot, LayoutCtx::FULL)?;

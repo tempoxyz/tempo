@@ -127,6 +127,7 @@ impl<T> Slot<T> {
 }
 
 impl<T> StorageOps for Slot<T> {
+    #[cfg(feature = "slot-keys")]
     fn persistent_address(&self) -> Option<Address> {
         Some(self.address)
     }

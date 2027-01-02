@@ -11,7 +11,10 @@
 //! - Supports both single-slot primitives and multi-slot types (structs, arrays)
 //! - Element at index `i` starts at slot `data_start + i * T::SLOTS`
 
-use alloy::primitives::{Address, U256};
+use alloy::{
+    primitives,
+    primitives::{Address, U256},
+};
 use std::ops::{Index, IndexMut, Range};
 
 use crate::{
@@ -19,8 +22,8 @@ use crate::{
     storage::{
         Handler, Layout, LayoutCtx, Storable, StorableType, StorageCtx, StorageOps,
         packing::{PackedSlot, calc_element_loc, calc_packed_slot_count},
-        slot_keys::Annotation,
-        types::{HandlerCache, Slot, dynamic_slot},
+        slot_keys::{self, Derivation},
+        types::{HandlerCache, Slot},
     },
 };
 
@@ -53,7 +56,7 @@ where
         }
 
         // Pack elements if necessary. Vec elements can't be split across slots.
-        let data_start = vector_data_slot::<T>(len_slot, storage.persistent_address());
+        let data_start = vector_data_slot(len_slot, slot_keys::owner(storage), T::LAYOUT);
         if T::BYTES <= 16 {
             load_packed_elements(storage, data_start, length, T::BYTES)
         } else {
@@ -63,7 +66,7 @@ where
 
     fn store<S: StorageOps>(&self, storage: &mut S, len_slot: U256, ctx: LayoutCtx) -> Result<()> {
         debug_assert!(ctx.is_full(), "Dynamic arrays cannot be packed");
-        let data_start = vector_data_slot::<T>(len_slot, storage.persistent_address());
+        let data_start = vector_data_slot(len_slot, slot_keys::owner(storage), T::LAYOUT);
 
         // (T5+) Cleanup stale tail, if necessary.
         if !ctx.skip_tail_cleanup() && StorageCtx.spec().is_t5() {
@@ -102,7 +105,7 @@ where
             return Ok(());
         }
 
-        let data_start = vector_data_slot::<T>(len_slot, storage.persistent_address());
+        let data_start = vector_data_slot(len_slot, slot_keys::owner(storage), T::LAYOUT);
         clear_elements::<T, S>(storage, data_start, 0, length)
     }
 }
@@ -239,12 +242,15 @@ where
         }
     }
 
-    /// The first data slot, derived once per handler.
+    /// Returns the base storage slot where this array's data is stored.
+    ///
+    /// Single-slot vectors pack all fields into this slot.
+    /// Multi-slot vectors use consecutive slots starting from this base.
     #[inline]
-    pub fn data_slot(&self) -> U256 {
+    pub fn data_slot(&self) -> ::alloy::primitives::U256 {
         *self
             .data_slot
-            .get_or_init(|| vector_data_slot::<T>(self.len_slot, Some(self.address)))
+            .get_or_init(|| vector_data_slot(self.len_slot, Some(self.address), T::LAYOUT))
     }
 
     /// Returns a `Slot` accessor for full-vector operations.
@@ -410,8 +416,22 @@ fn load_checked_len<S: StorageOps>(storage: &S, slot: U256) -> Result<usize> {
 }
 
 #[inline]
-fn vector_data_slot<T: StorableType>(base: U256, owner: Option<Address>) -> U256 {
-    dynamic_slot(base, owner, Annotation::Vector(T::LAYOUT))
+#[cfg_attr(not(feature = "slot-keys"), expect(unused_variables))]
+fn vector_data_slot(base: U256, owner: Option<Address>, element: Layout) -> U256 {
+    let slot = calc_data_slot(base);
+    #[cfg(feature = "slot-keys")]
+    slot_keys::annotate(owner, slot, slot_keys::Annotation::Vector(element));
+    slot
+}
+
+/// Calculate the starting slot for dynamic array data.
+///
+/// For Solidity compatibility, dynamic array data is stored at `keccak256(len_slot)`.
+#[inline]
+pub(crate) fn calc_data_slot(len_slot: U256) -> U256 {
+    let data = primitives::keccak256(len_slot.to_be_bytes::<32>()).into();
+    slot_keys::track(data, Derivation::Dynamic { base: len_slot });
+    data
 }
 
 /// Clears storage occupied exclusively by `Vec` elements in the index range `[from, to)`.
@@ -591,10 +611,10 @@ fn store_unpacked_elements<T: Storable, S: StorageOps>(
 mod tests {
     use super::*;
     use crate::{
-        storage::{Handler, StorageCtx, types::calc_data_slot},
+        storage::{Handler, StorageCtx},
         test_util::{gen_word_from, setup_storage},
     };
-    use alloy::primitives::{B256, keccak256};
+    use alloy::primitives::Address;
     use proptest::prelude::*;
     use tempo_precompiles_macros::Storable;
 
@@ -619,15 +639,30 @@ mod tests {
     // Tests that verify handlers compute correct slots WITHOUT storage interaction
 
     #[test]
-    fn test_vec_data_slot_derivation() {
+    fn test_vec_handler_slot_computation() {
         let len_slot = U256::random();
         let address = Address::random();
         let handler = VecHandler::<u8>::new(len_slot, address);
-        assert_eq!(handler.len_slot(), len_slot);
-        assert_eq!(handler.address(), address);
+
+        // Verify base slot is stored correctly
+        assert_eq!(handler.len_slot, len_slot);
+
+        // Verify address is stored correctly
+        assert_eq!(*handler.address, *address);
+    }
+
+    #[test]
+    fn test_vec_data_slot_derivation() {
+        let len_slot = U256::random();
+
+        // Verify data slot matches keccak256(len_slot)
+        let data_slot = calc_data_slot(len_slot);
+        let expected =
+            U256::from_be_bytes(alloy::primitives::keccak256(len_slot.to_be_bytes::<32>()).0);
+
         assert_eq!(
-            B256::from(handler.data_slot()),
-            keccak256(len_slot.to_be_bytes::<32>())
+            data_slot, expected,
+            "Data slot should be keccak256(len_slot)"
         );
     }
 
