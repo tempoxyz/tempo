@@ -610,8 +610,8 @@ fn jit_runtime_config(jit: &JitArgs, spec: TempoHardfork) -> RuntimeConfig {
         tuning,
         debug_assertions: jit.debug,
         blocking: jit.blocking,
-        jit_mode: JitMode::OutOfProcess,
-        ..runtime_config(spec)
+        jit_mode: JitMode::InProcess,
+        ..runtime_config(spec).with_synth_backend()
     }
 }
 
@@ -649,6 +649,7 @@ pub fn build_evm_config(
 
     let tuning = config.tuning;
     let jit_mode = config.jit_mode;
+    let jit_backend = config.backend;
     let backend = JitBackend::new(config)?;
 
     warn!(target: "tempo::cli",
@@ -656,6 +657,7 @@ pub fn build_evm_config(
         hot_threshold = tuning.jit_hot_threshold,
         workers = tuning.jit_worker_count,
         mode = ?jit_mode,
+        backend = ?jit_backend,
         blocking = jit.blocking,
         "Started experimental evm2 JIT backend; this may cause instability",
     );
