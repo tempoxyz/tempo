@@ -2076,7 +2076,7 @@ mod tests {
                 ))
             ) || matches!(
                 err.downcast_other_ref::<InvalidPoolTransactionError>(),
-                Some(InvalidPoolTransactionError::IntrinsicGasTooLow)
+                Some(InvalidPoolTransactionError::IntrinsicGasTooLow { .. })
             );
             assert!(
                 !is_intrinsic_gas_error,
@@ -2134,7 +2134,7 @@ mod tests {
                 ))
             ) || matches!(
                 err.downcast_other_ref::<InvalidPoolTransactionError>(),
-                Some(InvalidPoolTransactionError::IntrinsicGasTooLow)
+                Some(InvalidPoolTransactionError::IntrinsicGasTooLow { .. })
             );
             assert!(
                 !is_gas_error,
@@ -2158,7 +2158,7 @@ mod tests {
                 ))
             ) || matches!(
                 err.downcast_other_ref::<InvalidPoolTransactionError>(),
-                Some(InvalidPoolTransactionError::IntrinsicGasTooLow)
+                Some(InvalidPoolTransactionError::IntrinsicGasTooLow { .. })
             );
             assert!(
                 !is_gas_error,
@@ -2184,7 +2184,7 @@ mod tests {
                     ))
                 ) || matches!(
                     err.downcast_other_ref::<InvalidPoolTransactionError>(),
-                    Some(InvalidPoolTransactionError::IntrinsicGasTooLow)
+                    Some(InvalidPoolTransactionError::IntrinsicGasTooLow { .. })
                 );
                 assert!(
                     is_gas_error,
@@ -2212,7 +2212,7 @@ mod tests {
                 ))
             ) || matches!(
                 err.downcast_other_ref::<InvalidPoolTransactionError>(),
-                Some(InvalidPoolTransactionError::IntrinsicGasTooLow)
+                Some(InvalidPoolTransactionError::IntrinsicGasTooLow { .. })
             );
             assert!(
                 !is_gas_error,
@@ -2987,7 +2987,7 @@ mod tests {
         // Should NOT fail with CallGasCostMoreThanGasLimit (intrinsic gas check)
         if let TransactionValidationOutcome::Invalid(_, ref err) = outcome {
             assert!(
-                matches!(err, InvalidPoolTransactionError::IntrinsicGasTooLow),
+                matches!(err, InvalidPoolTransactionError::IntrinsicGasTooLow { .. }),
                 "Non-AA tx with 100k gas should NOT fail intrinsic gas check, got: {err:?}"
             );
         }
