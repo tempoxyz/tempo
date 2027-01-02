@@ -368,6 +368,10 @@ impl<T: Packable> Storable for T {
 /// tools that reconstruct storage slots using Solidity's `abi.encode` rules will compute
 /// different locations for the divergent types. View functions should be used instead.
 pub trait StorageKey: sealed::OnlyPrimitives {
+    /// How to convert the physical key to an ABI word.
+    #[cfg(feature = "slot-keys")]
+    const KEY_ENCODING: slot_keys::KeyEncoding;
+
     /// Returns key bytes for storage slot computation.
     fn as_storage_bytes(&self) -> impl AsRef<[u8]>;
 

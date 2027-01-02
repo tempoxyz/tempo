@@ -335,6 +335,10 @@ pub enum CallOutcome {
 /// Abstracts over persistent storage (SLOAD/SSTORE) and transient storage (TLOAD/TSTORE).
 /// Implementors must route to the appropriate opcode.
 pub trait StorageOps {
+    /// Records a derived slot's layout for local persistent storage. Other backends ignore it.
+    #[cfg(feature = "slot-keys")]
+    fn record_layout(&self, _slot: U256, _layout: slot_keys::Annotation) {}
+
     /// Stores a value at the provided slot.
     fn store(&mut self, slot: U256, value: U256) -> Result<()>;
     /// Loads a value from the provided slot.
@@ -399,4 +403,13 @@ pub fn keccak_cost(len: usize) -> Result<u64> {
 pub fn account_config_commitment(info: &AccountInfo, hardfork: TempoHardfork) -> Result<B256> {
     decode_config_commitment(&info.extension, hardfork)
         .map_err(|err| TempoPrecompileError::Fatal(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn expected_data_slot(base: U256) -> U256 {
+        keccak256(B256::from(base)).into()
+    }
 }

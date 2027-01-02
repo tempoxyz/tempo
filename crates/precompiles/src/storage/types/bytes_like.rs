@@ -190,7 +190,7 @@ where
 
     if is_long {
         // Long string: read data from keccak256(base_slot) + i
-        let slot_start = calc_data_slot(base_slot);
+        let slot_start = calc_data_slot(storage, base_slot);
         let chunks = calc_chunks(length);
         let mut data = Vec::new();
 
@@ -237,7 +237,7 @@ fn store_bytes_like<S: StorageOps>(
             let prev_chunks = calc_chunks(calc_string_length(prev, true)?);
             let new_chunks = if new_is_long { calc_chunks(new_len) } else { 0 };
             if prev_chunks > new_chunks {
-                let slot_start = calc_data_slot(base_slot);
+                let slot_start = calc_data_slot(storage, base_slot);
                 for i in new_chunks..prev_chunks {
                     storage.store(slot_start + U256::from(i), U256::ZERO)?;
                 }
@@ -252,7 +252,7 @@ fn store_bytes_like<S: StorageOps>(
         storage.store(base_slot, encode_long_string_length(new_len))?;
 
         // Store data in chunks at keccak256(base_slot) + i
-        let slot_start = data_slot.unwrap_or_else(|| calc_data_slot(base_slot));
+        let slot_start = data_slot.unwrap_or_else(|| calc_data_slot(storage, base_slot));
         for (i, chunk) in bytes.chunks(32).enumerate() {
             let slot = slot_start + U256::from(i);
 
@@ -278,7 +278,7 @@ fn delete_bytes_like<S: StorageOps>(storage: &mut S, base_slot: U256) -> Result<
     if is_long {
         // Long string: need to clear data slots as well
         let length = calc_string_length(base_value, true)?;
-        let slot_start = calc_data_slot(base_slot);
+        let slot_start = calc_data_slot(storage, base_slot);
         let chunks = calc_chunks(length);
 
         // Clear all data slots
@@ -296,9 +296,12 @@ fn delete_bytes_like<S: StorageOps>(storage: &mut S, base_slot: U256) -> Result<
 ///
 /// For long strings (≥32 bytes), data is stored starting at `keccak256(base_slot)`.
 #[inline]
-fn calc_data_slot(base_slot: U256) -> U256 {
+#[cfg_attr(not(feature = "slot-keys"), expect(unused_variables))]
+fn calc_data_slot(storage: &impl StorageOps, base_slot: U256) -> U256 {
     let data = keccak256(base_slot.to_be_bytes::<32>()).into();
     slot_keys::track(data, Derivation::Dynamic { base: base_slot });
+    #[cfg(feature = "slot-keys")]
+    storage.record_layout(data, slot_keys::Annotation::BytesLike);
     data
 }
 
@@ -371,7 +374,7 @@ fn encode_long_string_length(byte_length: usize) -> U256 {
 mod tests {
     use super::*;
     use crate::{
-        storage::{Handler, StorageCtx},
+        storage::{Handler, StorageCtx, tests::expected_data_slot},
         test_util::setup_storage,
     };
     use proptest::prelude::*;
@@ -431,13 +434,10 @@ mod tests {
     #[test]
     fn test_calc_data_slot_matches_manual_keccak() {
         let base_slot = U256::random();
-        let data_slot = calc_data_slot(base_slot);
-
-        // Manual computation
-        let expected = U256::from_be_bytes(keccak256(base_slot.to_be_bytes::<32>()).0);
-
+        let slot = Slot::<String>::new(base_slot, Address::ZERO);
         assert_eq!(
-            data_slot, expected,
+            calc_data_slot(&slot, base_slot),
+            expected_data_slot(base_slot),
             "calc_data_slot should match manual keccak256 computation"
         );
     }
@@ -692,7 +692,7 @@ mod tests {
                 prop_assert_eq!(after_delete, String::new(), "Long string not empty after delete");
 
                 // Verify all keccak256-addressed data slots are actually zero
-                let data_slot_start = calc_data_slot(base_slot);
+                let data_slot_start = expected_data_slot(base_slot);
                 for i in 0..chunks {
                     let slot = Slot::<U256>::new_at_offset(data_slot_start, i, address);
                     let value = slot.read().unwrap();
@@ -766,7 +766,7 @@ mod tests {
                 prop_assert_eq!(after_delete, Bytes::new(), "Long bytes not empty after delete");
 
                 // Verify all keccak256-addressed data slots are actually zero
-                let data_slot_start = calc_data_slot(base_slot);
+                let data_slot_start = expected_data_slot(base_slot);
                 for i in 0..chunks {
                     let slot = Slot::<U256>::new_at_offset(data_slot_start, i, address);
                     let value = slot.read().unwrap();

@@ -56,7 +56,7 @@ where
         }
 
         // Pack elements if necessary. Vec elements can't be split across slots.
-        let data_start = calc_data_slot(len_slot);
+        let data_start = calc_data_slot(storage, len_slot, T::LAYOUT);
         if T::BYTES <= 16 {
             load_packed_elements(storage, data_start, length, T::BYTES)
         } else {
@@ -66,7 +66,7 @@ where
 
     fn store<S: StorageOps>(&self, storage: &mut S, len_slot: U256, ctx: LayoutCtx) -> Result<()> {
         debug_assert!(ctx.is_full(), "Dynamic arrays cannot be packed");
-        let data_start = calc_data_slot(len_slot);
+        let data_start = calc_data_slot(storage, len_slot, T::LAYOUT);
 
         // (T5+) Cleanup stale tail, if necessary.
         if !ctx.skip_tail_cleanup() && StorageCtx.spec().is_t5() {
@@ -105,7 +105,7 @@ where
             return Ok(());
         }
 
-        let data_start = calc_data_slot(len_slot);
+        let data_start = calc_data_slot(storage, len_slot, T::LAYOUT);
         clear_elements::<T, S>(storage, data_start, 0, length)
     }
 }
@@ -248,7 +248,9 @@ where
     /// Multi-slot vectors use consecutive slots starting from this base.
     #[inline]
     pub fn data_slot(&self) -> ::alloy::primitives::U256 {
-        *self.data_slot.get_or_init(|| calc_data_slot(self.len_slot))
+        *self
+            .data_slot
+            .get_or_init(|| calc_data_slot(&self.as_slot(), self.len_slot, T::LAYOUT))
     }
 
     /// Returns a `Slot` accessor for full-vector operations.
@@ -417,9 +419,12 @@ fn load_checked_len<S: StorageOps>(storage: &S, slot: U256) -> Result<usize> {
 ///
 /// For Solidity compatibility, dynamic array data is stored at `keccak256(len_slot)`.
 #[inline]
-pub(crate) fn calc_data_slot(len_slot: U256) -> U256 {
+#[cfg_attr(not(feature = "slot-keys"), expect(unused_variables))]
+fn calc_data_slot(storage: &impl StorageOps, len_slot: U256, element: Layout) -> U256 {
     let data = primitives::keccak256(len_slot.to_be_bytes::<32>()).into();
     slot_keys::track(data, Derivation::Dynamic { base: len_slot });
+    #[cfg(feature = "slot-keys")]
+    storage.record_layout(data, slot_keys::Annotation::Vector(element));
     data
 }
 
@@ -600,7 +605,7 @@ fn store_unpacked_elements<T: Storable, S: StorageOps>(
 mod tests {
     use super::*;
     use crate::{
-        storage::{Handler, StorageCtx},
+        storage::{Handler, StorageCtx, tests::expected_data_slot},
         test_util::{gen_word_from, setup_storage},
     };
     use alloy::primitives::Address;
@@ -644,13 +649,10 @@ mod tests {
     fn test_vec_data_slot_derivation() {
         let len_slot = U256::random();
 
-        // Verify data slot matches keccak256(len_slot)
-        let data_slot = calc_data_slot(len_slot);
-        let expected =
-            U256::from_be_bytes(alloy::primitives::keccak256(len_slot.to_be_bytes::<32>()).0);
-
+        let handler = VecHandler::<u8>::new(len_slot, Address::ZERO);
         assert_eq!(
-            data_slot, expected,
+            handler.data_slot(),
+            expected_data_slot(len_slot),
             "Data slot should be keccak256(len_slot)"
         );
     }
@@ -661,7 +663,7 @@ mod tests {
         let address = Address::random();
         let handler = VecHandler::<u8>::new(len_slot, address);
 
-        let data_start = calc_data_slot(len_slot);
+        let data_start = expected_data_slot(len_slot);
 
         // For packed types (u8: 1 byte), elements pack 32 per slot
         // Element at index 5 should be in slot 0, offset 5
@@ -689,7 +691,7 @@ mod tests {
         let address = Address::random();
         let handler = VecHandler::<U256>::new(len_slot, address);
 
-        let data_start = calc_data_slot(len_slot);
+        let data_start = expected_data_slot(len_slot);
 
         // For unpacked types (U256: 32 bytes), each element uses a full slot
         // Element at index 0 should be at data_start + 0
@@ -847,7 +849,7 @@ mod tests {
                 "Length not stored correctly"
             );
 
-            let data_start = calc_data_slot(len_slot);
+            let data_start = expected_data_slot(len_slot);
             let slot_data = U256::handle(data_start, LayoutCtx::FULL, address)
                 .read()
                 .unwrap();
@@ -889,7 +891,7 @@ mod tests {
             let data_exact: Vec<u16> = (0..16).map(|i| i * 100).collect();
             vec_slot.write(data_exact.clone()).unwrap();
 
-            let data_start = calc_data_slot(len_slot);
+            let data_start = expected_data_slot(len_slot);
             let slot0_value = U256::handle(data_start, LayoutCtx::FULL, address)
                 .read()
                 .unwrap();
@@ -975,7 +977,7 @@ mod tests {
             let data: Vec<u8> = (0..35).map(|i| (i + 1) as u8).collect();
             let mut vec_slot = Slot::<Vec<u8>>::new(len_slot, address);
             vec_slot.write(data).unwrap();
-            let data_start = calc_data_slot(len_slot);
+            let data_start = expected_data_slot(len_slot);
             let slot0_value = U256::handle(data_start, LayoutCtx::FULL, address)
                 .read()
                 .unwrap();
@@ -1067,7 +1069,7 @@ mod tests {
             let mut vec_slot = Slot::<Vec<U256>>::new(len_slot, address);
             vec_slot.write(data.clone()).unwrap();
 
-            let data_start = calc_data_slot(len_slot);
+            let data_start = expected_data_slot(len_slot);
 
             // Verify each U256 occupies its own sequential slot
             for (i, &expected) in data.iter().enumerate() {
@@ -1102,7 +1104,7 @@ mod tests {
             let mut vec_slot = Slot::<Vec<Address>>::new(len_slot, address);
             vec_slot.write(data.clone()).unwrap();
 
-            let data_start = calc_data_slot(len_slot);
+            let data_start = expected_data_slot(len_slot);
 
             // Verify slot 0: Address(0xAA...) right-aligned with 12-byte padding
             let slot0_value = U256::handle(data_start, LayoutCtx::FULL, address)
@@ -1168,7 +1170,7 @@ mod tests {
             let mut vec_slot = Slot::<Vec<TestStruct>>::new(len_slot, address);
             vec_slot.write(data.clone()).unwrap();
 
-            let data_start = calc_data_slot(len_slot);
+            let data_start = expected_data_slot(len_slot);
 
             // Verify slot 0: TestStruct { a: 100, b: 1 }
             // Note: Solidity packs struct fields right-to-left (declaration order reversed in memory)
@@ -1276,7 +1278,7 @@ mod tests {
                 .unwrap();
             assert_eq!(length_value, U256::from(3), "Length not stored correctly");
 
-            let data_start = calc_data_slot(len_slot);
+            let data_start = expected_data_slot(len_slot);
 
             // Verify slot 0: first struct (fields packed within the struct)
             let slot0_value = U256::handle(data_start, LayoutCtx::FULL, address)
@@ -1347,7 +1349,7 @@ mod tests {
             assert_eq!(length_value, U256::from(3), "Length slot incorrect");
 
             // Verify data starts at keccak256(len_slot), not len_slot + 1
-            let data_start = calc_data_slot(len_slot);
+            let data_start = expected_data_slot(len_slot);
             assert_ne!(
                 data_start,
                 len_slot + U256::ONE,
@@ -1393,7 +1395,7 @@ mod tests {
             let data_long = vec![1u8, 2, 3, 4, 5];
             vec_slot.write(data_long).unwrap();
 
-            let data_start = calc_data_slot(len_slot);
+            let data_start = expected_data_slot(len_slot);
 
             // Verify initial storage
             let slot0_before = U256::handle(data_start, LayoutCtx::FULL, address)
@@ -1809,7 +1811,7 @@ mod tests {
 
             // Verify data slots are cleared (if length > 0)
             if data_len > 0 {
-                let data_start = calc_data_slot(len_slot);
+                let data_start = expected_data_slot(len_slot);
                 let byte_count = u8::BYTES;
                 let slot_count = calc_packed_slot_count(data_len, byte_count);
 
@@ -1843,7 +1845,7 @@ mod tests {
 
             // Verify data slots are cleared (if length > 0)
             if data_len > 0 {
-                let data_start = calc_data_slot(len_slot);
+                let data_start = expected_data_slot(len_slot);
                 let byte_count = u16::BYTES;
                 let slot_count = calc_packed_slot_count(data_len, byte_count);
 
@@ -1877,7 +1879,7 @@ mod tests {
 
             // Verify data slots are cleared (if length > 0)
             if data_len > 0 {
-                let data_start = calc_data_slot(len_slot);
+                let data_start = expected_data_slot(len_slot);
                 let byte_count = u32::BYTES;
                 let slot_count = calc_packed_slot_count(data_len, byte_count);
 
@@ -1911,7 +1913,7 @@ mod tests {
 
             // Verify data slots are cleared (if length > 0)
             if data_len > 0 {
-                let data_start = calc_data_slot(len_slot);
+                let data_start = expected_data_slot(len_slot);
                 let byte_count = u64::BYTES;
                 let slot_count = calc_packed_slot_count(data_len, byte_count);
 
@@ -1945,7 +1947,7 @@ mod tests {
 
             // Verify data slots are cleared (if length > 0)
             if data_len > 0 {
-                let data_start = calc_data_slot(len_slot);
+                let data_start = expected_data_slot(len_slot);
                 let byte_count = u128::BYTES;
                 let slot_count = calc_packed_slot_count(data_len, byte_count);
 
@@ -1979,7 +1981,7 @@ mod tests {
 
             // Verify data slots are cleared (if length > 0)
             if data_len > 0 {
-                let data_start = calc_data_slot(len_slot);
+                let data_start = expected_data_slot(len_slot);
 
                 for i in 0..data_len {
                     let slot_value = U256::handle(data_start + U256::from(i), LayoutCtx::FULL, address).read()?;
@@ -2012,7 +2014,7 @@ mod tests {
                 // Verify data slots are cleared (if length > 0)
                 // Address is 20 bytes, but 32 % 20 != 0, so they don't pack and each uses one slot
                 if data_len > 0 {
-                    let data_start = calc_data_slot(len_slot);
+                    let data_start = expected_data_slot(len_slot);
 
                     for i in 0..data_len {
                         let slot_value = U256::handle(data_start + U256::from(i), LayoutCtx::FULL, address).read()?;
@@ -2043,7 +2045,7 @@ mod tests {
 
                 // Verify data slots are cleared (if length > 0)
                 if !data.is_empty() {
-                    let data_start = calc_data_slot(len_slot);
+                    let data_start = expected_data_slot(len_slot);
                     let byte_count = u8::BYTES;
                     let slot_count = calc_packed_slot_count(data.len(), byte_count);
 
@@ -2077,7 +2079,7 @@ mod tests {
 
                 // Verify data slots are cleared (if length > 0)
                 if data_len > 0 {
-                    let data_start = calc_data_slot(len_slot);
+                    let data_start = expected_data_slot(len_slot);
 
                     for i in 0..data_len {
                         let slot_value = U256::handle(data_start + U256::from(i), LayoutCtx::FULL, address).read()?;

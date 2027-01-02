@@ -227,6 +227,11 @@ where
 
         for value in values {
             let pos_slot = value.mapping_slot(slot + U256::ONE);
+            #[cfg(feature = "slot-keys")]
+            storage.record_layout(
+                pos_slot,
+                crate::storage::slot_keys::Annotation::Mapping(T::KEY_ENCODING, Some(u32::LAYOUT)),
+            );
             <U256 as Storable>::delete(storage, pos_slot, LayoutCtx::FULL)?;
         }
 

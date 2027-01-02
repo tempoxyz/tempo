@@ -41,6 +41,9 @@ impl FromWord for bool {
 }
 
 impl StorageKey for bool {
+    #[cfg(feature = "slot-keys")]
+    const KEY_ENCODING: slot_keys::KeyEncoding = slot_keys::KeyEncoding::Word;
+
     #[inline]
     fn as_storage_bytes(&self) -> impl AsRef<[u8]> {
         if *self { [1u8] } else { [0u8] }
@@ -71,6 +74,9 @@ impl FromWord for Address {
 }
 
 impl StorageKey for Address {
+    #[cfg(feature = "slot-keys")]
+    const KEY_ENCODING: slot_keys::KeyEncoding = slot_keys::KeyEncoding::Word;
+
     #[inline]
     fn as_storage_bytes(&self) -> impl AsRef<[u8]> {
         self.as_slice()

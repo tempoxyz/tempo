@@ -20,7 +20,7 @@ use crate::{
     stablecoin_dex::{self, StablecoinDEX, orderbook::BookId},
     storage::{
         Handler, HandlerCache, Layout, LayoutCtx, Slot, Storable, StorableType, StorageCtx,
-        StorageKey, StorageOps, packing,
+        StorageOps, mapping::entry_slot, packing,
     },
 };
 use alloy::primitives::{Address, B256, FixedBytes, U256};
@@ -443,7 +443,7 @@ impl Order {
         order_id: u128,
         book: impl FnOnce(u32) -> Option<B256>,
     ) -> StorageResult<Option<Self>> {
-        let base_slot = order_id.mapping_slot(OrderMapping::base_slot());
+        let base_slot = OrderMapping::slot(order_id);
         // A live legacy record keeps its nonzero ID there, a V1 or V2 one its maker and version.
         let version = match storage.load(base_slot)? {
             slot0 if slot0.is_zero() => return Ok(None),
@@ -479,7 +479,7 @@ impl Order {
                 (__packing_v1_order::PREV_LOC, __packing_v1_order::NEXT_LOC)
             }
         };
-        let base_slot = order_id.mapping_slot(OrderMapping::base_slot());
+        let base_slot = OrderMapping::slot(order_id);
         Ok([prev, next].map(|loc| {
             (
                 base_slot + U256::from(loc.offset_slots),
@@ -509,29 +509,26 @@ impl OrderMapping {
     }
 
     #[inline]
-    fn base_slot() -> U256 {
-        stablecoin_dex::slots::ORDERS
+    fn slot(order_id: u128) -> U256 {
+        entry_slot(
+            &order_id,
+            stablecoin_dex::slots::ORDERS,
+            STABLECOIN_DEX_ADDRESS,
+            None,
+        )
     }
 
     /// Returns a cached handler for `order_id`.
     pub(crate) fn at(&self, order_id: u128) -> &OrderHandler {
         self.cache.get_or_insert(&order_id, || {
-            OrderHandler::new(
-                order_id.mapping_slot(Self::base_slot()),
-                order_id,
-                STABLECOIN_DEX_ADDRESS,
-            )
+            OrderHandler::new(Self::slot(order_id), order_id, STABLECOIN_DEX_ADDRESS)
         })
     }
 
     /// Returns a mutable cached handler for `order_id`.
     pub(crate) fn at_mut(&mut self, order_id: u128) -> &mut OrderHandler {
         self.cache.get_or_insert_mut(&order_id, || {
-            OrderHandler::new(
-                order_id.mapping_slot(Self::base_slot()),
-                order_id,
-                STABLECOIN_DEX_ADDRESS,
-            )
+            OrderHandler::new(Self::slot(order_id), order_id, STABLECOIN_DEX_ADDRESS)
         })
     }
 }

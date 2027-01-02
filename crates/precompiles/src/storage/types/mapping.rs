@@ -72,6 +72,14 @@ impl<K, V: StorableType> Mapping<K, V> {
         self.address
     }
 
+    fn handler(key: &K, base: U256, address: Address) -> V::Handler
+    where
+        K: StorageKey,
+    {
+        let slot = entry_slot(key, base, address, Some(V::LAYOUT));
+        V::handle(slot, LayoutCtx::FULL, address)
+    }
+
     /// Returns a `Handler` for the given key.
     ///
     /// This enables the composable pattern: `mapping.at(&key).read()`
@@ -85,9 +93,8 @@ impl<K, V: StorableType> Mapping<K, V> {
         K: StorageKey + Hash + Eq + Clone,
     {
         let (base_slot, address) = (self.base_slot, self.address);
-        self.cache.get_or_insert(key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address)
-        })
+        self.cache
+            .get_or_insert(key, || Self::handler(key, base_slot, address))
     }
 
     /// Returns a mutable `Handler` for the given key.
@@ -101,9 +108,8 @@ impl<K, V: StorableType> Mapping<K, V> {
         K: StorageKey + Hash + Eq + Clone,
     {
         let (base_slot, address) = (self.base_slot, self.address);
-        self.cache.get_or_insert_mut(key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address)
-        })
+        self.cache
+            .get_or_insert_mut(key, || Self::handler(key, base_slot, address))
     }
 }
 
@@ -123,10 +129,7 @@ where
     ///
     /// The handler is computed on first access and cached for subsequent accesses.
     fn index(&self, key: K) -> &Self::Output {
-        let (base_slot, address) = (self.base_slot, self.address);
-        self.cache.get_or_insert(&key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address)
-        })
+        self.at(&key)
     }
 }
 
@@ -136,10 +139,7 @@ where
 {
     /// Returns a mutable reference to the cached handler for the given key.
     fn index_mut(&mut self, key: K) -> &mut Self::Output {
-        let (base_slot, address) = (self.base_slot, self.address);
-        self.cache.get_or_insert_mut(&key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address)
-        })
+        self.at_mut(&key)
     }
 }
 
@@ -157,6 +157,25 @@ where
     fn handle(slot: U256, _ctx: LayoutCtx, address: Address) -> Self::Handler {
         Self::new(slot, address)
     }
+}
+
+/// Derives a mapping entry, including custom mappings whose value layout varies by row.
+#[inline]
+#[cfg_attr(not(feature = "slot-keys"), expect(unused_variables))]
+pub(crate) fn entry_slot<K: StorageKey>(
+    key: &K,
+    base: U256,
+    address: Address,
+    value: Option<Layout>,
+) -> U256 {
+    let slot = key.mapping_slot(base);
+    #[cfg(feature = "slot-keys")]
+    crate::storage::slot_keys::annotate(
+        address,
+        slot,
+        crate::storage::slot_keys::Annotation::Mapping(K::KEY_ENCODING, value),
+    );
+    slot
 }
 
 #[cfg(test)]
