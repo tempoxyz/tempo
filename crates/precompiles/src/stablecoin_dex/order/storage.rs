@@ -1,17 +1,5 @@
-//! Versioned storage for stablecoin DEX orders.
-//!
-//! The DEX business logic uses [`Order`] as its canonical order model. This module translates
-//! between that logical type and the physical records stored onchain in the `orders` mapping.
-//!
-//! Two physical layouts are supported:
-//!
-//! - [`LegacyOrder`]: the original layout, identical to [`Order`]. Existing records may still be
-//!   present in chain state and must remain readable.
-//! - [`V1Order`]: the T8+ (TIP-1062) compact layout. It removes fields that can be derived from the
-//!   mapping key and packs fields more tightly to reduce storage footprint.
-//!
-//! [`OrderHandler`] detects the record version on read, exposes field-level handlers for mutable
-//! linked-list fields, and lazily migrates legacy records to V1 when they are rewritten.
+//! The DEX reads legacy, V1 and V2 records as [`Order`]. V1 and V2 recover the order ID
+//! from the mapping key. V2 also resolves the book key through the DEX's book index.
 
 use super::{__packing_legacy_order, LegacyOrder, ORDER_VERSION_V1, ORDER_VERSION_V2, Order};
 use crate::{
@@ -221,19 +209,16 @@ impl V2Order {
 pub(crate) struct OrderHandler {
     /// Base storage slot for this order's mapping value.
     base_slot: U256,
-    /// Mapping key for this order. V1 storage omits `order_id`, so reads restore it from here.
+    /// Mapping key omitted from V1 and V2 records.
     order_id: u128,
-    /// Contract address whose storage contains the order mapping.
-    address: Address,
 }
 
 impl OrderHandler {
     #[inline]
-    fn new(base_slot: U256, order_id: u128, address: Address) -> Self {
+    fn new(order_id: u128) -> Self {
         Self {
-            base_slot,
+            base_slot: OrderMapping::slot(order_id),
             order_id,
-            address,
         }
     }
 
@@ -255,7 +240,7 @@ impl OrderHandler {
                 LayoutCtx::packed(loc.offset_bytes),
             )
         } else {
-            Slot::new_at_loc(self.base_slot, loc, self.address).read()
+            Slot::new_at_loc(self.base_slot, loc, STABLECOIN_DEX_ADDRESS).read()
         }
     }
 
@@ -294,7 +279,11 @@ impl OrderHandler {
             OrderVersion::V1 | OrderVersion::V2 => compact,
         };
 
-        Ok(Slot::new_at_loc(self.base_slot, loc, self.address))
+        Ok(Slot::new_at_loc(
+            self.base_slot,
+            loc,
+            STABLECOIN_DEX_ADDRESS,
+        ))
     }
 
     /// Returns the physical storage version and the loaded base slot, when read.
@@ -376,16 +365,15 @@ impl OrderHandler {
 
 impl StorageOps for OrderHandler {
     fn store(&mut self, slot: U256, value: U256) -> StorageResult<()> {
-        StorageCtx.sstore(self.address, slot, value)
+        StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, slot, value)
     }
 
     fn load(&self, slot: U256) -> StorageResult<U256> {
-        StorageCtx.sload(self.address, slot)
+        StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot)
     }
 }
 
 impl Handler<Order> for OrderHandler {
-    /// Reads the order using the cached or detected physical layout version.
     fn read(&self) -> StorageResult<Order> {
         self.read_with_book_key(None)
     }
@@ -395,7 +383,6 @@ impl Handler<Order> for OrderHandler {
         self.write_with_book_id(value, None)
     }
 
-    /// Deletes the physical slots for the cached or detected order layout.
     fn delete(&mut self) -> StorageResult<()> {
         let slot_count = match self.version()? {
             OrderVersion::Legacy => LegacyOrder::SLOTS,
@@ -489,14 +476,9 @@ impl Order {
     }
 }
 
-/// Specialized `Mapping<u128, Order>` wrapper for stablecoin DEX `orders`.
-///
-/// Unlike generic storage mappings, this wrapper is tied to the stablecoin DEX storage layout and
-/// address. Handlers retain the `order_id` key because V1 order values no longer store it, so reads
-/// synthesize it from this key.
+/// Cached handlers for the DEX's versioned `orders` mapping.
 #[derive(Debug)]
 pub(crate) struct OrderMapping {
-    /// Per-order handler cache keyed by order ID.
     cache: HandlerCache<u128, OrderHandler>,
 }
 
@@ -520,16 +502,14 @@ impl OrderMapping {
 
     /// Returns a cached handler for `order_id`.
     pub(crate) fn at(&self, order_id: u128) -> &OrderHandler {
-        self.cache.get_or_insert(&order_id, || {
-            OrderHandler::new(Self::slot(order_id), order_id, STABLECOIN_DEX_ADDRESS)
-        })
+        self.cache
+            .get_or_insert(&order_id, || OrderHandler::new(order_id))
     }
 
     /// Returns a mutable cached handler for `order_id`.
     pub(crate) fn at_mut(&mut self, order_id: u128) -> &mut OrderHandler {
-        self.cache.get_or_insert_mut(&order_id, || {
-            OrderHandler::new(Self::slot(order_id), order_id, STABLECOIN_DEX_ADDRESS)
-        })
+        self.cache
+            .get_or_insert_mut(&order_id, || OrderHandler::new(order_id))
     }
 }
 

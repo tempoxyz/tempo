@@ -6,91 +6,17 @@ use quote::quote;
 pub(crate) const RUST_INT_SIZES: &[usize] = &[8, 16, 32, 64, 128];
 pub(crate) const ALLOY_INT_SIZES: &[usize] = &[8, 16, 32, 64, 96, 128, 256];
 
-// -- CONFIGURATION TYPES ------------------------------------------------------
-
-/// Strategy for converting to U256
-#[derive(Debug, Clone)]
-enum StorableConversionStrategy {
+enum Primitive<'a> {
     UnsignedRust,
-    UnsignedAlloy(proc_macro2::Ident),
-    SignedRust(proc_macro2::Ident),
-    SignedAlloy(proc_macro2::Ident),
-    FixedBytes(usize),
+    UnsignedAlloy(&'a proc_macro2::Ident),
+    SignedRust(&'a proc_macro2::Ident),
+    SignedAlloy(&'a proc_macro2::Ident),
+    FixedBytes,
 }
 
-/// Strategy for converting to storage key bytes
-#[derive(Debug, Clone)]
-enum StorageKeyStrategy {
-    Simple,           // `self.to_be_bytes()`
-    WithSize(usize),  // `self.to_be_bytes::<N>()`
-    SignedRaw(usize), // `self.into_raw().to_be_bytes::<N>()`
-    AsSlice,          // `self.as_slice()`
-}
-
-/// Complete configuration for generating implementations for a type
-#[derive(Debug, Clone)]
-struct TypeConfig {
-    type_path: TokenStream,
-    byte_count: usize,
-    storable_strategy: StorableConversionStrategy,
-    storage_key_strategy: StorageKeyStrategy,
-}
-
-// -- IMPLEMENTATION GENERATORS ------------------------------------------------
-
-/// Generate a `StorableType` implementation
-fn gen_storable_layout_impl(type_path: &TokenStream, byte_count: usize) -> TokenStream {
-    quote! {
-        impl StorableType for #type_path {
-            const LAYOUT: Layout = Layout::Bytes(#byte_count);
-            type Handler = crate::storage::Slot<Self>;
-
-            fn handle(slot: U256, ctx: LayoutCtx, address: ::alloy::primitives::Address) -> Self::Handler {
-                crate::storage::Slot::new_with_ctx(slot, ctx, address)
-            }
-        }
-    }
-}
-
-/// Generate a `StorageKey` implementation based on the conversion strategy
-fn gen_storage_key_impl(config: &TypeConfig) -> TokenStream {
-    let type_path = &config.type_path;
-    let bytes = u8::try_from(config.byte_count).expect("a storage key fits in 32 bytes");
-    let encoding = match config.storable_strategy {
-        _ if bytes == 32 => quote!(crate::storage::slot_keys::KeyEncoding::Word),
-        StorableConversionStrategy::SignedRust(_) | StorableConversionStrategy::SignedAlloy(_) => {
-            quote!(crate::storage::slot_keys::KeyEncoding::SignedBytes(#bytes))
-        }
-        StorableConversionStrategy::FixedBytes(_) => {
-            quote!(crate::storage::slot_keys::KeyEncoding::FixedBytes(#bytes))
-        }
-        StorableConversionStrategy::UnsignedRust | StorableConversionStrategy::UnsignedAlloy(_) => {
-            quote!(crate::storage::slot_keys::KeyEncoding::Word)
-        }
-    };
-    let conversion = match &config.storage_key_strategy {
-        StorageKeyStrategy::Simple => quote! { self.to_be_bytes() },
-        StorageKeyStrategy::WithSize(size) => quote! { self.to_be_bytes::<#size>() },
-        StorageKeyStrategy::SignedRaw(size) => quote! { self.into_raw().to_be_bytes::<#size>() },
-        StorageKeyStrategy::AsSlice => quote! { self.as_slice() },
-    };
-
-    quote! {
-        impl StorageKey for #type_path {
-            const KEY_ENCODING: crate::storage::slot_keys::KeyEncoding = #encoding;
-
-            #[inline]
-            fn as_storage_bytes(&self) -> impl AsRef<[u8]> {
-                #conversion
-            }
-        }
-    }
-}
-
-/// Generate `FromWord` implementation for all primitive types (storage I/O is in `Storable`).
-fn gen_to_word_impl(type_path: &TokenStream, strategy: &StorableConversionStrategy) -> TokenStream {
-    match strategy {
-        StorableConversionStrategy::UnsignedRust => {
+fn gen_to_word_impl(type_path: &TokenStream, size: usize, primitive: Primitive<'_>) -> TokenStream {
+    match primitive {
+        Primitive::UnsignedRust => {
             quote! {
                 impl FromWord for #type_path {
                     #[inline]
@@ -105,7 +31,7 @@ fn gen_to_word_impl(type_path: &TokenStream, strategy: &StorableConversionStrate
                 }
             }
         }
-        StorableConversionStrategy::UnsignedAlloy(ty) => {
+        Primitive::UnsignedAlloy(ty) => {
             quote! {
                 impl FromWord for #type_path {
                     #[inline]
@@ -124,7 +50,7 @@ fn gen_to_word_impl(type_path: &TokenStream, strategy: &StorableConversionStrate
                 }
             }
         }
-        StorableConversionStrategy::SignedRust(unsigned_type) => {
+        Primitive::SignedRust(unsigned_type) => {
             quote! {
                 impl FromWord for #type_path {
                     #[inline]
@@ -143,7 +69,7 @@ fn gen_to_word_impl(type_path: &TokenStream, strategy: &StorableConversionStrate
                 }
             }
         }
-        StorableConversionStrategy::SignedAlloy(unsigned_type) => {
+        Primitive::SignedAlloy(unsigned_type) => {
             quote! {
                 impl FromWord for #type_path {
                     #[inline]
@@ -165,7 +91,7 @@ fn gen_to_word_impl(type_path: &TokenStream, strategy: &StorableConversionStrate
                 }
             }
         }
-        StorableConversionStrategy::FixedBytes(size) => {
+        Primitive::FixedBytes => {
             quote! {
                 impl FromWord for #type_path {
                     #[inline]
@@ -188,23 +114,36 @@ fn gen_to_word_impl(type_path: &TokenStream, strategy: &StorableConversionStrate
     }
 }
 
-/// Generate all storage-related impls for a type.
-fn gen_complete_impl_set(config: &TypeConfig) -> TokenStream {
-    let type_path = &config.type_path;
-    let storable_type_impl = gen_storable_layout_impl(type_path, config.byte_count);
-    let storage_key_impl = gen_storage_key_impl(config);
-    let to_word_impl = gen_to_word_impl(type_path, &config.storable_strategy);
+fn gen_primitive(
+    type_path: TokenStream,
+    byte_count: usize,
+    primitive: Primitive<'_>,
+) -> TokenStream {
+    let bytes = u8::try_from(byte_count).expect("a storage key fits in 32 bytes");
+    let encoding = match primitive {
+        _ if bytes == 32 => quote!(Word),
+        Primitive::SignedRust(_) | Primitive::SignedAlloy(_) => {
+            quote!(SignedBytes(#bytes))
+        }
+        Primitive::FixedBytes => quote!(FixedBytes(#bytes)),
+        Primitive::UnsignedRust | Primitive::UnsignedAlloy(_) => quote!(Word),
+    };
+    let key_bytes = match primitive {
+        Primitive::UnsignedRust | Primitive::SignedRust(_) => quote!(self.to_be_bytes()),
+        Primitive::UnsignedAlloy(_) => quote!(self.to_be_bytes::<#byte_count>()),
+        Primitive::SignedAlloy(_) => quote!(self.into_raw().to_be_bytes::<#byte_count>()),
+        Primitive::FixedBytes => quote!(self.as_slice()),
+    };
 
-    let full_word_storable_impl = if config.byte_count < 32 {
+    let to_word_impl = gen_to_word_impl(&type_path, byte_count, primitive);
+    let storable_impl = if byte_count < 32 {
         // `Packable` types are `Storable` via a blanket implementation
         quote! {
-            impl crate::storage::types::sealed::OnlyPrimitives for #type_path {}
             impl crate::storage::types::Packable for #type_path {}
         }
     } else {
         // Full-word types need explicit `Storable` impl
         quote! {
-            impl crate::storage::types::sealed::OnlyPrimitives for #type_path {}
             impl crate::storage::Storable for #type_path {
                 #[inline]
                 fn load<S: crate::storage::StorageOps>(
@@ -229,112 +168,79 @@ fn gen_complete_impl_set(config: &TypeConfig) -> TokenStream {
     };
 
     quote! {
-        #storable_type_impl
+        impl StorableType for #type_path {
+            const LAYOUT: Layout = Layout::Bytes(#byte_count);
+            type Handler = crate::storage::Slot<Self>;
+
+            fn handle(slot: U256, ctx: LayoutCtx, address: ::alloy::primitives::Address) -> Self::Handler {
+                crate::storage::Slot::new_with_ctx(slot, ctx, address)
+            }
+        }
+
         #to_word_impl
-        #storage_key_impl
-        #full_word_storable_impl
+
+        impl StorageKey for #type_path {
+            const KEY_ENCODING: crate::storage::slot_keys::KeyEncoding = crate::storage::slot_keys::KeyEncoding::#encoding;
+
+            #[inline]
+            fn as_storage_bytes(&self) -> impl AsRef<[u8]> {
+                #key_bytes
+            }
+        }
+
+        impl crate::storage::types::sealed::OnlyPrimitives for #type_path {}
+        #storable_impl
     }
 }
 
-/// Generate `StorableType`, `Packable`, and `StorageKey` for all standard Rust integer types.
 pub(crate) fn gen_storable_rust_ints() -> TokenStream {
-    let mut impls = Vec::with_capacity(RUST_INT_SIZES.len() * 2);
-
-    for size in RUST_INT_SIZES {
-        let unsigned_type = quote::format_ident!("u{}", size);
-        let signed_type = quote::format_ident!("i{}", size);
-        let byte_count = size / 8;
-
-        // Generate unsigned integer configuration and implementation
-        let unsigned_config = TypeConfig {
-            type_path: quote! { #unsigned_type },
-            byte_count,
-            storable_strategy: StorableConversionStrategy::UnsignedRust,
-            storage_key_strategy: StorageKeyStrategy::Simple,
-        };
-        impls.push(gen_complete_impl_set(&unsigned_config));
-
-        // Generate signed integer configuration and implementation
-        let signed_config = TypeConfig {
-            type_path: quote! { #signed_type },
-            byte_count,
-            storable_strategy: StorableConversionStrategy::SignedRust(unsigned_type),
-            storage_key_strategy: StorageKeyStrategy::Simple,
-        };
-        impls.push(gen_complete_impl_set(&signed_config));
-    }
-
-    quote! {
-        #(#impls)*
-    }
+    RUST_INT_SIZES
+        .iter()
+        .flat_map(|size| {
+            let unsigned = quote::format_ident!("u{size}");
+            let signed = quote::format_ident!("i{size}");
+            let bytes = size / 8;
+            [
+                gen_primitive(quote!(#unsigned), bytes, Primitive::UnsignedRust),
+                gen_primitive(quote!(#signed), bytes, Primitive::SignedRust(&unsigned)),
+            ]
+        })
+        .collect()
 }
 
-/// Generate `StorableType`, `Packable`, and `StorageKey` for alloy integer types.
-fn gen_alloy_integers() -> Vec<TokenStream> {
-    let mut impls = Vec::with_capacity(ALLOY_INT_SIZES.len() * 2);
-
-    for &size in ALLOY_INT_SIZES {
-        let unsigned_type = quote::format_ident!("U{}", size);
-        let signed_type = quote::format_ident!("I{}", size);
-        let byte_count = size / 8;
-
-        // Generate unsigned integer configuration and implementation
-        let unsigned_config = TypeConfig {
-            type_path: quote! { ::alloy::primitives::aliases::#unsigned_type },
-            byte_count,
-            storable_strategy: StorableConversionStrategy::UnsignedAlloy(unsigned_type.clone()),
-            storage_key_strategy: StorageKeyStrategy::WithSize(byte_count),
-        };
-        impls.push(gen_complete_impl_set(&unsigned_config));
-
-        // Generate signed integer configuration and implementation
-        let signed_config = TypeConfig {
-            type_path: quote! { ::alloy::primitives::aliases::#signed_type },
-            byte_count,
-            storable_strategy: StorableConversionStrategy::SignedAlloy(unsigned_type),
-            storage_key_strategy: StorageKeyStrategy::SignedRaw(byte_count),
-        };
-        impls.push(gen_complete_impl_set(&signed_config));
-    }
-
-    impls
-}
-
-/// Generate `StorableType`, `Packable`, and `StorageKey` for `FixedBytes<N>` types.
-fn gen_fixed_bytes(sizes: &[usize]) -> Vec<TokenStream> {
-    let mut impls = Vec::with_capacity(sizes.len());
-
-    for &size in sizes {
-        // Generate FixedBytes configuration and implementation
-        let config = TypeConfig {
-            type_path: quote! { ::alloy::primitives::FixedBytes<#size> },
-            byte_count: size,
-            storable_strategy: StorableConversionStrategy::FixedBytes(size),
-            storage_key_strategy: StorageKeyStrategy::AsSlice,
-        };
-        impls.push(gen_complete_impl_set(&config));
-    }
-
-    impls
-}
-
-/// Generate `StorableType`, `Packable`, and `StorageKey` for `FixedBytes<N>` types.
-pub(crate) fn gen_storable_alloy_bytes() -> TokenStream {
-    let sizes: Vec<usize> = (1..=32).collect();
-    let impls = gen_fixed_bytes(&sizes);
-
-    quote! {
-        #(#impls)*
-    }
-}
-
-/// Generate `StorableType`, `Packable`, and `StorageKey` for all alloy integer types.
 pub(crate) fn gen_storable_alloy_ints() -> TokenStream {
-    let impls = gen_alloy_integers();
+    ALLOY_INT_SIZES
+        .iter()
+        .flat_map(|size| {
+            let unsigned = quote::format_ident!("U{size}");
+            let signed = quote::format_ident!("I{size}");
+            let bytes = size / 8;
+            [
+                gen_primitive(
+                    quote!(::alloy::primitives::aliases::#unsigned),
+                    bytes,
+                    Primitive::UnsignedAlloy(&unsigned),
+                ),
+                gen_primitive(
+                    quote!(::alloy::primitives::aliases::#signed),
+                    bytes,
+                    Primitive::SignedAlloy(&unsigned),
+                ),
+            ]
+        })
+        .collect()
+}
 
-    quote! {
-        #(#impls)*
-    }
+pub(crate) fn gen_storable_alloy_bytes() -> TokenStream {
+    (1..=32)
+        .map(|size| {
+            gen_primitive(
+                quote!(::alloy::primitives::FixedBytes<#size>),
+                size,
+                Primitive::FixedBytes,
+            )
+        })
+        .collect()
 }
 
 // -- ARRAY IMPLEMENTATIONS ----------------------------------------------------

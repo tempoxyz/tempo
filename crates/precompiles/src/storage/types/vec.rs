@@ -19,8 +19,8 @@ use crate::{
     storage::{
         Handler, Layout, LayoutCtx, Storable, StorableType, StorageCtx, StorageOps,
         packing::{PackedSlot, calc_element_loc, calc_packed_slot_count},
-        slot_keys::{self, Annotation},
-        types::{HandlerCache, Slot, calc_data_slot},
+        slot_keys::Annotation,
+        types::{HandlerCache, Slot, dynamic_slot},
     },
 };
 
@@ -239,12 +239,9 @@ where
         }
     }
 
-    /// Returns the base storage slot where this array's data is stored.
-    ///
-    /// Single-slot vectors pack all fields into this slot.
-    /// Multi-slot vectors use consecutive slots starting from this base.
+    /// The first data slot, derived once per handler.
     #[inline]
-    pub fn data_slot(&self) -> ::alloy::primitives::U256 {
+    pub fn data_slot(&self) -> U256 {
         *self
             .data_slot
             .get_or_init(|| vector_data_slot::<T>(self.len_slot, Some(self.address)))
@@ -414,9 +411,7 @@ fn load_checked_len<S: StorageOps>(storage: &S, slot: U256) -> Result<usize> {
 
 #[inline]
 fn vector_data_slot<T: StorableType>(base: U256, owner: Option<Address>) -> U256 {
-    let slot = calc_data_slot(base);
-    slot_keys::annotate(owner, slot, Annotation::Vector(T::LAYOUT));
-    slot
+    dynamic_slot(base, owner, Annotation::Vector(T::LAYOUT))
 }
 
 /// Clears storage occupied exclusively by `Vec` elements in the index range `[from, to)`.
@@ -596,10 +591,10 @@ fn store_unpacked_elements<T: Storable, S: StorageOps>(
 mod tests {
     use super::*;
     use crate::{
-        storage::{Handler, StorageCtx},
+        storage::{Handler, StorageCtx, types::calc_data_slot},
         test_util::{gen_word_from, setup_storage},
     };
-    use alloy::primitives::Address;
+    use alloy::primitives::{B256, keccak256};
     use proptest::prelude::*;
     use tempo_precompiles_macros::Storable;
 
@@ -624,30 +619,15 @@ mod tests {
     // Tests that verify handlers compute correct slots WITHOUT storage interaction
 
     #[test]
-    fn test_vec_handler_slot_computation() {
+    fn test_vec_data_slot_derivation() {
         let len_slot = U256::random();
         let address = Address::random();
         let handler = VecHandler::<u8>::new(len_slot, address);
-
-        // Verify base slot is stored correctly
-        assert_eq!(handler.len_slot, len_slot);
-
-        // Verify address is stored correctly
-        assert_eq!(*handler.address, *address);
-    }
-
-    #[test]
-    fn test_vec_data_slot_derivation() {
-        let len_slot = U256::random();
-
-        // Verify data slot matches keccak256(len_slot)
-        let data_slot = calc_data_slot(len_slot);
-        let expected =
-            U256::from_be_bytes(alloy::primitives::keccak256(len_slot.to_be_bytes::<32>()).0);
-
+        assert_eq!(handler.len_slot(), len_slot);
+        assert_eq!(handler.address(), address);
         assert_eq!(
-            data_slot, expected,
-            "Data slot should be keccak256(len_slot)"
+            B256::from(handler.data_slot()),
+            keccak256(len_slot.to_be_bytes::<32>())
         );
     }
 

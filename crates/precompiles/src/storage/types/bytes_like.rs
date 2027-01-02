@@ -13,11 +13,7 @@
 
 use crate::{
     error::{Result, TempoPrecompileError},
-    storage::{
-        StorageCtx, StorageOps,
-        slot_keys::{self, Annotation},
-        types::*,
-    },
+    storage::{StorageCtx, StorageOps, slot_keys::Annotation, types::*},
 };
 use alloy::primitives::{Address, Bytes, U256};
 use std::marker::PhantomData;
@@ -190,7 +186,7 @@ where
 
     if is_long {
         // Long string: read data from keccak256(base_slot) + i
-        let slot_start = bytes_data_slot(base_slot, storage.persistent_address());
+        let slot_start = bytes_data_slot(storage, base_slot);
         let chunks = calc_chunks(length);
         let mut data = Vec::new();
 
@@ -237,7 +233,7 @@ fn store_bytes_like<S: StorageOps>(
             let prev_chunks = calc_chunks(calc_string_length(prev, true)?);
             let new_chunks = if new_is_long { calc_chunks(new_len) } else { 0 };
             if prev_chunks > new_chunks {
-                let slot_start = bytes_data_slot(base_slot, storage.persistent_address());
+                let slot_start = bytes_data_slot(storage, base_slot);
                 for i in new_chunks..prev_chunks {
                     storage.store(slot_start + U256::from(i), U256::ZERO)?;
                 }
@@ -252,8 +248,7 @@ fn store_bytes_like<S: StorageOps>(
         storage.store(base_slot, encode_long_string_length(new_len))?;
 
         // Store data in chunks at keccak256(base_slot) + i
-        let slot_start =
-            data_slot.unwrap_or_else(|| bytes_data_slot(base_slot, storage.persistent_address()));
+        let slot_start = data_slot.unwrap_or_else(|| bytes_data_slot(storage, base_slot));
         for (i, chunk) in bytes.chunks(32).enumerate() {
             let slot = slot_start + U256::from(i);
 
@@ -279,7 +274,7 @@ fn delete_bytes_like<S: StorageOps>(storage: &mut S, base_slot: U256) -> Result<
     if is_long {
         // Long string: need to clear data slots as well
         let length = calc_string_length(base_value, true)?;
-        let slot_start = bytes_data_slot(base_slot, storage.persistent_address());
+        let slot_start = bytes_data_slot(storage, base_slot);
         let chunks = calc_chunks(length);
 
         // Clear all data slots
@@ -294,10 +289,8 @@ fn delete_bytes_like<S: StorageOps>(storage: &mut S, base_slot: U256) -> Result<
 }
 
 #[inline]
-fn bytes_data_slot(base: U256, owner: Option<Address>) -> U256 {
-    let slot = calc_data_slot(base);
-    slot_keys::annotate(owner, slot, Annotation::BytesLike);
-    slot
+fn bytes_data_slot(storage: &impl StorageOps, base: U256) -> U256 {
+    dynamic_slot(base, storage.persistent_address(), Annotation::BytesLike)
 }
 
 /// Check if a storage slot value represents a long string.
@@ -372,7 +365,6 @@ mod tests {
         storage::{Handler, StorageCtx},
         test_util::setup_storage,
     };
-    use alloy::primitives::keccak256;
     use proptest::prelude::*;
 
     // Strategy for generating random U256 slot values that won't overflow
@@ -426,20 +418,6 @@ mod tests {
     }
 
     // -- UNIT TESTS FOR HELPER FUNCTIONS (NO STORAGE) ------------------------
-
-    #[test]
-    fn test_calc_data_slot_matches_manual_keccak() {
-        let base_slot = U256::random();
-        let data_slot = calc_data_slot(base_slot);
-
-        // Manual computation
-        let expected = U256::from_be_bytes(keccak256(base_slot.to_be_bytes::<32>()).0);
-
-        assert_eq!(
-            data_slot, expected,
-            "calc_data_slot should match manual keccak256 computation"
-        );
-    }
 
     #[test]
     fn test_is_long_string_boundaries() {
