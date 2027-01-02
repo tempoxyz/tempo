@@ -370,7 +370,7 @@ jobs:
           tool: nextest@0.9.127
       # The out-of-process run uses the tempo binary as its compiler helper.
       - name: Build tempo
-        run: cargo build --bin tempo --features jit
+        run: cargo build -p tempo --bin tempo --features jit
       - name: Run in-process JIT tests
         run: cargo nextest run --profile ci -p tempo-evm --lib --features jit -E 'test(/^jit::/)'
       - name: Run out-of-process JIT tests
@@ -404,7 +404,7 @@ jobs:
         with:
           cargo-args: -p tempo
       - name: Build tempo
-        run: cargo build --bin tempo
+        run: cargo build -p tempo --bin tempo
       - name: Run CLI tests
         run: ./scripts/test-cli.sh
 
@@ -461,7 +461,7 @@ jobs:
         with:
           cargo-args: -p tempo
       - name: Build with MSRV
-        run: cargo build --bin tempo
+        run: cargo build -p tempo --bin tempo
         env:
           RUSTFLAGS: -D warnings
 
