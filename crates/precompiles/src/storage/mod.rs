@@ -404,3 +404,12 @@ pub fn account_config_commitment(info: &AccountInfo, hardfork: TempoHardfork) ->
     decode_config_commitment(&info.extension, hardfork)
         .map_err(|err| TempoPrecompileError::Fatal(err.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn expected_data_slot(base: U256) -> U256 {
+        keccak256(B256::from(base)).into()
+    }
+}

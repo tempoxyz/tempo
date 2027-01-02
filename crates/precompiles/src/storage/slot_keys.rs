@@ -123,7 +123,7 @@ mod tests {
         stablecoin_dex::{StablecoinDEX, StablecoinDEXError, slots},
         storage::{
             FromWord, Handler, Layout, LayoutCtx, Mapping, Set, SetHandler, Slot, StorableType,
-            StorageCtx, StorageKey, types::vec,
+            StorageCtx, StorageKey, tests::expected_data_slot,
         },
         test_util::setup_storage,
     };
@@ -263,8 +263,8 @@ mod tests {
             });
         });
 
-        let data = vec::calc_data_slot(U256::ONE);
-        let bytes = vec::calc_data_slot(U256::ZERO);
+        let data = expected_data_slot(U256::ONE);
+        let bytes = expected_data_slot(U256::ZERO);
         for keys in [writes, reads, deletes] {
             let keys = keys.into_inner();
             assert_eq!(
@@ -308,8 +308,12 @@ mod tests {
         let base = U256::from(7);
         let outside = holder.mapping_slot(base);
         let keys = RefCell::default();
-        let (mapped, data) = record(&keys, || {
-            (holder.mapping_slot(base), vec::calc_data_slot(base))
+        let (mut storage, address) = setup_storage();
+        let mapped = record(&keys, || {
+            StorageCtx::enter(&mut storage, || {
+                Slot::new(base, address).t_write(vec![1u8]).unwrap();
+            });
+            holder.mapping_slot(base)
         });
         let keys = keys.into_inner();
         assert_eq!(outside, mapped);
@@ -320,7 +324,10 @@ mod tests {
                 key: holder.into_word().into()
             })
         );
-        assert_eq!(keys.get(&data), Some(Derivation::Dynamic { base }));
+        assert_eq!(
+            keys.get(&expected_data_slot(base)),
+            Some(Derivation::Dynamic { base })
+        );
         assert_eq!(keys.derivations.len(), 2);
         assert!(keys.annotations.is_empty());
     }
